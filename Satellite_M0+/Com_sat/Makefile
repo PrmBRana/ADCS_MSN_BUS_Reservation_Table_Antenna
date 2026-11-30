@@ -254,9 +254,8 @@ STM32_PROG ?= $(shell which STM32_Programmer_CLI 2>/dev/null || \
 # ==========================================================================
 
 flash_M0: $(TARGET).bin
-	@echo "Flashing $(TARGET).bin to 0x08032000 using OpenOCD (CPU1 preserved)..."
-	@openocd -s /usr/share/openocd/scripts -f interface/stlink-dap.cfg -f target/stm32wlx.cfg -c "gdb_port disabled; tcl_port disabled; telnet_port disabled; init; halt; mww 0xE004203C 0x00001800; mww 0xE0042040 0x00001800; mww 0x40003000 0x0000AAAA; mww 0x58004010 0x0000C3FB; mww 0x58004060 0x0000C3FB; flash probe 0; flash erase_sector 0 100 127; halt; mww 0x40003000 0x0000AAAA; reg xpsr 0x01000000; reg msp 0x20004000; reg sp 0x20004000; reg primask 1; flash write_image $(TARGET).bin 0x08032000 bin; verify_image $(TARGET).bin 0x08032000 bin; mww 0x58004000 [expr {[mrw 0x58004000] & ~0x10000}]; mww 0x5800040C 0x00008000; reset run; exit" || \
-	openocd -s /usr/share/openocd/scripts -f interface/stlink.cfg -f target/stm32wlx.cfg -c "gdb_port disabled; tcl_port disabled; telnet_port disabled; init; halt; mww 0xE004203C 0x00001800; mww 0xE0042040 0x00001800; mww 0x40003000 0x0000AAAA; mww 0x58004010 0x0000C3FB; mww 0x58004060 0x0000C3FB; flash probe 0; flash erase_sector 0 100 127; halt; mww 0x40003000 0x0000AAAA; reg xpsr 0x01000000; reg msp 0x20004000; reg sp 0x20004000; reg primask 1; flash write_image $(TARGET).bin 0x08032000 bin; verify_image $(TARGET).bin 0x08032000 bin; mww 0x58004000 [expr {[mrw 0x58004000] & ~0x10000}]; mww 0x5800040C 0x00008000; reset run; exit"
+	@echo "Flashing $(TARGET).bin to 0x08032000 using OpenOCD (CPU1 preserved, PB8 WDT safe)..."
+	@bash ../../flash_wdt_safe.sh $(TARGET).bin 0x08032000 100 127
 
 
 sat SAT: $(TARGET).bin

@@ -32,6 +32,7 @@
 #include <sched.h>
 #include <telemetry_rb.h>
 #include <Sring_buffer.h>
+#include <arch/board/board.h>
 
 /****************************************************************************
  * External Function Prototypes
@@ -39,6 +40,7 @@
 
 extern int littlefs_main(int argc, char *argv[]);
 extern int obc_main_main(int argc, char *argv[]);
+extern void obc_ant_deploy_boot_check(void);
 
 #ifdef CONFIG_EXAMPLES_CAMERA_MSN2
 extern int camera_MSN2_main(int argc, char *argv[]);
@@ -78,6 +80,14 @@ int launcher_main(int argc, char *argv[])
   printf("\n=======================================================\n");
   printf("  OBC Master Launcher: Initializing Satellite Subsystems\n");
   printf("=======================================================\n");
+
+  /* 0. Antenna deployment flag check (Internal WL55 + External Micron):
+   *    Flag == 0 -> hold 30 min, burn PA8 (EN_UNREG) + PA15 (BURNER) 10 s, save flag=1.
+   *    Flag == 1 -> skip hold & burn, start M0+ and M4 immediately. */
+  obc_ant_deploy_boot_check();
+
+  /* 0b. Boot Cortex-M0+ (CPU2) only after deployment check / 30-min silence */
+  board_boot_cpu2();
 
   /* 1. Initialize Dual-Core Shared SRAM2 IPC and Local Ring Buffer */
   telemetry_rb_init();

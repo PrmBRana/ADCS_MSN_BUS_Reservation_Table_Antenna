@@ -286,6 +286,7 @@ extern "C"
 
 void stm32wl5_board_initialize(void);
 void board_camera_power(bool enable);
+void board_boot_cpu2(void);
 #undef EXTERN
 #if defined(__cplusplus)
 }

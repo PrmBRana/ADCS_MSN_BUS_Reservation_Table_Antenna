@@ -735,8 +735,15 @@ namespace OpenBirdsOperation
             }
             else
             {
+                string txt = txtSb.ToString();
                 outSb.AppendFormat("  HEX : {0}\r\n", hexSpaced.ToString().TrimEnd());
-                outSb.AppendFormat("  TEXT: {0}\r\n", txtSb);
+                outSb.AppendFormat("  TEXT: {0}\r\n", txt);
+                if (txt.IndexOf("ALIVE", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    txt.IndexOf("PONG", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    outSb.AppendFormat("[SATELLITE-ACK] {0}\r\n", txt.Trim());
+                    outSb.AppendFormat("{{\"type\":\"ACK\",\"msg\":\"{0}\"}}\r\n", txt.Trim().Replace("\"", ""));
+                }
             }
 
             return outSb.ToString();

@@ -100,7 +100,7 @@ static char     s_pending_src_cs[7] = "GROUND";
 
 /* Telemetry data buffers populated via M4 IPC */
 static int16_t b1_data[5] = { 400, 400, 250, 250, 250 }; /* 4.00V, 4.00V, 25.0C, 25.0C, 25.0C */
-static int16_t b2_data[5] = { 100, 100, 100, 1, 2 };     /* 1.00A, 1.00A, 1.00A, Flag1=1, Flag2=2 */
+static int16_t b2_data[5] = { 100, 100, 100, 0, 0 };     /* 1.00A, 1.00A, 1.00A, Flag1=lifetime_days, Flag2=ant_deployed */
 
 static char cwBeaconlive_msg1[64];
 static char cwBeaconlive_msg2[64];
@@ -142,6 +142,7 @@ static inline __attribute__((unused)) bool Sat_Callsign_Char_OK(uint8_t shifted)
  */
 typedef struct {
     bool flash, erase, dummy_cam, real_cam, cam_on, cam_download, ping, adcs, epdm, hk;
+    uint8_t ant_cmd; /* 1=DE EF AA (deploy), 2=DE EF AB (reset flag=0), 3=DE EF AC (set flag=1) */
 } SatTcClass_t;
 
 static void Sat_Classify_Telecommand(const uint8_t *p, uint16_t plen, SatTcClass_t *c)
@@ -173,19 +174,24 @@ static void Sat_Classify_Telecommand(const uint8_t *p, uint16_t plen, SatTcClass
                       (op2 == 0xF8) || (data_id == 0x00F8);
     c->hk           = (op0 == 0x1D && (op1 == 0xD1 || op1 == 0xD2) && (op2 == 0xF2 || op2 == 0xF3)) ||
                       (data_id == 0x0001 || data_id == 0x0002 || data_id == 0x00F2 || data_id == 0x00F3) ||
-                      (mcu_id == CMD_TYPE_HK && op0 == 0x1D && (op2 == 0xF2 || op2 == 0xF3 || op1 == 0xD1));
+                      (mcu_id == CMD_TYPE_HK && op0 == 0x1D && (op2 == 0xF2 || op2 == 0xF3 || op1 == 0xD1) && !c->ping);
     c->adcs         = (mcu_id == 0x03 || (op0 == 0xA0 && op1 == 0x53 && op2 == 0xCF));
     c->epdm         = (mcu_id == 0x05 || (op0 == 0xEC && op1 == 0xCF && op2 == 0xCF));
+    if (mcu_id == CMD_TYPE_HK && op0 == 0xDE && op1 == 0xEF) {
+        if (op2 == 0xAA) c->ant_cmd = 1;
+        else if (op2 == 0xAB) c->ant_cmd = 2;
+        else if (op2 == 0xAC) c->ant_cmd = 3;
+    }
 }
 
 static bool Sat_Tc_Is_Known(const SatTcClass_t *c)
 {
-    return c->flash || c->erase || c->dummy_cam || c->real_cam || c->cam_on || c->cam_download || c->ping || c->hk || c->adcs || c->epdm;
+    return c->flash || c->erase || c->dummy_cam || c->real_cam || c->cam_on || c->cam_download || c->ping || c->hk || c->adcs || c->epdm || (c->ant_cmd != 0);
 }
 
 static bool Sat_Tc_Is_Valid(const SatTcClass_t *c, const uint8_t *p, uint16_t plen)
 {
-    if (p != NULL && p[0] == 0x53 && (plen == 8 || plen >= CMD_PAYLOAD_LEN)) return true;
+    if (p != NULL && p[0] == 0x53 && (plen == 5 || plen == 8 || plen >= CMD_PAYLOAD_LEN)) return true;
     if (plen == 1 && p != NULL && (p[0] == CMD_REQUEST_BURST || p[0] == 0x01)) return true;
     return Sat_Tc_Is_Known(c);
 }
@@ -209,9 +215,10 @@ static bool Sat_Extract_Telecommand(const uint8_t *pl, uint16_t plen, uint8_t *o
             *out_len = CMD_PAYLOAD_LEN;
             return true;
         }
-        if (remain == 8) {
-            memcpy(out, &pl[i], 8);
-            *out_len = 8;
+        if (remain == 8 || remain == 5) {
+            memset(out, 0, CMD_PAYLOAD_LEN);
+            memcpy(out, &pl[i], remain);
+            *out_len = (remain == 5) ? CMD_PAYLOAD_LEN : 8;
             return true;
         }
     }
@@ -589,6 +596,10 @@ static void Transmit_Burst_50(void) {
  */
 
 int main(void) {
+    /* 0. Enable CPU2 Flash Instruction Cache & Prefetch so tight loops execute
+     *    out of CPU2 SRAM cache and resist PA turn-on / flash bus stalls. */
+    FLASH->C2ACR |= (FLASH_C2ACR_ICEN | FLASH_C2ACR_PRFTEN);
+
     /* 1. Low-level CPU2 hardware, clock, and RF switch init */
     Satellite_Hardware_Init();
     Satellite_Init(NULL);
@@ -702,10 +713,10 @@ int main(void) {
                 } else {
                     /* Format and transmit CW2 (Currents & Status Flags) */
                     snprintf(cwBeaconlive_msg2, sizeof(cwBeaconlive_msg2),
-                             "%d.%02dA %d.%02dA %d.%02dA %d %d",
-                             b2_data[0] / 100, (int)ABS(b2_data[0] % 100),
-                             b2_data[1] / 100, (int)ABS(b2_data[1] % 100),
-                             b2_data[2] / 100, (int)ABS(b2_data[2] % 100),
+                             "%s%d.%02dA %s%d.%02dA %s%d.%02dA %d %d",
+                             (b2_data[0] < 0) ? "-" : "", (int)ABS(b2_data[0] / 100), (int)ABS(b2_data[0] % 100),
+                             (b2_data[1] < 0) ? "-" : "", (int)ABS(b2_data[1] / 100), (int)ABS(b2_data[1] % 100),
+                             (b2_data[2] < 0) ? "-" : "", (int)ABS(b2_data[2] / 100), (int)ABS(b2_data[2] % 100),
                              (int)b2_data[3],
                              (int)b2_data[4]);
 
@@ -1109,8 +1120,9 @@ int main(void) {
                     bool is_adcs_cmd         = tcc.adcs;
                     bool is_epdm_cmd         = tcc.epdm;
                     bool is_hk_cmd           = tcc.hk;
+                    uint8_t ant_cmd          = tcc.ant_cmd;
 
-                    if (!is_flash_cmd && !is_erase_cmd && !is_dummy_cam_cmd && !is_cam_on_cmd && !is_cam_download_cmd && !is_ping_cmd && !is_hk_cmd && !is_adcs_cmd && !is_epdm_cmd) {
+                    if (!is_flash_cmd && !is_erase_cmd && !is_dummy_cam_cmd && !is_cam_on_cmd && !is_cam_download_cmd && !is_ping_cmd && !is_hk_cmd && !is_adcs_cmd && !is_epdm_cmd && ant_cmd == 0) {
                         uart1_printf("[M0+] COMMAND CHECK: UNRECOGNIZED / INVALID OPCODE (0x%02X 0x%02X 0x%02X) -> SENDING NACK\r\n",
                                      op0, op1, op2);
                         /* CW stays paused during NACK transmission */
@@ -1264,11 +1276,43 @@ int main(void) {
                                 }
                                 m4_ack_already_handled = true;
                             }
+                        } else if (ant_cmd != 0) {
+                            uart1_printf("\r\n>>> [M0+] ANT CMD (0x%02X) -> M4 <<<\r\n", op2);
+                            Satellite_Send_Ack_Accepted(SAT_MISSION_HK);
+                            Satellite_GMSK_Release();
+                            SHARED_FLASH_REQ->seq = 0;
+                            Sat_Forward_Command_To_M4(payload_ptr, payload_len);
+                            {
+                                uint32_t wait_ms = (ant_cmd == 1) ? 18000UL : 6000UL;
+                                uint32_t wait_start = HAL_GetTick();
+                                bool m4_done = false;
+                                while ((HAL_GetTick() - wait_start) < wait_ms) {
+                                    if (ipcc_m0_received(IPCC_CH_COMMAND)) {
+                                        ipcc_m0_clear(IPCC_CH_COMMAND);
+                                        m4_done = true;
+                                        break;
+                                    }
+                                    CPU2_Delay_Ms(20);
+                                }
+                                Satellite_Drain_Telemetry(b1_data, b2_data);
+                                if (m4_done && SHARED_FLASH_REQ->seq == 1) {
+                                    Satellite_Send_Ack_Completed(SAT_MISSION_HK);
+                                    if (ant_cmd == 1) {
+                                        /* Stay RF-silent while M4 resets into 30-min deploy hold */
+                                        Satellite_GMSK_Release();
+                                        CPU2_Delay_Ms(3000);
+                                    }
+                                } else {
+                                    Satellite_Send_Nack(SAT_ERR_DATA_MISSING, SAT_MISSION_HK);
+                                }
+                                m4_ack_already_handled = true;
+                            }
                         } else if (is_ping_cmd) {
-                            uart1_puts("\r\n>>> [M0+ DOWNLINK] PING RESPONSE <<<\r\n");
+                            uart1_puts("\r\n>>> [M0+ DOWNLINK] PING -> ALIVE! PONG <<<\r\n");
                             Satellite_Send_Ack_Accepted(SAT_MISSION_UNKNOWN);
                             Satellite_Send_Ping_Response();
                             Satellite_Send_Ack_Completed(SAT_MISSION_UNKNOWN);
+                            m4_ack_already_handled = true;
                         } else if (is_hk_cmd) {
                             uart1_puts("\r\n>>> [M0+ DOWNLINK] LIVE HK TELEMETRY (128 B combined ADC1/ADC2/IMU) <<<\r\n");
                             Satellite_Send_Ack_Accepted(SAT_MISSION_HK);

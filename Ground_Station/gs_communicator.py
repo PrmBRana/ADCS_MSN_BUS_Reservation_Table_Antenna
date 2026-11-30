@@ -1886,10 +1886,22 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
         MCU_ID_CAM, OPCODE_ADCS, 0x0000, 0x00000000, 0)
     epdm_hex, epdm_raw = build_telecommand_hex(
         MCU_ID_EPDM, OPCODE_EPDM, 0x0000, 0x00000000, 0)
+    ant_deploy_hex, ant_deploy_raw = build_telecommand_hex(
+        MCU_ID_OBC, bytes([0xDE, 0xEF, 0xAA]), 0x0000, 0x00000000, 0)
+    ant_reset_hex, ant_reset_raw = build_telecommand_hex(
+        MCU_ID_OBC, bytes([0xDE, 0xEF, 0xAB]), 0x0000, 0x00000000, 0)
+    ant_set_hex, ant_set_raw = build_telecommand_hex(
+        MCU_ID_OBC, bytes([0xDE, 0xEF, 0xAC]), 0x0000, 0x00000000, 0)
 
     preset_cmds = [
-        ("📡 Ping Satellite OBC (Ping -> ACK)",
+        ("📡 Ping Satellite Alive Check (53 01 1D D1 F5 -> ALIVE! PONG)",
          ping_raw, "Ping command sent (53 01 1D D1 F5 00 00 00 00 00 00 00 01)"),
+        ("🛰️ Antenna Deployment (53 01 DE EF AA - Stop All 30m -> 10s Burn PA8+PA15)",
+         ant_deploy_raw, f"Antenna deployment sent ({ant_deploy_hex})"),
+        ("🔄 Reset Antenna Flag (53 01 DE EF AB - Both Flashes -> 0)",
+         ant_reset_raw, f"Antenna flag reset sent ({ant_reset_hex})"),
+        ("✅ Set Antenna Flag (53 01 DE EF AC - Both Flashes -> 1)",
+         ant_set_raw, f"Antenna flag set sent ({ant_set_hex})"),
         ("📊 Request Live HK Telemetry (sat_health.txt)",
          hk_raw, f"HK request sent ({hk_hex})"),
         ("💾 Request Flash Storage Telemetry (5 Chunks @ 128B)",
@@ -3491,7 +3503,7 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
             return
 
         # Text lines
-        if "[SATELLITE-ACK]" in line or "ACK: CAM" in line or "ACK: PING" in line:
+        if "[SATELLITE-ACK]" in line or "ACK: CAM" in line or "ACK: PING" in line or "ALIVE!" in line or "PONG" in line:
             set_ack_received("Satellite ACK",
                              line.replace("[SATELLITE-ACK]", "").strip(),
                              is_ok=True)

@@ -175,6 +175,12 @@ static const uint8_t CMD_HK2[13]  = { 0x53, 0x01, 0x1D, 0xD2, 0xF2, 0x00, 0xF2,
                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
 static const uint8_t CMD_PING[13] = { 0x53, MCU_ID_OBC, 0x1D, 0xD1, 0xF5, 0x00, 0x00,
                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
+static const uint8_t CMD_ANT_DEPLOY[13] = { 0x53, MCU_ID_OBC, 0xDE, 0xEF, 0xAA, 0x00, 0x00,
+                                             0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+static const uint8_t CMD_ANT_RESET[13]  = { 0x53, MCU_ID_OBC, 0xDE, 0xEF, 0xAB, 0x00, 0x00,
+                                             0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+static const uint8_t CMD_ANT_SET[13]    = { 0x53, MCU_ID_OBC, 0xDE, 0xEF, 0xAC, 0x00, 0x00,
+                                             0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 static const uint8_t CMD_CAMON[13]    = CMD_CAM_ON_COMMAND;
 static const uint8_t CMD_CAMDOWN[13]  = CMD_CAM_DOWNLOAD_COMMAND;
 static const uint8_t CMD_DUMMYCAM[13] = CMD_DUMMY_CAM_COMMAND;
@@ -1357,8 +1363,21 @@ void GS_Handle_Command_Line(const char *p)
     /* Ping */
     else if (strcmp(u, "P") == 0 || strcmp(u, "PING") == 0 ||
              strcmp(u, "PING SATELLITE") == 0 || strcmp(u, "PING OBC") == 0) {
-        uart2_puts(">>> [UPLINK] PING\r\n");
+        uart2_puts(">>> [UPLINK] PING (ALIVE! PONG)\r\n");
         SEND13(CMD_PING);
+    }
+    /* Antenna deployment & flag set/reset */
+    else if (strcmp(u, "ANTDEPLOY") == 0 || strcmp(u, "DEPLOY") == 0) {
+        uart2_puts(">>> [UPLINK] ANTENNA DEPLOYMENT (53 01 DE EF AA)\r\n");
+        SEND13(CMD_ANT_DEPLOY);
+    }
+    else if (strcmp(u, "ANTRESET") == 0) {
+        uart2_puts(">>> [UPLINK] RESET ANTENNA FLAG -> 0 (53 01 DE EF AB)\r\n");
+        SEND13(CMD_ANT_RESET);
+    }
+    else if (strcmp(u, "ANTSET") == 0) {
+        uart2_puts(">>> [UPLINK] SET ANTENNA FLAG -> 1 (53 01 DE EF AC)\r\n");
+        SEND13(CMD_ANT_SET);
     }
     /* Burst test */
     else if (strcmp(u, "COMMAND") == 0 || strcmp(u, "BURST") == 0) {

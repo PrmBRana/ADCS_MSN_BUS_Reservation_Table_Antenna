@@ -80,6 +80,13 @@ namespace OpenBirdsOperation
             this.btn_clear = new System.Windows.Forms.Button();
             this.trackingCheckBox = new System.Windows.Forms.CheckBox();
             this.RxDataTextBox = new System.Windows.Forms.RichTextBox();
+            this.panelPongBox = new System.Windows.Forms.Panel();
+            this.lblPongTitle = new System.Windows.Forms.Label();
+            this.lblPongStatus = new System.Windows.Forms.Label();
+            this.btnSendPing = new System.Windows.Forms.Button();
+            this.btnClearPong = new System.Windows.Forms.Button();
+            this.lblPongCount = new System.Windows.Forms.Label();
+            this.PongRxTextBox = new System.Windows.Forms.RichTextBox();
             this.panelCwLive = new System.Windows.Forms.Panel();
             this.lblCwMainTitle = new System.Windows.Forms.Label();
             this.lblCwMainState = new System.Windows.Forms.Label();
@@ -148,6 +155,7 @@ namespace OpenBirdsOperation
             ((System.ComponentModel.ISupportInitialize)(this.pictureBox1)).BeginInit();
             this.mainTabControl.SuspendLayout();
             this.tabPage1.SuspendLayout();
+            this.panelPongBox.SuspendLayout();
             this.panelCwLive.SuspendLayout();
             this.tabPage2.SuspendLayout();
             this.groupBox5.SuspendLayout();
@@ -654,6 +662,7 @@ namespace OpenBirdsOperation
             this.tabPage1.Controls.Add(this.buttonMinus500Hz);
             this.tabPage1.Controls.Add(this.buttonMinus1kHz);
             this.tabPage1.Controls.Add(this.panelCwLive);
+            this.tabPage1.Controls.Add(this.panelPongBox);
             this.tabPage1.Controls.Add(this.RxDataTextBox);
             this.tabPage1.Controls.Add(this.buttonMinus5kHz);
             this.tabPage1.Controls.Add(this.label5);
@@ -819,7 +828,7 @@ namespace OpenBirdsOperation
             this.RxDataTextBox.Margin = new System.Windows.Forms.Padding(2);
             this.RxDataTextBox.Name = "RxDataTextBox";
             this.RxDataTextBox.ScrollBars = System.Windows.Forms.RichTextBoxScrollBars.ForcedBoth;
-            this.RxDataTextBox.Size = new System.Drawing.Size(731, 196);
+            this.RxDataTextBox.Size = new System.Drawing.Size(465, 196);
             this.RxDataTextBox.TabIndex = 14;
             this.RxDataTextBox.Text = "";
             this.RxDataTextBox.WordWrap = false;
@@ -827,6 +836,110 @@ namespace OpenBirdsOperation
             this.RxDataTextBox.VScroll += new System.EventHandler(this.RxDataTextBox_VScroll);
             this.RxDataTextBox.TextChanged += new System.EventHandler(this.RxDataTextBox_TextChanged);
             this.RxDataTextBox.PreviewKeyDown += new System.Windows.Forms.PreviewKeyDownEventHandler(this.RxDataTextBox_PreviewKeyDown);
+            // 
+            // panelPongBox
+            // 
+            this.panelPongBox.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Bottom) 
+            | System.Windows.Forms.AnchorStyles.Right)));
+            this.panelPongBox.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(15)))), ((int)(((byte)(23)))), ((int)(((byte)(42)))));
+            this.panelPongBox.BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
+            this.panelPongBox.Controls.Add(this.PongRxTextBox);
+            this.panelPongBox.Controls.Add(this.lblPongCount);
+            this.panelPongBox.Controls.Add(this.btnClearPong);
+            this.panelPongBox.Controls.Add(this.btnSendPing);
+            this.panelPongBox.Controls.Add(this.lblPongStatus);
+            this.panelPongBox.Controls.Add(this.lblPongTitle);
+            this.panelPongBox.Location = new System.Drawing.Point(482, 234);
+            this.panelPongBox.Name = "panelPongBox";
+            this.panelPongBox.Size = new System.Drawing.Size(260, 196);
+            this.panelPongBox.TabIndex = 54;
+            // 
+            // lblPongTitle
+            // 
+            this.lblPongTitle.AutoSize = true;
+            this.lblPongTitle.Font = new System.Drawing.Font("MS Gothic", 9F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.lblPongTitle.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(56)))), ((int)(((byte)(189)))), ((int)(((byte)(248)))));
+            this.lblPongTitle.Location = new System.Drawing.Point(6, 6);
+            this.lblPongTitle.Name = "lblPongTitle";
+            this.lblPongTitle.Size = new System.Drawing.Size(84, 12);
+            this.lblPongTitle.TabIndex = 0;
+            this.lblPongTitle.Text = "PING / PONG";
+            // 
+            // lblPongStatus
+            // 
+            this.lblPongStatus.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(51)))), ((int)(((byte)(65)))), ((int)(((byte)(85)))));
+            this.lblPongStatus.Font = new System.Drawing.Font("MS Gothic", 8.5F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.lblPongStatus.ForeColor = System.Drawing.Color.White;
+            this.lblPongStatus.Location = new System.Drawing.Point(96, 4);
+            this.lblPongStatus.Name = "lblPongStatus";
+            this.lblPongStatus.Size = new System.Drawing.Size(74, 17);
+            this.lblPongStatus.TabIndex = 1;
+            this.lblPongStatus.Text = "IDLE";
+            this.lblPongStatus.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
+            // 
+            // btnSendPing
+            // 
+            this.btnSendPing.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(29)))), ((int)(((byte)(78)))), ((int)(((byte)(216)))));
+            this.btnSendPing.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnSendPing.FlatAppearance.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(96)))), ((int)(((byte)(165)))), ((int)(((byte)(250)))));
+            this.btnSendPing.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
+            this.btnSendPing.Font = new System.Drawing.Font("Microsoft Sans Serif", 7.2F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.btnSendPing.ForeColor = System.Drawing.Color.White;
+            this.btnSendPing.Location = new System.Drawing.Point(174, 3);
+            this.btnSendPing.Margin = new System.Windows.Forms.Padding(0);
+            this.btnSendPing.Name = "btnSendPing";
+            this.btnSendPing.Size = new System.Drawing.Size(44, 19);
+            this.btnSendPing.TabIndex = 2;
+            this.btnSendPing.Text = "PING";
+            this.btnSendPing.UseVisualStyleBackColor = false;
+            this.btnSendPing.Click += new System.EventHandler(this.btnSendPing_Click);
+            // 
+            // btnClearPong
+            // 
+            this.btnClearPong.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(51)))), ((int)(((byte)(65)))), ((int)(((byte)(85)))));
+            this.btnClearPong.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnClearPong.FlatAppearance.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(100)))), ((int)(((byte)(116)))), ((int)(((byte)(139)))));
+            this.btnClearPong.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
+            this.btnClearPong.Font = new System.Drawing.Font("Microsoft Sans Serif", 7.2F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.btnClearPong.ForeColor = System.Drawing.Color.White;
+            this.btnClearPong.Location = new System.Drawing.Point(221, 3);
+            this.btnClearPong.Margin = new System.Windows.Forms.Padding(0);
+            this.btnClearPong.Name = "btnClearPong";
+            this.btnClearPong.Size = new System.Drawing.Size(33, 19);
+            this.btnClearPong.TabIndex = 3;
+            this.btnClearPong.Text = "Clr";
+            this.btnClearPong.UseVisualStyleBackColor = false;
+            this.btnClearPong.Click += new System.EventHandler(this.btnClearPong_Click);
+            // 
+            // lblPongCount
+            // 
+            this.lblPongCount.AutoSize = true;
+            this.lblPongCount.Font = new System.Drawing.Font("MS Gothic", 8.5F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.lblPongCount.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(74)))), ((int)(((byte)(222)))), ((int)(((byte)(128)))));
+            this.lblPongCount.Location = new System.Drawing.Point(6, 25);
+            this.lblPongCount.Name = "lblPongCount";
+            this.lblPongCount.Size = new System.Drawing.Size(196, 12);
+            this.lblPongCount.TabIndex = 4;
+            this.lblPongCount.Text = "Pong Received: 0  (Ping: 0)";
+            // 
+            // PongRxTextBox
+            // 
+            this.PongRxTextBox.Anchor = ((System.Windows.Forms.AnchorStyles)((((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Bottom) 
+            | System.Windows.Forms.AnchorStyles.Left) 
+            | System.Windows.Forms.AnchorStyles.Right)));
+            this.PongRxTextBox.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(2)))), ((int)(((byte)(6)))), ((int)(((byte)(23)))));
+            this.PongRxTextBox.BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
+            this.PongRxTextBox.Font = new System.Drawing.Font("MS Gothic", 8.5F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.PongRxTextBox.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(74)))), ((int)(((byte)(222)))), ((int)(((byte)(128)))));
+            this.PongRxTextBox.Location = new System.Drawing.Point(5, 42);
+            this.PongRxTextBox.Margin = new System.Windows.Forms.Padding(2);
+            this.PongRxTextBox.Name = "PongRxTextBox";
+            this.PongRxTextBox.ReadOnly = true;
+            this.PongRxTextBox.ScrollBars = System.Windows.Forms.RichTextBoxScrollBars.ForcedVertical;
+            this.PongRxTextBox.Size = new System.Drawing.Size(248, 148);
+            this.PongRxTextBox.TabIndex = 5;
+            this.PongRxTextBox.Text = "";
+            this.PongRxTextBox.WordWrap = false;
             // 
             // panelCwLive
             // 
@@ -1603,6 +1716,8 @@ namespace OpenBirdsOperation
             this.RadioMode.PerformLayout();
             ((System.ComponentModel.ISupportInitialize)(this.pictureBox1)).EndInit();
             this.mainTabControl.ResumeLayout(false);
+            this.panelPongBox.ResumeLayout(false);
+            this.panelPongBox.PerformLayout();
             this.panelCwLive.ResumeLayout(false);
             this.panelCwLive.PerformLayout();
             this.tabPage1.ResumeLayout(false);
@@ -1726,6 +1841,13 @@ namespace OpenBirdsOperation
         private System.Windows.Forms.PictureBox pictureBox2;
         private System.Windows.Forms.PictureBox pictureBox3;
         private System.Windows.Forms.RichTextBox RxDataTextBox;
+        private System.Windows.Forms.Panel panelPongBox;
+        private System.Windows.Forms.Label lblPongTitle;
+        private System.Windows.Forms.Label lblPongStatus;
+        private System.Windows.Forms.Button btnSendPing;
+        private System.Windows.Forms.Button btnClearPong;
+        private System.Windows.Forms.Label lblPongCount;
+        private System.Windows.Forms.RichTextBox PongRxTextBox;
         private System.Windows.Forms.Button btn_beacon_parser;
         private System.Windows.Forms.Button button_hk_data_parser;
         private System.Windows.Forms.Button button_camera_parser;

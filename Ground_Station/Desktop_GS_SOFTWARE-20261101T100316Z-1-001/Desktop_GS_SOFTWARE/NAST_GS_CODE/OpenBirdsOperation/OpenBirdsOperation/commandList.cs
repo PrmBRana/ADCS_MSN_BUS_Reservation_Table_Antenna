@@ -224,7 +224,10 @@ namespace OpenBirdsOperation
             dataGridView1.Rows.Add("5304CC5EBE00D0000000000045", "Dummy Camera Capture to Flash (MSN+CAM -> ADCS / DC)", "Camera");
             dataGridView1.Rows.Add("5304CC5EBC0000000000000000", "Real Camera Capture to Flash (MSN+0xCA -> ADCS / CAMON)", "Camera");
             dataGridView1.Rows.Add("5304CC5EBD0000000000000000", "Camera Data Downlink - Real & Dummy from Flash (CAM)", "Camera");
-            dataGridView1.Rows.Add("53011DD1F50000000000000001", "Ping Satellite OBC (PING -> ACK)", "OBC");
+            dataGridView1.Rows.Add("53011DD1F50000000000000001", "Ping Satellite Alive Check (PING -> ALIVE! PONG)", "OBC");
+            dataGridView1.Rows.Add("5301DEEFAA0000000000000000", "Antenna Deployment (Stop All 30m -> 10s Burn PA8+PA15 & Flag=1)", "OBC");
+            dataGridView1.Rows.Add("5301DEEFAB0000000000000000", "Reset Antenna Deployment Flag (Both Flashes -> 0)", "OBC");
+            dataGridView1.Rows.Add("5301DEEFAC0000000000000000", "Set Antenna Deployment Flag (Both Flashes -> 1)", "OBC");
             dataGridView1.Rows.Add("5303A053CF0000000000000001", "ADCS ON: Run ADCS Mission (Opcode A0 53 CF)", "ADCS");
             dataGridView1.Rows.Add("5305ECCFCF0000000000000001", "EPDM ON: Run EPDM Mission (Opcode EC CF CF)", "EPDM");
         }

@@ -76,6 +76,9 @@ namespace OpenBirdsOperation
         private bool ReceivedDataKissFrameFlag = false;
 
         int receivedPacketNumber = 0;
+        private int pingSentCount = 0;
+        private int pongReceivedCount = 0;
+        private DateTime lastPongUtc = DateTime.MinValue;
 
         public commandList commandList;
 
@@ -761,84 +764,52 @@ namespace OpenBirdsOperation
                 return;
             }
 
+            if (!TncPortConnected)
+            {
+                Console.WriteLine("TX aborted: TNC / Pluto+ SDR is not connected.");
+                MessageBox.Show(
+                    "Not connected to Pluto+ SDR or TNC serial port.\nPlease click Connect first before transmitting.",
+                    "Not Connected",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+
             TransmitButton.Enabled = false;
-            //byte[] packet = Sending_command.ToString().Split(' ').Select(s => Convert.ToByte(s, 16)).ToArray();
-            //byte[] packet_withB = new byte[packet.Length + 1];
-            //packet_withB[0] = (byte)'B';     //'B' it is for Addnics receiver
-            //Buffer.BlockCopy(packet, 0, packet_withB, 1, packet.Length);
-            //byte[] KISSframe_toTNC = AX25packetToKISSframe(packet_withB);
-            ////            byte[] KISSframe_toTNC = AX25packetToKISSframe(packet);
-
-            //FmdRadioButton.Checked = true;
-            await Task.Delay(100);
-
-            ChangeUplinkFrequency();
-            await Task.Delay(750);
-
-            // Normalize HK1 / HK2 data_id (bytes 5..6 must be 00 F2 per gs_communicator.py / gs_app.c)
-            string normHex = Sending_command.Trim().ToUpper();
-            if (normHex.StartsWith("53 01 1D D1 F2 00 00 "))
+            try
             {
-                normHex = "53 01 1D D1 F2 00 F2 " + normHex.Substring(21);
-                Sending_command = normHex;
-                Command_HEX.Text = normHex;
-            }
-            else if (normHex.StartsWith("53 01 1D D2 F2 00 00 "))
-            {
-                normHex = "53 01 1D D2 F2 00 F2 " + normHex.Substring(21);
-                Sending_command = normHex;
-                Command_HEX.Text = normHex;
-            }
+                //byte[] packet = Sending_command.ToString().Split(' ').Select(s => Convert.ToByte(s, 16)).ToArray();
+                //byte[] packet_withB = new byte[packet.Length + 1];
+                //packet_withB[0] = (byte)'B';     //'B' it is for Addnics receiver
+                //Buffer.BlockCopy(packet, 0, packet_withB, 1, packet.Length);
+                //byte[] KISSframe_toTNC = AX25packetToKISSframe(packet_withB);
+                ////            byte[] KISSframe_toTNC = AX25packetToKISSframe(packet);
 
-            if (TncPortConnected)
-            {
-                string cleanHex = Sending_command.Trim().ToUpper();
-                if (plutoSdrConnected && plutoSdrLink != null && plutoSdrLink.IsConnected)
+                //FmdRadioButton.Checked = true;
+                await Task.Delay(100);
+
+                ChangeUplinkFrequency();
+                await Task.Delay(750);
+
+                // Normalize HK1 / HK2 data_id (bytes 5..6 must be 00 F2 per gs_communicator.py / gs_app.c)
+                string normHex = Sending_command.Trim().ToUpper();
+                if (normHex.StartsWith("53 01 1D D1 F2 00 00 "))
                 {
-                    if (cleanHex.StartsWith("53 04 CC 5E BD") ||
-                        cleanHex.StartsWith("53 01 1D D2 F5") ||
-                        cleanHex.StartsWith("53 01 1D D2 F6"))
-                    {
-                        camHistoryLines.Clear();
-                    }
-                    string hexPayloadStr = cleanHex.StartsWith("HEX ") ? cleanHex.Substring(4).Trim() : cleanHex;
-                    string[] hexTokens = hexPayloadStr.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                    byte[] payloadBytes = new byte[hexTokens.Length];
-                    for (int hi = 0; hi < hexTokens.Length; hi++)
-                    {
-                        payloadBytes[hi] = Convert.ToByte(hexTokens[hi], 16);
-                    }
-                    plutoSdrLink.TransmitPayload(payloadBytes, cleanHex);
+                    normHex = "53 01 1D D1 F2 00 F2 " + normHex.Substring(21);
+                    Sending_command = normHex;
+                    Command_HEX.Text = normHex;
                 }
-                else
+                else if (normHex.StartsWith("53 01 1D D2 F2 00 00 "))
                 {
-                    string uplinkCommand;
+                    normHex = "53 01 1D D2 F2 00 F2 " + normHex.Substring(21);
+                    Sending_command = normHex;
+                    Command_HEX.Text = normHex;
+                }
 
-                    // Match gs_communicator.py & gs_app.c built-in command handlers
-                    // DC    (53 04 CC 5E BE ...): Dummy Camera Capture ('MSN'+'CAM' -> ADCS -> Flash CAM partition, NO immediate downlink)
-                    // CAMON (53 04 CC 5E BC ...): Real Camera Capture  ('MSN'+0xCA  -> ADCS -> Flash CAM partition, NO immediate downlink)
-                    // CAM   (53 04 CC 5E BD ...): Unified Camera Data Downlink (streams stored Real or Dummy image from Flash CAM partition)
-                    if (cleanHex == "53 04 CC 5E BE 00 D0 00 00 00 00 00 45")
-                    {
-                        uplinkCommand = "DC";
-                    }
-                    else if (cleanHex.StartsWith("53 04 CC 5E BC "))
-                    {
-                        uplinkCommand = "CAMON";
-                    }
-                    else if (cleanHex == "53 01 1D D1 F2 00 F2 00 00 00 00 00 01")
-                    {
-                        uplinkCommand = "HK1";
-                    }
-                    else if (cleanHex == "53 01 1D D2 F2 00 F2 00 00 00 00 00 01")
-                    {
-                        uplinkCommand = "HK2";
-                    }
-                    else if (cleanHex == "53 01 1D D1 F5 00 00 00 00 00 00 00 01")
-                    {
-                        uplinkCommand = "PING";
-                    }
-                    else
+                if (TncPortConnected)
+                {
+                    string cleanHex = Sending_command.Trim().ToUpper();
+                    if (plutoSdrConnected && plutoSdrLink != null && plutoSdrLink.IsConnected)
                     {
                         if (cleanHex.StartsWith("53 04 CC 5E BD") ||
                             cleanHex.StartsWith("53 01 1D D2 F5") ||
@@ -846,24 +817,95 @@ namespace OpenBirdsOperation
                         {
                             camHistoryLines.Clear();
                         }
-                        uplinkCommand = cleanHex.StartsWith("HEX ") ? cleanHex : "HEX " + cleanHex;
+                        string hexPayloadStr = cleanHex.StartsWith("HEX ") ? cleanHex.Substring(4).Trim() : cleanHex;
+                        string[] hexTokens = hexPayloadStr.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                        byte[] payloadBytes = new byte[hexTokens.Length];
+                        for (int hi = 0; hi < hexTokens.Length; hi++)
+                        {
+                            payloadBytes[hi] = Convert.ToByte(hexTokens[hi], 16);
+                        }
+                        plutoSdrLink.TransmitPayload(payloadBytes, cleanHex);
+                        if (cleanHex.StartsWith("53 01 1D D1 F5"))
+                        {
+                            RecordPingSent();
+                        }
                     }
+                    else if (plutoSdrConnected)
+                    {
+                        Console.WriteLine("TX error: Pluto+ SDR TCP link is disconnected.");
+                        this.RxDataTextBox.AppendText("[ERROR] Pluto+ SDR TCP link disconnected — reconnect to GNU Radio.\n");
+                    }
+                    else
+                    {
+                        string uplinkCommand;
 
-                    TncPort.WriteLine(uplinkCommand);
+                        // Match gs_communicator.py & gs_app.c built-in command handlers
+                        // DC    (53 04 CC 5E BE ...): Dummy Camera Capture ('MSN'+'CAM' -> ADCS -> Flash CAM partition, NO immediate downlink)
+                        // CAMON (53 04 CC 5E BC ...): Real Camera Capture  ('MSN'+0xCA  -> ADCS -> Flash CAM partition, NO immediate downlink)
+                        // CAM   (53 04 CC 5E BD ...): Unified Camera Data Downlink (streams stored Real or Dummy image from Flash CAM partition)
+                        if (cleanHex == "53 04 CC 5E BE 00 D0 00 00 00 00 00 45")
+                        {
+                            uplinkCommand = "DC";
+                        }
+                        else if (cleanHex.StartsWith("53 04 CC 5E BC "))
+                        {
+                            uplinkCommand = "CAMON";
+                        }
+                        else if (cleanHex == "53 01 1D D1 F2 00 F2 00 00 00 00 00 01")
+                        {
+                            uplinkCommand = "HK1";
+                        }
+                        else if (cleanHex == "53 01 1D D2 F2 00 F2 00 00 00 00 00 01")
+                        {
+                            uplinkCommand = "HK2";
+                        }
+                        else if (cleanHex == "53 01 1D D1 F5 00 00 00 00 00 00 00 01" ||
+                                 cleanHex == "53 01 1D D1 F5 00 00 00 00 00 00 00 00")
+                        {
+                            uplinkCommand = "PING";
+                        }
+                        else
+                        {
+                            if (cleanHex.StartsWith("53 04 CC 5E BD") ||
+                                cleanHex.StartsWith("53 01 1D D2 F5") ||
+                                cleanHex.StartsWith("53 01 1D D2 F6"))
+                            {
+                                camHistoryLines.Clear();
+                            }
+                            uplinkCommand = cleanHex.StartsWith("HEX ") ? cleanHex : "HEX " + cleanHex;
+                        }
+
+                        TncPort.WriteLine(uplinkCommand);
+                        if (cleanHex.StartsWith("53 01 1D D1 F5"))
+                        {
+                            RecordPingSent();
+                        }
+                    }
+                }
+
+                await Task.Delay(750);
+                ChangeDownlinkFrequency();
+                DateTime dt = DateTime.UtcNow;
+                string time = dt.ToString("yyyy/MM/dd HH:mm:ss");
+
+                //            RxDataTextBox.Text += "#(" + time + ")" + " CMD: " + Sending_command + "\n";
+                this.RxDataTextBox.Focus();
+                this.RxDataTextBox.AppendText("#(" + time + ")" + " CMD: " + Sending_command + "\n\n\n\n");
+
+                await Task.Delay(500);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("TX error: " + ex.Message);
+                try { this.RxDataTextBox.AppendText("[TX ERROR] " + ex.Message + "\n"); } catch { }
+            }
+            finally
+            {
+                if (TncPortConnected)
+                {
+                    TransmitButton.Enabled = true;
                 }
             }
-
-            await Task.Delay(750);
-            ChangeDownlinkFrequency();
-            DateTime dt = DateTime.UtcNow;
-            string time = dt.ToString("yyyy/MM/dd HH:mm:ss");
-
-            //            RxDataTextBox.Text += "#(" + time + ")" + " CMD: " + Sending_command + "\n";
-            this.RxDataTextBox.Focus();
-            this.RxDataTextBox.AppendText("#(" + time + ")" + " CMD: " + Sending_command + "\n\n\n\n");
-
-            await Task.Delay(500);
-            TransmitButton.Enabled = true;
         }
 
         public void TransmitDummyCameraCommand()
@@ -2378,10 +2420,107 @@ namespace OpenBirdsOperation
                 done ? Color.FromArgb(21, 128, 61) : Color.FromArgb(37, 99, 235));
         }
 
+        private void UpdatePongHeader(string statusText, Color statusBg)
+        {
+            if (lblPongCount != null)
+            {
+                lblPongCount.Text = $"Pong Received: {pongReceivedCount}  (Ping: {pingSentCount})";
+            }
+            if (lblPongStatus != null && statusText != null)
+            {
+                lblPongStatus.Text = statusText;
+                lblPongStatus.BackColor = statusBg;
+                lblPongStatus.ForeColor = Color.White;
+            }
+        }
+
+        private void RecordPingSent()
+        {
+            pingSentCount++;
+            UpdatePongHeader("WAITING", Color.FromArgb(180, 83, 9));
+        }
+
+        private void RecordPongReceived(string line)
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+            // PlutoSdrLink emits TEXT:, [SATELLITE-ACK], and JSON lines for one frame;
+            // debounce within 1000 ms so one satellite PONG counts as 1 entry.
+            if ((nowUtc - lastPongUtc).TotalMilliseconds < 1000.0)
+            {
+                return;
+            }
+            lastPongUtc = nowUtc;
+            pongReceivedCount++;
+
+            string cleanMsg = line.Trim();
+            Match mJson = Regex.Match(cleanMsg, "\"msg\"\\s*:\\s*\"([^\"]+)\"");
+            if (mJson.Success)
+            {
+                cleanMsg = mJson.Groups[1].Value.Trim();
+            }
+            else if (cleanMsg.IndexOf("[SATELLITE-ACK]", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                int idx = cleanMsg.IndexOf("[SATELLITE-ACK]", StringComparison.OrdinalIgnoreCase) + "[SATELLITE-ACK]".Length;
+                cleanMsg = cleanMsg.Substring(idx).Trim();
+            }
+            else if (cleanMsg.StartsWith("TEXT:", StringComparison.OrdinalIgnoreCase))
+            {
+                cleanMsg = cleanMsg.Substring(5).Trim();
+            }
+            if (string.IsNullOrWhiteSpace(cleanMsg))
+            {
+                cleanMsg = "ALIVE! PONG";
+            }
+
+            UpdatePongHeader("ALIVE!", Color.FromArgb(21, 128, 61));
+
+            if (PongRxTextBox != null && !PongRxTextBox.IsDisposed)
+            {
+                string ts = DateTime.Now.ToString("HH:mm:ss");
+                PongRxTextBox.AppendText($"{pongReceivedCount}. [{ts}] {cleanMsg}\n");
+                PongRxTextBox.SelectionStart = PongRxTextBox.TextLength;
+                PongRxTextBox.ScrollToCaret();
+            }
+        }
+
+        private void btnSendPing_Click(object sender, EventArgs e)
+        {
+            Command_HEX.Text = "53 01 1D D1 F5 00 00 00 00 00 00 00 01";
+            Comments.Text = "Ping Satellite Alive Check (PING -> ALIVE! PONG)";
+            var _ = Transmit_async();
+        }
+
+        private void btnClearPong_Click(object sender, EventArgs e)
+        {
+            pingSentCount = 0;
+            pongReceivedCount = 0;
+            lastPongUtc = DateTime.MinValue;
+            if (PongRxTextBox != null && !PongRxTextBox.IsDisposed)
+            {
+                PongRxTextBox.Clear();
+            }
+            UpdatePongHeader("IDLE", Color.FromArgb(51, 65, 85));
+        }
+
         public void ProcessIncomingCwLine(string rawLine)
         {
             if (string.IsNullOrWhiteSpace(rawLine)) return;
             string line = rawLine.Trim();
+
+            bool isTxEcho = line.StartsWith(">>>", StringComparison.Ordinal) ||
+                            line.IndexOf("[PLUTO TX]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            line.IndexOf("[UPLINK]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            line.IndexOf("CMD:", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            bool isPongLine = !isTxEcho &&
+                              (line.IndexOf("ALIVE!", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               line.IndexOf("PONG", StringComparison.OrdinalIgnoreCase) >= 0);
+
+            if (isPongLine)
+            {
+                RecordPongReceived(line);
+                return;
+            }
 
             bool isCwLine = line.Contains("\"CWRX\"") || line.Contains("\"CWSIG\"") ||
                             line.Contains("\"CWCAR\"") || line.Contains("\"CWCHAR\"") ||

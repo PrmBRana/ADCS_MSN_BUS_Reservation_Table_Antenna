@@ -42,6 +42,7 @@
  ****************************************************************************/
 
 #include <nuttx/config.h>
+#include <nuttx/arch.h>
 #include <nuttx/irq.h>
 
 #include <stdio.h>
@@ -98,24 +99,42 @@ FAR struct spi_dev_s *stm32wl5_spibus_initialize(int bus);
 #define ADC2_DEVPATH        "/dev/adc1"
 #define ADS7953_CHANNELS    16
 
-/* ADS7953 full-scale */
+/* ADS7953 full-scale:
+ * Sheet 6 (No OBC v84): REF1 = REF3125-Q1 (2.500V), +VA = MAIN_3.3V -> Range 1 (0..2.500V)
+ */
 
-#define ADC_VREF_FULLSCALE  5.000f
+#define ADC_VREF_FULLSCALE  2.500f
 #define ADC_MAX_COUNTS      4095.0f
 
-/* NTC parameters */
+/* ADC1 voltage divider (Sheet 6): R_top = 1.1k, R_bot = 931R -> V_in = V_pin * (2031 / 931) */
+#define ADC1_VDIV_SLOPE     ((1100.0f + 931.0f) / 931.0f)
+
+/* ADC2 shunt current amps (Sheets 1-3): LMP8640-T (Gain = 20 V/V) + 25mR shunt -> 0.500 V/A */
+#define LMP8640_CURR_SLOPE  (1.0f / (20.0f * 0.025f))
+
+/* ADC2 Hall-effect bidirectional sensors (Sheet 1 U13/U35/U36):
+ * ACS722LLCTR-05AB (VCC = 3.3V): V_Q(0A) = 1.650V, Sensitivity = 0.264 V/A
+ *   I(A) = (V_pin - 1.650) / 0.264 = V_pin * 3.787879 - 6.2500
+ */
+#define ACS722_ZERO_V       1.650f
+#define ACS722_SENS_V_PER_A 0.264f
+#define ACS722_CURR_SLOPE   (1.0f / ACS722_SENS_V_PER_A)
+#define ACS722_CURR_OFFSET  (-ACS722_ZERO_V / ACS722_SENS_V_PER_A)
+
+/* NTC parameters (Sheet 6: all 10k pull-ups are tied to REF = 2.500V) */
 
 #define NTC_R_PULLUP        10000.0f
-#define NTC_V_SUPPLY        3.300f
+#define NTC_V_SUPPLY        2.500f
 #define NTC_R0              10000.0f
 #define NTC_BETA            3950.0f
 #define NTC_T0              298.15f
 
 /* Detection thresholds */
 
-#define SOLAR_V_THRESHOLD   0.250f
-#define SOLAR_I_THRESHOLD   0.015f
-#define IDLE_I_THRESHOLD    0.010f
+#define SOLAR_V_THRESHOLD   0.120f
+#define SOLAR_I_THRESHOLD   0.008f
+#define IDLE_I_THRESHOLD    0.005f
+#define HALL_I_DEADBAND_A   0.020f
 
 /* ============================================================================
  * Watchdog (PB8 always HIGH), 24h Global Reset (PA11), & Satellite Lifetime
@@ -146,6 +165,10 @@ FAR struct spi_dev_s *stm32wl5_spibus_initialize(int bus);
 #define SAT_STATUS_INT_FLASH_OK     (1UL << 3)  /* Internal WL55 flash synced */
 #define SAT_STATUS_EXT_FLASH_OK     (1UL << 4)  /* External Micron imp_flags synced */
 
+#define SAT_STATUS_ANT_DEPLOYED     (1UL << 5)  /* Antenna deployment completed */
+#define ANT_DEPLOY_WAIT_SEC         1800UL      /* 30 minutes after boot */
+#define ANT_BURNER_DURATION_SEC     10UL        /* 10 seconds burn wire + EN_UNREG ON */
+#define ANT_UNREG_SETTLE_US         200000U     /* 200 ms settle after EN_UNREG HIGH */
 /* 32 bytes (4 x 64-bit double-words for STM32WL55 internal flash) */
 struct sat_lifetime_flags_s
 {
@@ -163,6 +186,10 @@ _Static_assert(sizeof(struct sat_lifetime_flags_s) == 32,
                "sat_lifetime_flags_s must be 32 bytes (8-byte aligned)");
 
 static struct sat_lifetime_flags_s g_sat_flags;
+static bool g_sat_flags_boot_initialized = false;
+static int16_t g_last_b2_i3v3 = 0;
+static int16_t g_last_b2_i5v  = 0;
+static int16_t g_last_b2_ibat = 0;
 
 /* Telemetry acquisition cadence */
 
@@ -192,8 +219,10 @@ enum adc_channel_type_e
   CHANNEL_TYPE_VOLT = 0,
   CHANNEL_TYPE_SOLAR_V,
   CHANNEL_TYPE_TEMP,
+  CHANNEL_TYPE_TEMP_LMT84,
   CHANNEL_TYPE_CURR,
   CHANNEL_TYPE_SOLAR_I,
+  CHANNEL_TYPE_HALL_I,
   CHANNEL_TYPE_NC
 };
 
@@ -275,47 +304,47 @@ static volatile bool   g_camera_capture_active = false;
 static const struct adc_channel_cfg_s
 g_adc1_cfg[ADS7953_CHANNELS] =
 {
-  { "ADC_BAT_MON",    CHANNEL_TYPE_VOLT,    "V",  1.0f, 0.0f, false },
-  { "TOTAL_SOLAR_V",  CHANNEL_TYPE_SOLAR_V, "V",  1.0f, 0.0f, false },
-  { "RAW_VOLT",       CHANNEL_TYPE_VOLT,    "V",  1.0f, 0.0f, false },
-  { "SP5_VOLT",       CHANNEL_TYPE_SOLAR_V, "V",  1.0f, 0.0f, false },
-  { "SP4_VOLT",       CHANNEL_TYPE_SOLAR_V, "V",  1.0f, 0.0f, false },
-  { "SP3_VOLT",       CHANNEL_TYPE_SOLAR_V, "V",  1.0f, 0.0f, false },
-  { "SP1_VOLT",       CHANNEL_TYPE_SOLAR_V, "V",  1.0f, 0.0f, false },
-  { "SP2_VOLT",       CHANNEL_TYPE_SOLAR_V, "V",  1.0f, 0.0f, false },
-  { "ANT_TEMP",       CHANNEL_TYPE_TEMP,    "C",  1.0f, 0.0f, false },
-  { "BATT_TEMP",      CHANNEL_TYPE_TEMP,    "C",  1.0f, 0.0f, false },
-  { "TEMP_BPB",       CHANNEL_TYPE_TEMP,    "C",  1.0f, 0.0f, false },
-  { "TEMP1",          CHANNEL_TYPE_TEMP,    "C",  1.0f, 0.0f, false },
-  { "TEMP5",          CHANNEL_TYPE_TEMP,    "C",  1.0f, 0.0f, false },
-  { "TEMP4",          CHANNEL_TYPE_TEMP,    "C",  1.0f, 0.0f, false },
-  { "TEMP3",          CHANNEL_TYPE_TEMP,    "C",  1.0f, 0.0f, false },
-  { "TEMP2",          CHANNEL_TYPE_TEMP,    "C",  1.0f, 0.0f, false },
+  { "ADC_BAT_MON",    CHANNEL_TYPE_VOLT,       "V",  ADC1_VDIV_SLOPE, 0.0f, false },
+  { "TOTAL_SOLAR_V",  CHANNEL_TYPE_SOLAR_V,    "V",  ADC1_VDIV_SLOPE, 0.0f, false },
+  { "RAW_VOLT",       CHANNEL_TYPE_VOLT,       "V",  ADC1_VDIV_SLOPE, 0.0f, false },
+  { "SP5_VOLT",       CHANNEL_TYPE_SOLAR_V,    "V",  ADC1_VDIV_SLOPE, 0.0f, false },
+  { "SP4_VOLT",       CHANNEL_TYPE_SOLAR_V,    "V",  ADC1_VDIV_SLOPE, 0.0f, false },
+  { "SP3_VOLT",       CHANNEL_TYPE_SOLAR_V,    "V",  ADC1_VDIV_SLOPE, 0.0f, false },
+  { "SP1_VOLT",       CHANNEL_TYPE_SOLAR_V,    "V",  ADC1_VDIV_SLOPE, 0.0f, false },
+  { "SP2_VOLT",       CHANNEL_TYPE_SOLAR_V,    "V",  ADC1_VDIV_SLOPE, 0.0f, false },
+  { "ANT_TEMP",       CHANNEL_TYPE_TEMP_LMT84, "C",  1.0f,            0.0f, false },
+  { "BATT_TEMP",      CHANNEL_TYPE_TEMP,       "C",  1.0f,            0.0f, false },
+  { "TEMP_BPB",       CHANNEL_TYPE_TEMP,       "C",  1.0f,            0.0f, false },
+  { "TEMP1",          CHANNEL_TYPE_TEMP,       "C",  1.0f,            0.0f, false },
+  { "TEMP5",          CHANNEL_TYPE_TEMP,       "C",  1.0f,            0.0f, false },
+  { "TEMP4",          CHANNEL_TYPE_TEMP,       "C",  1.0f,            0.0f, false },
+  { "TEMP3",          CHANNEL_TYPE_TEMP,       "C",  1.0f,            0.0f, false },
+  { "TEMP2",          CHANNEL_TYPE_TEMP,       "C",  1.0f,            0.0f, false },
 };
 
 /****************************************************************************
- * ADC2 channel map
+ * ADC2 channel map (Sheets 1, 2, 3, 6)
  ****************************************************************************/
 
 static const struct adc_channel_cfg_s
 g_adc2_cfg[ADS7953_CHANNELS] =
 {
-  { "NC",             CHANNEL_TYPE_NC,      "--", 0.0f, 0.0f, true  },
-  { "UNREG_I",        CHANNEL_TYPE_CURR,    "A",  1.0f, 0.0f, false },
-  { "SP4_I",          CHANNEL_TYPE_SOLAR_I, "A",  1.0f, 0.0f, false },
-  { "MAIN_3V3_I",     CHANNEL_TYPE_CURR,    "A",  1.0f, 0.0f, false },
-  { "NC",             CHANNEL_TYPE_NC,      "--", 0.0f, 0.0f, true  },
-  { "MISSION_3V3_I",  CHANNEL_TYPE_CURR,    "A",  1.0f, 0.0f, false },
-  { "SPT_I",          CHANNEL_TYPE_CURR,    "A",  1.0f, 0.0f, false },
-  { "NC",             CHANNEL_TYPE_NC,      "--", 0.0f, 0.0f, true  },
-  { "5V_I",           CHANNEL_TYPE_CURR,    "A",  1.0f, 0.0f, false },
-  { "SP2_I",          CHANNEL_TYPE_SOLAR_I, "A",  1.0f, 0.0f, false },
-  { "SP1_I",          CHANNEL_TYPE_SOLAR_I, "A",  1.0f, 0.0f, false },
-  { "RAW_I",          CHANNEL_TYPE_CURR,    "A",  1.0f, 0.0f, false },
-  { "NC",             CHANNEL_TYPE_NC,      "--", 0.0f, 0.0f, true  },
-  { "SP5_I",          CHANNEL_TYPE_SOLAR_I, "A",  1.0f, 0.0f, false },
-  { "BAT_I",          CHANNEL_TYPE_CURR,    "A",  1.0f, 0.0f, false },
-  { "SP3_I",          CHANNEL_TYPE_SOLAR_I, "A",  1.0f, 0.0f, false },
+  { "NC",             CHANNEL_TYPE_NC,      "--", 0.0f,               0.0f,               true  },
+  { "UNREG_I",        CHANNEL_TYPE_CURR,    "A",  LMP8640_CURR_SLOPE, 0.0f,               false },
+  { "SP4_I",          CHANNEL_TYPE_SOLAR_I, "A",  LMP8640_CURR_SLOPE, 0.0f,               false },
+  { "MAIN_3V3_I",     CHANNEL_TYPE_CURR,    "A",  LMP8640_CURR_SLOPE, 0.0f,               false },
+  { "NC",             CHANNEL_TYPE_NC,      "--", 0.0f,               0.0f,               true  },
+  { "MISSION_3V3_I",  CHANNEL_TYPE_CURR,    "A",  LMP8640_CURR_SLOPE, 0.0f,               false },
+  { "SPT_I",          CHANNEL_TYPE_HALL_I,  "A",  ACS722_CURR_SLOPE,  ACS722_CURR_OFFSET, false },
+  { "NC",             CHANNEL_TYPE_NC,      "--", 0.0f,               0.0f,               true  },
+  { "5V_I",           CHANNEL_TYPE_CURR,    "A",  LMP8640_CURR_SLOPE, 0.0f,               false },
+  { "SP2_I",          CHANNEL_TYPE_SOLAR_I, "A",  LMP8640_CURR_SLOPE, 0.0f,               false },
+  { "SP1_I",          CHANNEL_TYPE_SOLAR_I, "A",  LMP8640_CURR_SLOPE, 0.0f,               false },
+  { "RAW_I",          CHANNEL_TYPE_HALL_I,  "A",  ACS722_CURR_SLOPE,  ACS722_CURR_OFFSET, false },
+  { "4V_I",           CHANNEL_TYPE_CURR,    "A",  LMP8640_CURR_SLOPE, 0.0f,               false },
+  { "SP5_I",          CHANNEL_TYPE_SOLAR_I, "A",  LMP8640_CURR_SLOPE, 0.0f,               false },
+  { "BAT_I",          CHANNEL_TYPE_HALL_I,  "A",  ACS722_CURR_SLOPE,  ACS722_CURR_OFFSET, false },
+  { "SP3_I",          CHANNEL_TYPE_SOLAR_I, "A",  LMP8640_CURR_SLOPE, 0.0f,               false },
 };
 
 /****************************************************************************
@@ -776,11 +805,54 @@ static float convert_channel(uint16_t raw_counts,
       *v_pin_out = v_pin;
     }
 
-  /* NTC temperature */
+  /* Active analog temperature sensor IC (Sheet 7 IC3: TI LMT84 SC70-5)
+   * Datasheet transfer function:
+   *   T(C) = (5.506 - sqrt(30.316036 + 0.00704 * (870.6 - V_mV))) / (-0.00352) + 30.0
+   */
+
+  if (cfg->type == CHANNEL_TYPE_TEMP_LMT84)
+    {
+      if (raw_counts >= 4000 || v_pin > 1.35f || v_pin < 0.15f)
+        {
+          if (status_out)
+            {
+              *status_out = STATUS_DISCONNECTED;
+            }
+
+          return 0.0f;
+        }
+
+      float v_mv = v_pin * 1000.0f;
+      float disc = 30.316036f + (0.00704f * (870.6f - v_mv));
+      if (disc < 0.0f)
+        {
+          if (status_out)
+            {
+              *status_out = STATUS_FAULT;
+            }
+
+          return 0.0f;
+        }
+
+      float temp_c = ((5.506f - sqrtf(disc)) / -0.00352f) + 30.0f;
+
+      if (status_out)
+        {
+          *status_out = STATUS_ACTIVE_OK;
+        }
+
+      return temp_c;
+    }
+
+/* NTC temperature:
+ * Sheet 6 U3 (MAX44250 @ MAIN_3.3V) input common-mode ceiling is VDD - 1.5V (~1.74V),
+ * so open/disconnected NTC inputs (pulled up to REF = 2.500V) saturate at ~1.74V.
+ */
 
   if (cfg->type == CHANNEL_TYPE_TEMP)
     {
       if (raw_counts >= 4000 ||
+          v_pin >= 1.720f ||
           v_pin >= (NTC_V_SUPPLY - 0.05f))
         {
           if (status_out)
@@ -877,7 +949,43 @@ static float convert_channel(uint16_t raw_counts,
       return current;
     }
 
-  /* General current */
+  /* Bidirectional Hall-effect current sensor (Sheet 1 U13/U35/U36: ACS722-05AB)
+   * V_Q = 1.650V @ 0A, Sensitivity = 0.264 V/A (+ = charging, - = discharging)
+   */
+
+  if (cfg->type == CHANNEL_TYPE_HALL_I)
+    {
+      if (v_pin < 0.100f || v_pin > 2.480f)
+        {
+          if (status_out)
+            {
+              *status_out = STATUS_FAULT;
+            }
+
+          return 0.0f;
+        }
+
+      float current = (v_pin * cfg->slope) + cfg->offset;
+
+      if (fabsf(current) < HALL_I_DEADBAND_A)
+        {
+          if (status_out)
+            {
+              *status_out = STATUS_IDLE_NO_LOAD;
+            }
+
+          return 0.0f;
+        }
+
+      if (status_out)
+        {
+          *status_out = STATUS_ACTIVE_OK;
+        }
+
+      return current;
+    }
+
+  /* General current (unidirectional LMP8640 + 25mR shunt) */
 
   if (cfg->type == CHANNEL_TYPE_CURR)
     {
@@ -1127,8 +1235,8 @@ static int send_telemetry_to_ringbuffer(
                     &v_batt_pin,
                     &batt_status);
 
-  uint16_t batt_v_int =
-    (uint16_t)(batt_v * 100.0f);
+  int16_t batt_v_int =
+    pack_i16(batt_v * 100.0f);
 
   float v_total_solar_pin;
   enum sensor_status_e solar_status;
@@ -1139,8 +1247,8 @@ static int send_telemetry_to_ringbuffer(
                     &v_total_solar_pin,
                     &solar_status);
 
-  uint16_t total_solar_v_int =
-    (uint16_t)(total_solar_v * 100.0f);
+  int16_t total_solar_v_int =
+    pack_i16(total_solar_v * 100.0f);
 
   float ANT_temp_pin;
   enum sensor_status_e temp_status;
@@ -1151,8 +1259,8 @@ static int send_telemetry_to_ringbuffer(
                     &ANT_temp_pin,
                     &temp_status);
 
-  uint16_t temp_c_int =
-    (uint16_t)(temp_c * 10.0f);
+  int16_t temp_c_int =
+    pack_i16(temp_c * 10.0f);
 
   float BATT_temp_pin;
   enum sensor_status_e batt_temp_status;
@@ -1163,8 +1271,8 @@ static int send_telemetry_to_ringbuffer(
                     &BATT_temp_pin,
                     &batt_temp_status);
 
-  uint16_t batt_temp_c_int =
-    (uint16_t)(batt_temp_c * 10.0f);
+  int16_t batt_temp_c_int =
+    pack_i16(batt_temp_c * 10.0f);
 
   float TEMP_BPB_pin;
   enum sensor_status_e bpb_temp_status;
@@ -1175,8 +1283,8 @@ static int send_telemetry_to_ringbuffer(
                     &TEMP_BPB_pin,
                     &bpb_temp_status);
 
-  uint16_t bpb_temp_c_int =
-    (uint16_t)(bpb_temp_c * 10.0f);
+  int16_t bpb_temp_c_int =
+    pack_i16(bpb_temp_c * 10.0f);
 
   /* Beacon 2 live values */
 
@@ -1189,8 +1297,8 @@ static int send_telemetry_to_ringbuffer(
                     &Main3v3_I_pin,
                     &main3v3_i_status);
 
-  uint16_t main3v3_i_int =
-    (uint16_t)(main3v3_i * 100.0f);
+  int16_t main3v3_i_int =
+    pack_i16(main3v3_i * 100.0f);
 
   float v_5v_i_pin;
   enum sensor_status_e v_5v_i_status;
@@ -1201,8 +1309,8 @@ static int send_telemetry_to_ringbuffer(
                     &v_5v_i_pin,
                     &v_5v_i_status);
 
-  uint16_t v_5v_i_int =
-    (uint16_t)(v_5v_i * 100.0f);
+  int16_t v_5v_i_int =
+    pack_i16(v_5v_i * 100.0f);
 
   float BAT_I_pin;
   enum sensor_status_e BAT_I_pin_status;
@@ -1213,17 +1321,19 @@ static int send_telemetry_to_ringbuffer(
                     &BAT_I_pin,
                     &BAT_I_pin_status);
 
-  uint16_t bat_i_int =
-    (uint16_t)(bat_i * 100.0f);
+  int16_t bat_i_int =
+    pack_i16(bat_i * 100.0f);
 
-  /* Beacon 2 last two fields (previously 1 2):
+  /* Beacon 2 last two fields:
    *   flag1 = satellite lifetime days (from internal + Micron imp_flags)
-   *   flag2 = 2 (preserved)
+   *   flag2 = antenna deployment flag (0 or 1, from internal + Micron imp_flags)
    */
   int16_t flag1 = (g_sat_flags.lifetime_days <= 32767UL)
                   ? (int16_t)g_sat_flags.lifetime_days
                   : (int16_t)32767;
-  int16_t flag2 = 2;
+  int16_t flag2 = ((g_sat_flags.status_flags & SAT_STATUS_ANT_DEPLOYED) != 0UL)
+                  ? (int16_t)1
+                  : (int16_t)0;
 
   /**************************************************************************
    * 4. Update M0+ live telemetry and notify through IPCC
@@ -1248,10 +1358,14 @@ static int send_telemetry_to_ringbuffer(
       (int16_t)temp_c_int,
       (int16_t)batt_temp_c_int,
       (int16_t)bpb_temp_c_int);
-  printf("[OBC_MAIN] [TX -> M0+] Beacon 1 buffered (V_batt=%d.%02dV, Solar=%d.%02dV, T=%d.%dC)\n",
-         batt_v_int / 100, (int)abs(batt_v_int % 100),
-         total_solar_v_int / 100, (int)abs(total_solar_v_int % 100),
-         temp_c_int / 10, (int)abs(temp_c_int % 10));
+  printf("[OBC_MAIN] [TX -> M0+] Beacon 1 buffered (V_batt=%d.%02dV, Solar=%d.%02dV, T=%s%d.%dC)\n",
+         (int)abs(batt_v_int / 100), (int)abs(batt_v_int % 100),
+         (int)abs(total_solar_v_int / 100), (int)abs(total_solar_v_int % 100),
+         (temp_c_int < 0) ? "-" : "", (int)abs(temp_c_int / 10), (int)abs(temp_c_int % 10));
+
+  g_last_b2_i3v3 = (int16_t)main3v3_i_int;
+  g_last_b2_i5v  = (int16_t)v_5v_i_int;
+  g_last_b2_ibat = (int16_t)bat_i_int;
 
   live_telem_update_float(
       TELEM_ID_B2,
@@ -1260,10 +1374,10 @@ static int send_telemetry_to_ringbuffer(
       (int16_t)bat_i_int,
       (int16_t)flag1,
       (int16_t)flag2);
-  printf("[OBC_MAIN] [TX -> M0+] Beacon 2 buffered (I_3v3=%d.%02dA, I_5v=%d.%02dA, I_bat=%d.%02dA, days=%d, f2=%d)\n",
-         main3v3_i_int / 100, (int)abs(main3v3_i_int % 100),
-         v_5v_i_int / 100, (int)abs(v_5v_i_int % 100),
-         bat_i_int / 100, (int)abs(bat_i_int % 100),
+  printf("[OBC_MAIN] [TX -> M0+] Beacon 2 buffered (I_3v3=%d.%02dA, I_5v=%d.%02dA, I_bat=%s%d.%02dA, days=%d, f2=%d)\n",
+         (int)abs(main3v3_i_int / 100), (int)abs(main3v3_i_int % 100),
+         (int)abs(v_5v_i_int / 100), (int)abs(v_5v_i_int % 100),
+         (bat_i_int < 0) ? "-" : "", (int)abs(bat_i_int / 100), (int)abs(bat_i_int % 100),
          (int)flag1, (int)flag2);
   /*
    * Ring IPCC beacon doorbell.
@@ -1530,6 +1644,22 @@ static void obc_power_rails_init_off(void)
   WL55_GPIOA_PUPDR  &= ~(3UL << 22);
   WL55_GPIOA_BSRR    = (1UL << (11 + 16));
 
+  /* PA8 (EN_UNREG): Output Push-Pull, Pull-Down -> LOW (OFF) */
+  WL55_GPIOA_BSRR    = (1UL << (8 + 16));
+  WL55_GPIOA_MODER   = (WL55_GPIOA_MODER   & ~(3UL << 16)) | (1UL << 16);
+  WL55_GPIOA_OTYPER &= ~(1UL << 8);
+  WL55_GPIOA_OSPEEDR = (WL55_GPIOA_OSPEEDR & ~(3UL << 16)) | (1UL << 16);
+  WL55_GPIOA_PUPDR   = (WL55_GPIOA_PUPDR   & ~(3UL << 16)) | (2UL << 16);
+  WL55_GPIOA_BSRR    = (1UL << (8 + 16));
+
+  /* PA15 (BURNER_SIGNAL): Output Push-Pull, Pull-Down (overrides JTDI) -> LOW (OFF) */
+  WL55_GPIOA_BSRR    = (1UL << (15 + 16));
+  WL55_GPIOA_MODER   = (WL55_GPIOA_MODER   & ~(3UL << 30)) | (1UL << 30);
+  WL55_GPIOA_OTYPER &= ~(1UL << 15);
+  WL55_GPIOA_OSPEEDR = (WL55_GPIOA_OSPEEDR & ~(3UL << 30)) | (1UL << 30);
+  WL55_GPIOA_PUPDR   = (WL55_GPIOA_PUPDR   & ~(3UL << 30)) | (2UL << 30);
+  WL55_GPIOA_BSRR    = (1UL << (15 + 16));
+
   /* PA0: Output (01b), Push-Pull (0), High Speed (10b), No Pull (00b) -> LOW (OFF) */
   WL55_GPIOA_MODER   = (WL55_GPIOA_MODER   & ~(3UL << 0))  | (1UL << 0);
   WL55_GPIOA_OTYPER &= ~(1UL << 0);
@@ -1552,6 +1682,30 @@ static void obc_power_rails_init_off(void)
   WL55_GPIOC_BSRR    = (1UL << (13 + 16));
 
   leave_critical_section(flags);
+}
+
+static void ant_en_unreg_set(bool enable)
+{
+  if (enable)
+    {
+      WL55_GPIOA_BSRR = (1UL << 8);        /* PA8 HIGH (EN_UNREG ON) */
+    }
+  else
+    {
+      WL55_GPIOA_BSRR = (1UL << (8 + 16)); /* PA8 LOW (EN_UNREG OFF) */
+    }
+}
+
+static void ant_burner_set(bool enable)
+{
+  if (enable)
+    {
+      WL55_GPIOA_BSRR = (1UL << 15);        /* PA15 HIGH (BURNER_SIGNAL ON) */
+    }
+  else
+    {
+      WL55_GPIOA_BSRR = (1UL << (15 + 16)); /* PA15 LOW (BURNER_SIGNAL OFF) */
+    }
 }
 
 /* On command: first power ON PA0 (5V DC/DC) and PA12 (3.3V DC/DC), then trigger PC13 (MSN Board).
@@ -2599,6 +2753,20 @@ static void sat_lifetime_flags_save_both(void)
 
 static void sat_lifetime_flags_init(void)
 {
+  if (g_sat_flags_boot_initialized)
+    {
+      /* Already reconciled, boot_count incremented, and saved to both flashes
+       * in obc_ant_deploy_boot_check() BEFORE CPU2 (M0+) booted — avoiding
+       * concurrent Internal Flash erase/write while CPU2 executes from Flash.
+       */
+      printf("[OBC_MAIN] [FLAGS] Active (pre-M0+ init): lifetime_days=%lu boot=%lu resets=%lu status=0x%02lX\n",
+             (unsigned long)g_sat_flags.lifetime_days,
+             (unsigned long)g_sat_flags.boot_count,
+             (unsigned long)g_sat_flags.global_reset_cnt,
+             (unsigned long)g_sat_flags.status_flags);
+      return;
+    }
+
   struct sat_lifetime_flags_s int_rec;
   struct sat_lifetime_flags_s ext_rec;
   bool int_valid = sat_flags_read_internal(&int_rec);
@@ -2634,10 +2802,257 @@ static void sat_lifetime_flags_init(void)
       printf("[OBC_MAIN] [FLAGS] Fresh satellite boot: initializing lifetime_days=0\n");
     }
 
+  if ((int_valid && ((int_rec.status_flags & SAT_STATUS_ANT_DEPLOYED) != 0UL)) ||
+      (ext_valid && ((ext_rec.status_flags & SAT_STATUS_ANT_DEPLOYED) != 0UL)))
+    {
+      g_sat_flags.status_flags |= SAT_STATUS_ANT_DEPLOYED;
+    }
+
   g_sat_flags.boot_count++;
   g_sat_flags.status_flags |= (SAT_STATUS_BOOT_OK | SAT_STATUS_WDT_PB8_HIGH);
 
   sat_lifetime_flags_save_both();
+}
+
+static uint32_t ant_uptime_sec(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint32_t)ts.tv_sec;
+}
+
+static void ant_wait_seconds(uint32_t total_sec, uint32_t log_every_sec,
+                             const char *label, const char *pin_status)
+{
+  struct timespec start_ts;
+  struct timespec now_ts;
+  uint32_t last_log = 0;
+  bool first_log = true;
+
+  clock_gettime(CLOCK_MONOTONIC, &start_ts);
+
+  while (1)
+    {
+      clock_gettime(CLOCK_MONOTONIC, &now_ts);
+
+      uint32_t elapsed = (uint32_t)(now_ts.tv_sec - start_ts.tv_sec);
+      if (elapsed >= total_sec)
+        {
+          uint32_t up = ant_uptime_sec();
+          printf("[T+%02lu:%02lu] [DEPLOY] %s DONE (%02lu:%02lu / %02lu:%02lu) | %s\n",
+                 (unsigned long)(up / 60UL), (unsigned long)(up % 60UL),
+                 label,
+                 (unsigned long)(total_sec / 60UL), (unsigned long)(total_sec % 60UL),
+                 (unsigned long)(total_sec / 60UL), (unsigned long)(total_sec % 60UL),
+                 pin_status);
+          fflush(stdout);
+          break;
+        }
+
+      if (first_log || (log_every_sec > 0 && elapsed >= (last_log + log_every_sec)))
+        {
+          uint32_t rem = total_sec - elapsed;
+          uint32_t up  = ant_uptime_sec();
+          first_log = false;
+          last_log = elapsed;
+          printf("[T+%02lu:%02lu] [DEPLOY] %s %02lu:%02lu / %02lu:%02lu (Left: %02lu:%02lu) | %s\n",
+                 (unsigned long)(up / 60UL), (unsigned long)(up % 60UL),
+                 label,
+                 (unsigned long)(elapsed / 60UL), (unsigned long)(elapsed % 60UL),
+                 (unsigned long)(total_sec / 60UL), (unsigned long)(total_sec % 60UL),
+                 (unsigned long)(rem / 60UL), (unsigned long)(rem % 60UL),
+                 pin_status);
+          fflush(stdout);
+        }
+
+      sleep(1);
+    }
+}
+
+static void obc_ant_push_beacon2_flag(void)
+{
+  int16_t flag1 = (g_sat_flags.lifetime_days <= 32767UL)
+                  ? (int16_t)g_sat_flags.lifetime_days
+                  : (int16_t)32767;
+  int16_t flag2 = ((g_sat_flags.status_flags & SAT_STATUS_ANT_DEPLOYED) != 0UL)
+                  ? (int16_t)1
+                  : (int16_t)0;
+
+  pthread_mutex_lock(&g_beacon_mutex);
+  live_telem_update_float(TELEM_ID_B2,
+                          g_last_b2_i3v3,
+                          g_last_b2_i5v,
+                          g_last_b2_ibat,
+                          flag1,
+                          flag2);
+  ipcc_m4_send(IPCC_CH_BEACON);
+  pthread_mutex_unlock(&g_beacon_mutex);
+}
+
+static void obc_ant_run_burn_and_set_flag(void)
+{
+  uint32_t up;
+
+  /* Guarantee all other power rails are OFF before enabling EN_UNREG + BURNER */
+  obc_power_rails_init_off();
+
+  up = ant_uptime_sec();
+  printf("\n=======================================================\n");
+  printf("[T+%02lu:%02lu] [DEPLOY] ANTENNA BURN START (%lu sec)\n",
+         (unsigned long)(up / 60UL), (unsigned long)(up % 60UL),
+         (unsigned long)ANT_BURNER_DURATION_SEC);
+  printf("[T+%02lu:%02lu] [DEPLOY] Step 1: PA8 (EN_UNREG)     -> ON\n",
+         (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
+  fflush(stdout);
+
+  ant_en_unreg_set(true);
+  usleep(ANT_UNREG_SETTLE_US);
+
+  up = ant_uptime_sec();
+  printf("[T+%02lu:%02lu] [DEPLOY] Step 2: PA15 (BURNER)      -> ON\n",
+         (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
+  fflush(stdout);
+
+  ant_burner_set(true);
+  ant_wait_seconds(ANT_BURNER_DURATION_SEC, 1, "BURN", "PA8=ON PA15=ON");
+
+  ant_burner_set(false);
+  up = ant_uptime_sec();
+  printf("[T+%02lu:%02lu] [DEPLOY] Step 3: PA15 (BURNER)      -> OFF\n",
+         (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
+  fflush(stdout);
+
+  usleep(100000);
+  ant_en_unreg_set(false);
+  up = ant_uptime_sec();
+  printf("[T+%02lu:%02lu] [DEPLOY] Step 4: PA8 (EN_UNREG)     -> OFF\n",
+         (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
+
+  /* Store flag = 1 in BOTH Internal WL55 Flash & External Micron Flash */
+  printf("[T+%02lu:%02lu] [DEPLOY] Step 5: Saving ANT_FLAG=1 to BOTH flashes...\n",
+         (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
+  fflush(stdout);
+
+  g_sat_flags.status_flags |= SAT_STATUS_ANT_DEPLOYED;
+  sat_lifetime_flags_save_both();
+  printf("=======================================================\n");
+  fflush(stdout);
+}
+
+static void obc_ant_set_flag_both(bool deployed)
+{
+  uint32_t up = ant_uptime_sec();
+  if (deployed)
+    {
+      g_sat_flags.status_flags |= SAT_STATUS_ANT_DEPLOYED;
+    }
+  else
+    {
+      g_sat_flags.status_flags &= ~SAT_STATUS_ANT_DEPLOYED;
+    }
+
+  sat_lifetime_flags_save_both();
+  obc_ant_push_beacon2_flag();
+
+  printf("[T+%02lu:%02lu] [DEPLOY] ANT_FLAG %s (= %d) in Internal + External Flash | Beacon2 flag2 = %d\n",
+         (unsigned long)(up / 60UL), (unsigned long)(up % 60UL),
+         deployed ? "SET" : "RESET", deployed ? 1 : 0, deployed ? 1 : 0);
+  fflush(stdout);
+}
+
+void obc_ant_deploy_boot_check(void)
+{
+  struct sat_lifetime_flags_s int_rec;
+  struct sat_lifetime_flags_s ext_rec;
+  uint32_t up;
+
+  /* Guarantee all power rails, PA8 (EN_UNREG), and PA15 (BURNER_SIGNAL) are OFF */
+  obc_power_rails_init_off();
+
+  /* 1. Read stored flags from BOTH Internal (WL55 Page 99) and External (Micron) flash */
+  bool int_valid = sat_flags_read_internal(&int_rec);
+  bool ext_valid = sat_flags_read_external(&ext_rec);
+
+  bool int_flag = int_valid && ((int_rec.status_flags & SAT_STATUS_ANT_DEPLOYED) != 0);
+  bool ext_flag = ext_valid && ((ext_rec.status_flags & SAT_STATUS_ANT_DEPLOYED) != 0);
+
+  up = ant_uptime_sec();
+  printf("\n=======================================================\n");
+  printf("[T+%02lu:%02lu] [DEPLOY] POWER-ON ANTENNA FLAG CHECK\n",
+         (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
+  printf("  Internal Flash (WL55 P99) : %s | ANT_FLAG = %d\n",
+         int_valid ? "VALID" : "EMPTY", int_flag ? 1 : 0);
+  printf("  External Flash (Micron)   : %s | ANT_FLAG = %d\n",
+         ext_valid ? "VALID" : "EMPTY", ext_flag ? 1 : 0);
+  printf("  Pins Safe State           : PA8=OFF, PA15=OFF, M0+=STOPPED\n");
+  fflush(stdout);
+
+  /* 2. Reconcile lifetime flags and increment boot_count NOW while CPU2 is still
+   *    held in reset so Internal Flash Page 99 is never erased/written concurrently
+   *    with CPU2 instruction fetches during early boot / first CW beacon. */
+  memset(&g_sat_flags, 0, sizeof(g_sat_flags));
+  if (int_valid && ext_valid)
+    {
+      if (ext_rec.lifetime_days > int_rec.lifetime_days ||
+          (ext_rec.lifetime_days == int_rec.lifetime_days &&
+           ext_rec.boot_count > int_rec.boot_count))
+        {
+          g_sat_flags = ext_rec;
+        }
+      else
+        {
+          g_sat_flags = int_rec;
+        }
+    }
+  else if (int_valid)
+    {
+      g_sat_flags = int_rec;
+    }
+  else if (ext_valid)
+    {
+      g_sat_flags = ext_rec;
+    }
+
+  if (int_flag || ext_flag)
+    {
+      g_sat_flags.status_flags |= SAT_STATUS_ANT_DEPLOYED;
+    }
+  g_sat_flags.boot_count++;
+  g_sat_flags.status_flags |= (SAT_STATUS_BOOT_OK | SAT_STATUS_WDT_PB8_HIGH);
+
+  /* 3. If flag is already 1 -> save updated boot_count (and heal any missing copy)
+   *    before booting CPU2, then start satellite immediately */
+  if (int_flag || ext_flag)
+    {
+      sat_lifetime_flags_save_both();
+      g_sat_flags_boot_initialized = true;
+      printf("  Decision : FLAG = 1 (Already Deployed)\n");
+      printf("  Action   : Skip 30:00 wait & burner -> Start M0+ and M4 NOW\n");
+      printf("=======================================================\n\n");
+      fflush(stdout);
+      return;
+    }
+
+  /* 4. Flag is 0 -> stop all subsystems for 30 minutes */
+
+  printf("  Decision : FLAG = 0 (Not Deployed Yet)\n");
+  printf("  Action   : Stop ALL for %02lu:%02lu -> Burn PA8+PA15 for %lu sec -> Save FLAG=1\n",
+         (unsigned long)(ANT_DEPLOY_WAIT_SEC / 60UL),
+         (unsigned long)(ANT_DEPLOY_WAIT_SEC % 60UL),
+         (unsigned long)ANT_BURNER_DURATION_SEC);
+  printf("=======================================================\n");
+  fflush(stdout);
+
+  ant_wait_seconds(ANT_DEPLOY_WAIT_SEC, 10, "HOLD", "PA8=OFF PA15=OFF M0+=STOPPED");
+
+  /* 5. After 30 min -> enable PA8 (EN_UNREG) & PA15 (BURNER_SIGNAL) for 10 sec, then disable */
+  obc_ant_run_burn_and_set_flag();
+  g_sat_flags_boot_initialized = true;
+
+  up = ant_uptime_sec();
+  printf("[T+%02lu:%02lu] [DEPLOY] ALL DONE -> Starting M0+ (Radio) and M4 (OBC) now!\n\n",
+         (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
+  fflush(stdout);
 }
 
 static void sat_check_24h_global_reset(struct timespec *reset_ref_ts)
@@ -3734,6 +4149,49 @@ static void process_ground_commands(void)
             ipcc_m4_send(IPCC_CH_COMMAND);
           }
         else if (rx_cmd.cmd[1] == CMD_TYPE_HK &&
+                 rx_cmd.cmd[2] == 0xDE &&
+                 rx_cmd.cmd[3] == 0xEF &&
+                 (rx_cmd.cmd[4] == 0xAA || rx_cmd.cmd[4] == 0xAB || rx_cmd.cmd[4] == 0xAC))
+          {
+            uint32_t up = ant_uptime_sec();
+            if (rx_cmd.cmd[4] == 0xAA)
+              {
+                printf("\n[T+%02lu:%02lu] [CMD] ANTENNA DEPLOYMENT (53 01 DE EF AA)\n",
+                       (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
+                printf("  Action : Set ANT_FLAG=0 -> Send ACK -> Reboot -> Stop all 30:00 -> Burn 10s\n");
+                obc_ant_set_flag_both(false);
+                SHARED_FLASH_REQ->seq = 1;
+                ipcc_m4_send(IPCC_CH_COMMAND);
+                fflush(stdout);
+                /* Allow M0+ to finish transmitting ACK Completed (~1.1 s), then reset
+                 * both M4 & M0+ so obc_ant_deploy_boot_check() stops all for 30 min
+                 * and fires PA8 (EN_UNREG) + PA15 (BURNER_SIGNAL) for 10 s. */
+                for (int w = 0; w < 18; w++)
+                  {
+                    usleep(100000);
+                  }
+                up = ant_uptime_sec();
+                printf("[T+%02lu:%02lu] [CMD] Rebooting M4 & M0+ now into 30:00 silent hold...\n",
+                       (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
+                fflush(stdout);
+                up_systemreset();
+              }
+            else if (rx_cmd.cmd[4] == 0xAB)
+              {
+                printf("\n[T+%02lu:%02lu] [CMD] RESET ANTENNA FLAG (53 01 DE EF AB) -> Both Flashes = 0\n",
+                       (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
+                obc_ant_set_flag_both(false);
+              }
+            else
+              {
+                printf("\n[T+%02lu:%02lu] [CMD] SET ANTENNA FLAG (53 01 DE EF AC) -> Both Flashes = 1\n",
+                       (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
+                obc_ant_set_flag_both(true);
+              }
+            SHARED_FLASH_REQ->seq = 1;
+            ipcc_m4_send(IPCC_CH_COMMAND);
+          }
+        else if (rx_cmd.cmd[1] == CMD_TYPE_HK &&
                  rx_cmd.cmd[2] == 0xFF &&
                  rx_cmd.cmd[3] == 0xBE &&
                  (rx_cmd.cmd[4] == 0xCC || rx_cmd.cmd[4] == 0xDD || rx_cmd.cmd[4] == 0xAA))
@@ -3837,7 +4295,8 @@ static void display_adc1_telemetry(
                         &status);
 
       type_str =
-        (cfg->type == CHANNEL_TYPE_TEMP) ?
+        (cfg->type == CHANNEL_TYPE_TEMP ||
+         cfg->type == CHANNEL_TYPE_TEMP_LMT84) ?
         "Temperature" :
         "Voltage";
 

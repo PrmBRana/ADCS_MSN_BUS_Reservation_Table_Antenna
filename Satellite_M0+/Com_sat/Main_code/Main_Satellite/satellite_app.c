@@ -1403,7 +1403,7 @@ void Satellite_Send_HK_Combined_Packet(const int16_t b1[5], const int16_t b2[5])
     adc2[8]  = (int16_t)15;                          /* SP5 Current */
     adc2[9]  = (int16_t)85;                          /* Raw Bus Current */
     adc2[10] = b2[3];                                /* Status Flag 1 (Satellite Lifetime Days) */
-    adc2[11] = (b2[4] != 0) ? b2[4] : (int16_t)2;    /* Status Flag 2 */
+    adc2[11] = b2[4];                                /* Status Flag 2 (Antenna Deployment Flag: 0 or 1) */
 
     /* --- IMU: 6 Channels (Gyro & Mag, Bytes 58..69) --- */
     int16_t *imu = (int16_t *)&pkt[58];
@@ -1677,7 +1677,7 @@ void Satellite_Send_Camera_Ack(uint16_t count)
 
 void Satellite_Send_Ping_Response(void)
 {
-    static const char *ping_ack = "ACK: PING OK (OBC_ONLINE)";
+    static const char *ping_ack = "ALIVE! PONG (9NS2S2 OBC_ONLINE)";
     uint16_t ack_len = (uint16_t)strlen(ping_ack);
     uart1_printf("[M0+ TX PING] hex(%u):", ack_len);
     for (uint16_t i = 0; i < ack_len; i++)

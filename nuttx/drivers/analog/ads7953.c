@@ -64,8 +64,15 @@
 #define ADS7953_CMD_MANUAL        (0x1 << 12)
 #define ADS7953_CMD_RESET         (0x4 << 12)
 
-#define ADS7953_RANGE_BIT         (1 << 11)
+/* TI ADS7953 Manual Mode control word bits:
+ *   DI15..12 : 0001 (Manual Mode)
+ *   DI11     : 1 = Enable programming of DI06..DI00
+ *   DI10..07 : Channel address (CH0..CH15)
+ *   DI06     : Range (0 = 0..VREF [1X], 1 = 0..2*VREF [2X])
+ */
+#define ADS7953_EN_PROG_BIT       (1 << 11)
 #define ADS7953_CHANNEL_SHIFT     7
+#define ADS7953_RANGE_SHIFT       6
 
 /****************************************************************************
  * Private Types
@@ -171,8 +178,9 @@ static int ads7953_readall(FAR struct adc_dev_s *dev)
           /* Manual Mode command for channel (cycle) */
 
           cmd = ADS7953_CMD_MANUAL |
-                ((uint16_t)(priv->range & 0x01) << 11) |
-                ((uint16_t)(cycle & 0x0F) << ADS7953_CHANNEL_SHIFT);
+                ADS7953_EN_PROG_BIT |
+                ((uint16_t)(cycle & 0x0F) << ADS7953_CHANNEL_SHIFT) |
+                ((uint16_t)(priv->range & 0x01) << ADS7953_RANGE_SHIFT);
         }
       else
         {
@@ -320,7 +328,7 @@ int ads7953_register(FAR const char *devpath, FAR struct spi_dev_s *spi,
 
   priv->spi   = spi;
   priv->devno = devno;
-  priv->range = ADS7953_RANGE_2X; /* Default to 5.0V range */
+  priv->range = ADS7953_RANGE_1X; /* Default to 0..VREF (2.5V with REF3125-Q1, +VA=3.3V) */
 
   nxmutex_init(&priv->lock);
 

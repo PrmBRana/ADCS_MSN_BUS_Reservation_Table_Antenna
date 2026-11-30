@@ -45,6 +45,9 @@ SHORTCUT_COMMANDS = {
     "HK1": bytes.fromhex("53 01 1D D1 F2 00 F2 00 00 00 00 00 01"),
     "HK2": bytes.fromhex("53 01 1D D2 F2 00 F2 00 00 00 00 00 01"),
     "PING": bytes.fromhex("53 01 1D D1 F5 00 00 00 00 00 00 00 01"),
+    "ANTDEPLOY": bytes.fromhex("53 01 DE EF AA 00 00 00 00 00 00 00 00"),
+    "ANTRESET": bytes.fromhex("53 01 DE EF AB 00 00 00 00 00 00 00 00"),
+    "ANTSET": bytes.fromhex("53 01 DE EF AC 00 00 00 00 00 00 00 00"),
 }
 
 

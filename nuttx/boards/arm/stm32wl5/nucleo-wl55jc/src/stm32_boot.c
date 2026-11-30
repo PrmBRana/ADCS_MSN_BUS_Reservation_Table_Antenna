@@ -302,6 +302,13 @@ void stm32wl5_board_initialize(void)
                       GPIO_OUTPUT_CLEAR | GPIO_PORTA | GPIO_PIN11);
   stm32wl5_gpiowrite(GPIO_OUTPUT | GPIO_PUSHPULL | GPIO_SPEED_2MHz |
                      GPIO_OUTPUT_CLEAR | GPIO_PORTA | GPIO_PIN11, false);
+  /* Burner Signal PA15 (overrides JTDI pull-up) & EN_UNREG PA8: push-pull pull-down LOW */
+  stm32wl5_configgpio(GPIO_OUTPUT | GPIO_PUSHPULL | GPIO_PULLDOWN |
+                      GPIO_SPEED_2MHz | GPIO_OUTPUT_CLEAR |
+                      GPIO_PORTA | GPIO_PIN15);
+  stm32wl5_configgpio(GPIO_OUTPUT | GPIO_PUSHPULL | GPIO_PULLDOWN |
+                      GPIO_SPEED_2MHz | GPIO_OUTPUT_CLEAR |
+                      GPIO_PORTA | GPIO_PIN8);
 
   /* Configure on-board LEDs, which are always enabled */
 
@@ -578,56 +585,6 @@ void board_late_initialize(void)
     }
 #endif
 
-#if defined(CONFIG_ARCH_BOARD_ENABLE_CPU2)
-  /* Ensure Option Bytes point CPU2 to 0x08032000 (Self-configuring) */
-
-  stm32wl5_ensure_cpu2_boot_vector();
-
-  /* Start second CPU (Cortex-M0+) */
-
-  /* Ensure CPU2 peripheral clocks for Flash, IPCC, HSEM, and GPIOA/B/C are pre-enabled */
-  modifyreg32(0x58000150, 0, (1 << 20) | (1 << 25) | (1 << 19)); /* C2AHB3ENR: IPCCEN | FLASHEN | HSEMEN */
-  modifyreg32(0x5800014c, 0, (1 << 0) | (1 << 1) | (1 << 2));   /* C2AHB2ENR: GPIOA/B/C */
-
-  if (!stm32wl5_cpu2_image_present())
-    {
-      printf("[SYSTEM] CPU2 flash at 0x08032000 is empty or invalid. "
-             "M4 continues, CPU2 not started.\n");
-      fflush(stdout);
-    }
-  else
-    {
-      printf("[SYSTEM] Booting Cortex-M0+ (CPU2) at 0x08032000 (M4: 200KB, M0+: 56KB)...\n");
-      fflush(stdout);
-      up_mdelay(10);
-      stm32wl5_pwr_boot_c2();
-    }
-
-  /* Perform immediate initial IPCC Handshake with Cortex-M0+ */
-  modifyreg32(0x58000050, 0, (1 << 20)); /* RCC_AHB3ENR: ensure IPCC clock enabled on M4 */
-  putreg32((1 << 0), 0x58000C08);        /* IPCC_C1SCR: Clear channel 1 RX flag */
-  int boot_hs_retries = 30;
-  bool boot_hs_ok = false;
-  while (boot_hs_retries-- > 0)
-    {
-      putreg32((1 << 16), 0x58000C08);   /* IPCC_C1SCR: Set channel 1 TX flag to M0+ */
-      up_mdelay(10);
-      if ((getreg32(0x58000C1C) & (1 << 0)) != 0) /* IPCC_C2TOC1SR: Check if M0+ answered */
-        {
-          putreg32((1 << 0), 0x58000C08); /* IPCC_C1SCR: Clear RX flag */
-          boot_hs_ok = true;
-          break;
-        }
-    }
-  if (boot_hs_ok)
-    {
-      printf("[SYSTEM] Cortex-M0+ IPCC Handshake SUCCESSFUL on boot!\n");
-    }
-  else
-    {
-      printf("[SYSTEM] Cortex-M0+ boot started (Handshake pending)...\n");
-    }
-#endif
 
 #if defined(CONFIG_STM32WL5_SPI2S2) && defined(CONFIG_ADC_ADS7953)
   /* Initialize ADS7953 ADC1 and ADC2 on SPI2 */
@@ -663,6 +620,60 @@ void board_late_initialize(void)
   UNUSED(ret);
 }
 #endif
+
+void board_boot_cpu2(void)
+{
+#if defined(CONFIG_ARCH_BOARD_ENABLE_CPU2)
+  /* Ensure Option Bytes point CPU2 to 0x08032000 (Self-configuring) */
+
+    stm32wl5_ensure_cpu2_boot_vector();
+
+    /* Start second CPU (Cortex-M0+) */
+
+    /* Ensure CPU2 peripheral clocks for Flash, IPCC, HSEM, and GPIOA/B/C are pre-enabled */
+    modifyreg32(0x58000150, 0, (1 << 20) | (1 << 25) | (1 << 19)); /* C2AHB3ENR: IPCCEN | FLASHEN | HSEMEN */
+    modifyreg32(0x5800014c, 0, (1 << 0) | (1 << 1) | (1 << 2));   /* C2AHB2ENR: GPIOA/B/C */
+
+    if (!stm32wl5_cpu2_image_present())
+      {
+        printf("[SYSTEM] CPU2 flash at 0x08032000 is empty or invalid. "
+               "M4 continues, CPU2 not started.\n");
+        fflush(stdout);
+      }
+    else
+      {
+        printf("[SYSTEM] Booting Cortex-M0+ (CPU2) at 0x08032000 (M4: 200KB, M0+: 56KB)...\n");
+        fflush(stdout);
+        up_mdelay(10);
+        stm32wl5_pwr_boot_c2();
+      }
+
+    /* Perform immediate initial IPCC Handshake with Cortex-M0+ */
+    modifyreg32(0x58000050, 0, (1 << 20)); /* RCC_AHB3ENR: ensure IPCC clock enabled on M4 */
+    putreg32((1 << 0), 0x58000C08);        /* IPCC_C1SCR: Clear channel 1 RX flag */
+    int boot_hs_retries = 30;
+    bool boot_hs_ok = false;
+    while (boot_hs_retries-- > 0)
+      {
+        putreg32((1 << 16), 0x58000C08);   /* IPCC_C1SCR: Set channel 1 TX flag to M0+ */
+        up_mdelay(10);
+        if ((getreg32(0x58000C1C) & (1 << 0)) != 0) /* IPCC_C2TOC1SR: Check if M0+ answered */
+          {
+            putreg32((1 << 0), 0x58000C08); /* IPCC_C1SCR: Clear RX flag */
+            boot_hs_ok = true;
+            break;
+          }
+      }
+    if (boot_hs_ok)
+      {
+        printf("[SYSTEM] Cortex-M0+ IPCC Handshake SUCCESSFUL on boot!\n");
+      }
+    else
+      {
+        printf("[SYSTEM] Cortex-M0+ boot started (Handshake pending)...\n");
+      }
+  #endif
+}
 
 #ifdef CONFIG_BOARDCTL_IOCTL
 int board_ioctl(unsigned int cmd, uintptr_t arg)
