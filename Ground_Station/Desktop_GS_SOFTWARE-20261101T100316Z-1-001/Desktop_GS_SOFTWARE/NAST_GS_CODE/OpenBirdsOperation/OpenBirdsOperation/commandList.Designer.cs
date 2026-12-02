@@ -364,7 +364,7 @@
             try { this.Icon = ((System.Drawing.Icon)(resources.GetObject("$this.Icon"))); } catch { }
             this.Margin = new System.Windows.Forms.Padding(3, 2, 3, 2);
             this.Name = "commandList";
-            this.Text = "Command List";
+            this.Text = "Command List - अन्तरिक्ष प्रतिष्ठान नेपाल | Antarikchya Pratisthan Nepal GS";
             this.Load += new System.EventHandler(this.CommandList_Load);
             ((System.ComponentModel.ISupportInitialize)(this.dataGridView1)).EndInit();
             this.tabControl1.ResumeLayout(false);

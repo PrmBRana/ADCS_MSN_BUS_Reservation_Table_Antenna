@@ -97,6 +97,25 @@ namespace OpenBirdsOperation
             return baseAddr + (skipPackets * PacketByteStride);
         }
 
+        private static string ResolveNepaliDisplayFont()
+        {
+            string[] preferred = { "Nirmala UI", "Noto Sans Devanagari", "FreeSans", "Mangal", "Lohit Devanagari", "DejaVu Sans" };
+            try
+            {
+                using (var ifc = new System.Drawing.Text.InstalledFontCollection())
+                {
+                    var installed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var fam in ifc.Families) installed.Add(fam.Name);
+                    foreach (var name in preferred)
+                    {
+                        if (installed.Contains(name)) return name;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
         private SerialPort TncPort = new SerialPort();
         private SerialPort RadioPort = new SerialPort();
         private SerialPort RotatorPort = new SerialPort();
@@ -616,6 +635,17 @@ namespace OpenBirdsOperation
             }
             catch { civAddress = 124; }
             civAddressTextBox.Text = civAddress.ToString("X00");
+
+            try
+            {
+                string devFont = ResolveNepaliDisplayFont();
+                if (!string.IsNullOrEmpty(devFont))
+                {
+                    if (lblOrgTitle != null) lblOrgTitle.Font = new Font(devFont, 12F, FontStyle.Bold);
+                    if (lblOrgSubtitle != null) lblOrgSubtitle.Font = new Font(devFont, 9F, FontStyle.Bold);
+                }
+            }
+            catch { }
 
             trackingCheckBox.Checked = false;
             frequencyAddjustValueLavel.Text = freqAddjustValue.ToString(CultureInfo.InvariantCulture);
@@ -3231,7 +3261,7 @@ namespace OpenBirdsOperation
                 }
                 if (lblPktHexPreview != null)
                 {
-                    lblPktHexPreview.Text = $"({b[11]:X2} {b[12]:X2})";
+                    lblPktHexPreview.Text = $"{pkts} [{b[11]:X2} {b[12]:X2}]";
                 }
             }
             catch { }
@@ -3359,7 +3389,7 @@ namespace OpenBirdsOperation
                 SetCommandPacketNumber(count);
                 if (lblPktHexPreview != null)
                 {
-                    lblPktHexPreview.Text = $"({(count >> 8) & 0xFF:X2} {count & 0xFF:X2})";
+                    lblPktHexPreview.Text = $"{count} [{(count >> 8) & 0xFF:X2} {count & 0xFF:X2}]";
                 }
             }
             finally

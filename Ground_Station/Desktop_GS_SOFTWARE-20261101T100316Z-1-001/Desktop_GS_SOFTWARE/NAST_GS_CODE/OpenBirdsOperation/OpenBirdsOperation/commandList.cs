@@ -15,10 +15,84 @@ namespace OpenBirdsOperation
         public commandList()
         {
             InitializeComponent();
-            dataGridView1.CellDoubleClick += DataGridView_AnyCellDoubleClick;
-            dataGridView2.CellDoubleClick += DataGridView_AnyCellDoubleClick;
-            dataGridView3.CellDoubleClick += DataGridView_AnyCellDoubleClick;
-            missingPacketDataGridView.CellDoubleClick += DataGridView_AnyCellDoubleClick;
+            SetupCommandGrid(dataGridView1);
+            SetupCommandGrid(dataGridView2);
+            SetupCommandGrid(dataGridView3);
+            SetupCommandGrid(missingPacketDataGridView);
+        }
+
+        private void SetupCommandGrid(DataGridView dgv)
+        {
+            if (dgv == null) return;
+            var pktCol = new DataGridViewTextBoxColumn
+            {
+                Name = dgv.Name + "_PktsDec",
+                HeaderText = "Pkts (Dec)",
+                Width = 78,
+                ReadOnly = true
+            };
+            pktCol.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            if (dgv.Columns.Count >= 3)
+            {
+                dgv.Columns.Insert(2, pktCol);
+                dgv.Columns[3].Width = 420;
+            }
+            else
+            {
+                dgv.Columns.Add(pktCol);
+            }
+            dgv.CellDoubleClick += DataGridView_AnyCellDoubleClick;
+            dgv.CellValueChanged += DataGridView_AnyCellValueChanged;
+        }
+
+        public static string ExtractDecimalPacketCount(string rawHex)
+        {
+            if (string.IsNullOrWhiteSpace(rawHex)) return "";
+            var sb = new StringBuilder(26);
+            for (int i = 0; i < rawHex.Length; i++)
+            {
+                char c = rawHex[i];
+                if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+                {
+                    sb.Append(c);
+                }
+            }
+            if (sb.Length < 26) return "";
+            try
+            {
+                int val = Convert.ToInt32(sb.ToString().Substring(22, 4), 16);
+                return val.ToString();
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static void AddCommandRow(DataGridView dgv, string cmd, string comments, string remark)
+        {
+            dgv.Rows.Add(cmd ?? "", comments ?? "", ExtractDecimalPacketCount(cmd), remark ?? "");
+        }
+
+        private static void AddCommandRow(DataGridView dgv, string[] csvRow)
+        {
+            if (csvRow == null || csvRow.Length < 2) return;
+            string cmd = csvRow[0];
+            string comments = csvRow[1];
+            string remark = csvRow.Length >= 3 ? csvRow[2] : "";
+            AddCommandRow(dgv, cmd, comments, remark);
+        }
+
+        private void DataGridView_AnyCellValueChanged(object sender, DataGridViewCellEventArgs e)
+        {
+            var dgv = sender as DataGridView;
+            if (dgv == null || e.RowIndex < 0 || e.ColumnIndex != 0 || dgv.Columns.Count < 3) return;
+            try
+            {
+                string rawCmd = dgv.Rows[e.RowIndex].Cells[0].Value != null ? dgv.Rows[e.RowIndex].Cells[0].Value.ToString() : "";
+                dgv.Rows[e.RowIndex].Cells[2].Value = ExtractDecimalPacketCount(rawCmd);
+            }
+            catch { }
         }
 
         private void DataGridView_AnyCellDoubleClick(object sender, DataGridViewCellEventArgs e)
@@ -31,7 +105,7 @@ namespace OpenBirdsOperation
 
         public void addCommand(string command, string comments, string remark)
         {
-            missingPacketDataGridView.Rows.Add(command, comments, remark);
+            AddCommandRow(missingPacketDataGridView, command, comments, remark);
             tabControl1.SelectedTab = missingTabPage;
         }
 
@@ -77,19 +151,19 @@ namespace OpenBirdsOperation
 
                     if (tabControl1.SelectedIndex == 0)
                     {
-                        dataGridView1.Rows.Add(row);
+                        AddCommandRow(dataGridView1, row);
                     }
                     else if (tabControl1.SelectedIndex == 1)
                     {
-                        dataGridView2.Rows.Add(row);
+                        AddCommandRow(dataGridView2, row);
                     }
                     else if (tabControl1.SelectedIndex == 2)
                     {
-                        dataGridView3.Rows.Add(row);
+                        AddCommandRow(dataGridView3, row);
                     }
                     else
                     {
-                        missingPacketDataGridView.Rows.Add(row);
+                        AddCommandRow(missingPacketDataGridView, row);
                     }
                 }
             }
@@ -182,19 +256,19 @@ namespace OpenBirdsOperation
 
                     if (tabControl1.SelectedIndex == 0)
                     {
-                        dataGridView1.Rows.Add(row);
+                        AddCommandRow(dataGridView1, row);
                     }
                     else if (tabControl1.SelectedIndex == 1)
                     {
-                        dataGridView2.Rows.Add(row);
+                        AddCommandRow(dataGridView2, row);
                     }
                     else if (tabControl1.SelectedIndex == 2)
                     {
-                        dataGridView3.Rows.Add(row);
+                        AddCommandRow(dataGridView3, row);
                     }
                     else
                     {
-                        missingPacketDataGridView.Rows.Add(row);
+                        AddCommandRow(missingPacketDataGridView, row);
                     }
                 }
             }
@@ -229,19 +303,19 @@ namespace OpenBirdsOperation
         private void PopulateDefaultGsCommunicatorCommands()
         {
             dataGridView1.Rows.Clear();
-            dataGridView1.Rows.Add("53011DD1F200F2000000000001", "Request Live HK Telemetry (HK1 - 1 Pkt)", "OBC");
-            dataGridView1.Rows.Add("53011DD2F200F2000000000001", "Request HK2 Telemetry (Currents & Flags - 1 Pkt)", "OBC");
-            dataGridView1.Rows.Add("53011DD1F200F2000000000005", "Download Stored HK Data (5 Pkts @ 128B)", "OBC");
-            dataGridView1.Rows.Add("53011DD1F80000000000000005", "Request Flash Storage Telemetry (5 Chunks @ 128B)", "OBC");
-            dataGridView1.Rows.Add("5304CC5EBE00D0000000000045", "Dummy Camera Capture to Flash (MSN+CAM -> ADCS / DC)", "Camera");
-            dataGridView1.Rows.Add("5304CC5EBC0000000000000000", "Real Camera Capture to Flash (MSN+0xCA -> ADCS / CAMON)", "Camera");
-            dataGridView1.Rows.Add("5304CC5EBD0000000000000000", "Camera Data Downlink - Real & Dummy from Flash (CAM)", "Camera");
-            dataGridView1.Rows.Add("53011DD1F50000000000000001", "Ping Satellite Alive Check (PING -> ALIVE! PONG)", "OBC");
-            dataGridView1.Rows.Add("5301DEEFAA0000000000000000", "Antenna Deployment (Stop All 30m -> 10s Burn PA8+PA15 & Flag=1)", "OBC");
-            dataGridView1.Rows.Add("5301DEEFAB0000000000000000", "Reset Antenna Deployment Flag (Both Flashes -> 0)", "OBC");
-            dataGridView1.Rows.Add("5301DEEFAC0000000000000000", "Set Antenna Deployment Flag (Both Flashes -> 1)", "OBC");
-            dataGridView1.Rows.Add("5303A053CF0000000000000001", "ADCS ON: Run ADCS Mission (Opcode A0 53 CF)", "ADCS");
-            dataGridView1.Rows.Add("5305ECCFCF0000000000000001", "EPDM ON: Run EPDM Mission (Opcode EC CF CF)", "EPDM");
+            AddCommandRow(dataGridView1, "53011DD1F200F2000000000001", "Request Live HK Telemetry (HK1 - 1 Pkt)", "OBC");
+            AddCommandRow(dataGridView1, "53011DD2F200F2000000000001", "Request HK2 Telemetry (Currents & Flags - 1 Pkt)", "OBC");
+            AddCommandRow(dataGridView1, "53011DD1F200F2000000000005", "Download Stored HK Data (5 Pkts @ 128B)", "OBC");
+            AddCommandRow(dataGridView1, "53011DD1F80000000000000005", "Request Flash Storage Telemetry (5 Chunks @ 128B)", "OBC");
+            AddCommandRow(dataGridView1, "5304CC5EBE00D0000000000045", "Dummy Camera Capture to Flash (MSN+CAM -> ADCS / DC)", "Camera");
+            AddCommandRow(dataGridView1, "5304CC5EBC0000000000000000", "Real Camera Capture to Flash (MSN+0xCA -> ADCS / CAMON)", "Camera");
+            AddCommandRow(dataGridView1, "5304CC5EBD0000000000000000", "Camera Data Downlink - Real & Dummy from Flash (CAM)", "Camera");
+            AddCommandRow(dataGridView1, "53011DD1F50000000000000001", "Ping Satellite Alive Check (PING -> ALIVE! PONG)", "OBC");
+            AddCommandRow(dataGridView1, "5301DEEFAA0000000000000000", "Antenna Deployment (Stop All 30m -> 10s Burn PA8+PA15 & Flag=1)", "OBC");
+            AddCommandRow(dataGridView1, "5301DEEFAB0000000000000000", "Reset Antenna Deployment Flag (Both Flashes -> 0)", "OBC");
+            AddCommandRow(dataGridView1, "5301DEEFAC0000000000000000", "Set Antenna Deployment Flag (Both Flashes -> 1)", "OBC");
+            AddCommandRow(dataGridView1, "5303A053CF0000000000000001", "ADCS ON: Run ADCS Mission (Opcode A0 53 CF)", "ADCS");
+            AddCommandRow(dataGridView1, "5305ECCFCF0000000000000001", "EPDM ON: Run EPDM Mission (Opcode EC CF CF)", "EPDM");
         }
 
         private void LoadCommandFile(string filePath)
@@ -257,7 +331,7 @@ namespace OpenBirdsOperation
                     string[] row = parser.ReadFields();
                     if (row != null && row.Length >= 2 && !string.IsNullOrWhiteSpace(row[0]))
                     {
-                        dataGridView1.Rows.Add(row);
+                        AddCommandRow(dataGridView1, row);
                     }
                 }
             }
