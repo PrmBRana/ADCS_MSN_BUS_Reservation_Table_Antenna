@@ -72,21 +72,28 @@ namespace OpenBirdsOperation
         private string autoSaveSessionFolder = null;
         private bool syncingCmdFields = false;
 
-        private static readonly Tuple<string, uint>[] AddressPresets = new Tuple<string, uint>[]
+        private const uint PacketByteStride = 128u; // 0x80 bytes per flash/camera packet
+
+        private static readonly Tuple<string, uint, uint>[] AddressPresets = new Tuple<string, uint, uint>[]
         {
-            Tuple.Create("Custom", 0xFFFFFFFFu),
-            Tuple.Create("HK_1 (00000000)", 0x00000000u),
-            Tuple.Create("HK_2 (02000000)", 0x02000000u),
-            Tuple.Create("ADCS (04000000)", 0x04000000u),
-            Tuple.Create("CAM_RGB (04800000)", 0x04800000u),
-            Tuple.Create("CAM_NIR (05800000)", 0x05800000u),
-            Tuple.Create("EPDM (06800000)", 0x06800000u),
-            Tuple.Create("DP_M (07000000)", 0x07000000u),
-            Tuple.Create("RSV (07800000)", 0x07800000u),
-            Tuple.Create("Flags (07A00000)", 0x07A00000u),
-            Tuple.Create("Size (07C00000)", 0x07C00000u),
-            Tuple.Create("Seek (07E00000)", 0x07E00000u)
+            Tuple.Create("Custom", 0xFFFFFFFFu, 0u),
+            Tuple.Create("HK_1 (00000000)", 0x00000000u, 32u * 1024u * 1024u),
+            Tuple.Create("HK_2 (02000000)", 0x02000000u, 32u * 1024u * 1024u),
+            Tuple.Create("ADCS (04000000)", 0x04000000u,  8u * 1024u * 1024u),
+            Tuple.Create("CAM_RGB (04800000)", 0x04800000u, 16u * 1024u * 1024u),
+            Tuple.Create("CAM_NIR (05800000)", 0x05800000u, 16u * 1024u * 1024u),
+            Tuple.Create("EPDM (06800000)", 0x06800000u,  8u * 1024u * 1024u),
+            Tuple.Create("DP_M (07000000)", 0x07000000u,  8u * 1024u * 1024u),
+            Tuple.Create("RSV (07800000)",  0x07800000u,  2u * 1024u * 1024u),
+            Tuple.Create("Flags (07A00000)",0x07A00000u,  2u * 1024u * 1024u),
+            Tuple.Create("Size (07C00000)", 0x07C00000u,  2u * 1024u * 1024u),
+            Tuple.Create("Seek (07E00000)", 0x07E00000u,  2u * 1024u * 1024u)
         };
+
+        public static uint ComputeStartAddressFromSkip(uint baseAddr, uint skipPackets)
+        {
+            return baseAddr + (skipPackets * PacketByteStride);
+        }
 
         private SerialPort TncPort = new SerialPort();
         private SerialPort RadioPort = new SerialPort();
@@ -3080,22 +3087,67 @@ namespace OpenBirdsOperation
             return uint.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out addr);
         }
 
-        private void SelectMatchingAddressPreset(uint addr)
+        public static int FindPartitionForAddress(uint addr, out uint baseAddr)
         {
-            if (cmbAddrPreset == null || cmbAddrPreset.Items.Count == 0) return;
-            int matchIdx = 0; // Custom
-            for (int i = 1; i < AddressPresets.Length && i < cmbAddrPreset.Items.Count; i++)
+            for (int i = 1; i < AddressPresets.Length; i++)
             {
-                if (AddressPresets[i].Item2 == addr)
+                uint b = AddressPresets[i].Item2;
+                uint sz = AddressPresets[i].Item3;
+                if (addr >= b && (addr - b) < sz)
                 {
-                    matchIdx = i;
-                    break;
+                    baseAddr = b;
+                    return i;
                 }
             }
-            if (cmbAddrPreset.SelectedIndex != matchIdx)
+            baseAddr = 0u;
+            return 0; // Custom
+        }
+
+        private void SelectMatchingAddressPresetAndSkip(uint addr, bool forceUpdateSkip)
+        {
+            uint baseAddr;
+            int matchIdx = FindPartitionForAddress(addr, out baseAddr);
+            if (cmbAddrPreset != null && matchIdx >= 0 && matchIdx < cmbAddrPreset.Items.Count)
             {
-                cmbAddrPreset.SelectedIndex = matchIdx;
+                if (cmbAddrPreset.SelectedIndex != matchIdx)
+                {
+                    cmbAddrPreset.SelectedIndex = matchIdx;
+                }
             }
+            if (numSkipPackets != null && (forceUpdateSkip || !numSkipPackets.Focused))
+            {
+                uint skip = matchIdx > 0 ? ((addr - baseAddr) / PacketByteStride) : 0u;
+                decimal v = Math.Min(numSkipPackets.Maximum, Math.Max(numSkipPackets.Minimum, (decimal)skip));
+                if (numSkipPackets.Value != v)
+                {
+                    numSkipPackets.Value = v;
+                }
+            }
+        }
+
+        private uint GetActiveBaseAddress()
+        {
+            if (cmbAddrPreset != null && cmbAddrPreset.SelectedIndex > 0 && cmbAddrPreset.SelectedIndex < AddressPresets.Length)
+            {
+                return AddressPresets[cmbAddrPreset.SelectedIndex].Item2;
+            }
+            if (txtStartAddr != null && TryParseHexAddress(txtStartAddr.Text, out uint curAddr))
+            {
+                uint b;
+                if (FindPartitionForAddress(curAddr, out b) > 0) return b;
+            }
+            return 0u;
+        }
+
+        private uint ReadCurrentSkipPackets()
+        {
+            if (numSkipPackets == null) return 0u;
+            string txt = numSkipPackets.Text != null ? numSkipPackets.Text.Trim() : "";
+            if (uint.TryParse(txt, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint val))
+            {
+                return Math.Min(131071u, val);
+            }
+            return (uint)Math.Max(0, (int)numSkipPackets.Value);
         }
 
         public void SyncQuickEditFieldsFromCommandHex(bool forceOverwriteInputs = false)
@@ -3115,7 +3167,7 @@ namespace OpenBirdsOperation
                     txtStartAddr.Text = addr.ToString("X8");
                     txtStartAddr.BackColor = SystemColors.Window;
                 }
-                SelectMatchingAddressPreset(addr);
+                SelectMatchingAddressPresetAndSkip(addr, forceOverwriteInputs);
 
                 if (numPacketCount != null && (forceOverwriteInputs || !numPacketCount.Focused))
                 {
@@ -3149,7 +3201,7 @@ namespace OpenBirdsOperation
                 try
                 {
                     SetCommandAddress(addr);
-                    SelectMatchingAddressPreset(addr);
+                    SelectMatchingAddressPresetAndSkip(addr, true);
                 }
                 finally
                 {
@@ -3173,7 +3225,7 @@ namespace OpenBirdsOperation
                     txtStartAddr.Text = addr.ToString("X8");
                     txtStartAddr.BackColor = SystemColors.Window;
                     SetCommandAddress(addr);
-                    SelectMatchingAddressPreset(addr);
+                    SelectMatchingAddressPresetAndSkip(addr, true);
                 }
                 finally
                 {
@@ -3188,7 +3240,9 @@ namespace OpenBirdsOperation
             int idx = cmbAddrPreset.SelectedIndex;
             if (idx <= 0 || idx >= AddressPresets.Length) return;
 
-            uint addr = AddressPresets[idx].Item2;
+            uint baseAddr = AddressPresets[idx].Item2;
+            uint skip = ReadCurrentSkipPackets();
+            uint addr = ComputeStartAddressFromSkip(baseAddr, skip);
             syncingCmdFields = true;
             try
             {
@@ -3202,6 +3256,43 @@ namespace OpenBirdsOperation
             finally
             {
                 syncingCmdFields = false;
+            }
+        }
+
+        private void ApplySkipPacketsToAddress(uint skip)
+        {
+            uint baseAddr = GetActiveBaseAddress();
+            uint addr = ComputeStartAddressFromSkip(baseAddr, skip);
+            syncingCmdFields = true;
+            try
+            {
+                if (txtStartAddr != null)
+                {
+                    txtStartAddr.Text = addr.ToString("X8");
+                    txtStartAddr.BackColor = SystemColors.Window;
+                }
+                SetCommandAddress(addr);
+            }
+            finally
+            {
+                syncingCmdFields = false;
+            }
+        }
+
+        private void numSkipPackets_ValueChanged(object sender, EventArgs e)
+        {
+            if (syncingCmdFields || numSkipPackets == null) return;
+            uint skip = (uint)Math.Max(0, (int)numSkipPackets.Value);
+            ApplySkipPacketsToAddress(skip);
+        }
+
+        private void numSkipPackets_TextChanged(object sender, EventArgs e)
+        {
+            if (syncingCmdFields || numSkipPackets == null) return;
+            string txt = numSkipPackets.Text != null ? numSkipPackets.Text.Trim() : "";
+            if (uint.TryParse(txt, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint skip) && skip <= 131071u)
+            {
+                ApplySkipPacketsToAddress(skip);
             }
         }
 
@@ -3259,7 +3350,7 @@ namespace OpenBirdsOperation
                     txtStartAddr.Text = addr.ToString("X8");
                     txtStartAddr.BackColor = SystemColors.Window;
                     SetCommandAddress(addr);
-                    SelectMatchingAddressPreset(addr);
+                    SelectMatchingAddressPresetAndSkip(addr, true);
                 }
                 finally
                 {

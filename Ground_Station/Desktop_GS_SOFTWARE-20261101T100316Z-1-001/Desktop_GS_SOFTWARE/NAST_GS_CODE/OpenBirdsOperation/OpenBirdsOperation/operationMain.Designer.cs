@@ -35,6 +35,8 @@ namespace OpenBirdsOperation
             this.lblStartAddr = new System.Windows.Forms.Label();
             this.txtStartAddr = new System.Windows.Forms.TextBox();
             this.cmbAddrPreset = new System.Windows.Forms.ComboBox();
+            this.lblSkipPkts = new System.Windows.Forms.Label();
+            this.numSkipPackets = new System.Windows.Forms.NumericUpDown();
             this.lblPktCount = new System.Windows.Forms.Label();
             this.numPacketCount = new System.Windows.Forms.NumericUpDown();
             this.lblPktHexPreview = new System.Windows.Forms.Label();
@@ -176,6 +178,7 @@ namespace OpenBirdsOperation
             ((System.ComponentModel.ISupportInitialize)(this.pictureBox2)).BeginInit();
             ((System.ComponentModel.ISupportInitialize)(this.pictureBox3)).BeginInit();
             ((System.ComponentModel.ISupportInitialize)(this.numPacketCount)).BeginInit();
+            ((System.ComponentModel.ISupportInitialize)(this.numSkipPackets)).BeginInit();
             this.SuspendLayout();
             // 
             // TransmitButton
@@ -220,32 +223,10 @@ namespace OpenBirdsOperation
             this.CommandLabel.TabIndex = 3;
             this.CommandLabel.Text = "Command(HEX)";
             // 
-            // lblStartAddr
-            // 
-            this.lblStartAddr.AutoSize = true;
-            this.lblStartAddr.Font = new System.Drawing.Font("Microsoft Sans Serif", 8.5F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
-            this.lblStartAddr.Location = new System.Drawing.Point(8, 143);
-            this.lblStartAddr.Name = "lblStartAddr";
-            this.lblStartAddr.Size = new System.Drawing.Size(98, 15);
-            this.lblStartAddr.TabIndex = 57;
-            this.lblStartAddr.Text = "Start Addr (Hex):";
-            // 
-            // txtStartAddr
-            // 
-            this.txtStartAddr.Font = new System.Drawing.Font("Consolas", 10F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
-            this.txtStartAddr.Location = new System.Drawing.Point(110, 139);
-            this.txtStartAddr.MaxLength = 14;
-            this.txtStartAddr.Name = "txtStartAddr";
-            this.txtStartAddr.Size = new System.Drawing.Size(92, 23);
-            this.txtStartAddr.TabIndex = 58;
-            this.txtStartAddr.Text = "00000000";
-            this.txtStartAddr.TextChanged += new System.EventHandler(this.txtStartAddr_TextChanged);
-            this.txtStartAddr.Leave += new System.EventHandler(this.txtStartAddr_Leave);
-            // 
             // cmbAddrPreset
             // 
             this.cmbAddrPreset.DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList;
-            this.cmbAddrPreset.Font = new System.Drawing.Font("Microsoft Sans Serif", 8.2F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.cmbAddrPreset.Font = new System.Drawing.Font("Microsoft Sans Serif", 8F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
             this.cmbAddrPreset.FormattingEnabled = true;
             this.cmbAddrPreset.Items.AddRange(new object[] {
             "Custom",
@@ -260,34 +241,81 @@ namespace OpenBirdsOperation
             "Flags (07A00000)",
             "Size (07C00000)",
             "Seek (07E00000)"});
-            this.cmbAddrPreset.Location = new System.Drawing.Point(206, 139);
+            this.cmbAddrPreset.Location = new System.Drawing.Point(8, 139);
             this.cmbAddrPreset.Name = "cmbAddrPreset";
-            this.cmbAddrPreset.Size = new System.Drawing.Size(124, 21);
-            this.cmbAddrPreset.TabIndex = 59;
+            this.cmbAddrPreset.Size = new System.Drawing.Size(122, 21);
+            this.cmbAddrPreset.TabIndex = 57;
             this.cmbAddrPreset.SelectedIndexChanged += new System.EventHandler(this.cmbAddrPreset_SelectedIndexChanged);
+            // 
+            // lblSkipPkts
+            // 
+            this.lblSkipPkts.AutoSize = true;
+            this.lblSkipPkts.Font = new System.Drawing.Font("Microsoft Sans Serif", 8.2F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.lblSkipPkts.Location = new System.Drawing.Point(134, 143);
+            this.lblSkipPkts.Name = "lblSkipPkts";
+            this.lblSkipPkts.Size = new System.Drawing.Size(36, 13);
+            this.lblSkipPkts.TabIndex = 58;
+            this.lblSkipPkts.Text = "Skip:";
+            // 
+            // numSkipPackets
+            // 
+            this.numSkipPackets.Font = new System.Drawing.Font("Consolas", 9.5F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.numSkipPackets.Location = new System.Drawing.Point(171, 139);
+            this.numSkipPackets.Maximum = new decimal(new int[] {
+            131071,
+            0,
+            0,
+            0});
+            this.numSkipPackets.Name = "numSkipPackets";
+            this.numSkipPackets.Size = new System.Drawing.Size(62, 22);
+            this.numSkipPackets.TabIndex = 59;
+            this.numSkipPackets.ValueChanged += new System.EventHandler(this.numSkipPackets_ValueChanged);
+            this.numSkipPackets.TextChanged += new System.EventHandler(this.numSkipPackets_TextChanged);
+            // 
+            // lblStartAddr
+            // 
+            this.lblStartAddr.AutoSize = true;
+            this.lblStartAddr.Font = new System.Drawing.Font("Microsoft Sans Serif", 8.2F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.lblStartAddr.Location = new System.Drawing.Point(238, 143);
+            this.lblStartAddr.Name = "lblStartAddr";
+            this.lblStartAddr.Size = new System.Drawing.Size(36, 13);
+            this.lblStartAddr.TabIndex = 60;
+            this.lblStartAddr.Text = "Addr:";
+            // 
+            // txtStartAddr
+            // 
+            this.txtStartAddr.Font = new System.Drawing.Font("Consolas", 9.5F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.txtStartAddr.Location = new System.Drawing.Point(276, 139);
+            this.txtStartAddr.MaxLength = 14;
+            this.txtStartAddr.Name = "txtStartAddr";
+            this.txtStartAddr.Size = new System.Drawing.Size(78, 22);
+            this.txtStartAddr.TabIndex = 61;
+            this.txtStartAddr.Text = "00000000";
+            this.txtStartAddr.TextChanged += new System.EventHandler(this.txtStartAddr_TextChanged);
+            this.txtStartAddr.Leave += new System.EventHandler(this.txtStartAddr_Leave);
             // 
             // lblPktCount
             // 
             this.lblPktCount.AutoSize = true;
-            this.lblPktCount.Font = new System.Drawing.Font("Microsoft Sans Serif", 8.5F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
-            this.lblPktCount.Location = new System.Drawing.Point(335, 143);
+            this.lblPktCount.Font = new System.Drawing.Font("Microsoft Sans Serif", 8.2F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.lblPktCount.Location = new System.Drawing.Point(359, 143);
             this.lblPktCount.Name = "lblPktCount";
-            this.lblPktCount.Size = new System.Drawing.Size(55, 15);
-            this.lblPktCount.TabIndex = 60;
-            this.lblPktCount.Text = "Packets:";
+            this.lblPktCount.Size = new System.Drawing.Size(36, 13);
+            this.lblPktCount.TabIndex = 62;
+            this.lblPktCount.Text = "Pkts:";
             // 
             // numPacketCount
             // 
-            this.numPacketCount.Font = new System.Drawing.Font("Consolas", 10F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
-            this.numPacketCount.Location = new System.Drawing.Point(392, 139);
+            this.numPacketCount.Font = new System.Drawing.Font("Consolas", 9.5F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.numPacketCount.Location = new System.Drawing.Point(397, 139);
             this.numPacketCount.Maximum = new decimal(new int[] {
             65535,
             0,
             0,
             0});
             this.numPacketCount.Name = "numPacketCount";
-            this.numPacketCount.Size = new System.Drawing.Size(76, 23);
-            this.numPacketCount.TabIndex = 61;
+            this.numPacketCount.Size = new System.Drawing.Size(64, 22);
+            this.numPacketCount.TabIndex = 63;
             this.numPacketCount.ValueChanged += new System.EventHandler(this.numPacketCount_ValueChanged);
             this.numPacketCount.TextChanged += new System.EventHandler(this.numPacketCount_TextChanged);
             // 
@@ -296,10 +324,10 @@ namespace OpenBirdsOperation
             this.lblPktHexPreview.AutoSize = true;
             this.lblPktHexPreview.Font = new System.Drawing.Font("Consolas", 9F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
             this.lblPktHexPreview.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(29)))), ((int)(((byte)(78)))), ((int)(((byte)(216)))));
-            this.lblPktHexPreview.Location = new System.Drawing.Point(471, 143);
+            this.lblPktHexPreview.Location = new System.Drawing.Point(465, 143);
             this.lblPktHexPreview.Name = "lblPktHexPreview";
             this.lblPktHexPreview.Size = new System.Drawing.Size(64, 14);
-            this.lblPktHexPreview.TabIndex = 62;
+            this.lblPktHexPreview.TabIndex = 64;
             this.lblPktHexPreview.Text = "(00 00)";
             // 
             // btnApplyCmdParams
@@ -309,10 +337,10 @@ namespace OpenBirdsOperation
             this.btnApplyCmdParams.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.btnApplyCmdParams.Font = new System.Drawing.Font("Microsoft Sans Serif", 8.2F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
             this.btnApplyCmdParams.ForeColor = System.Drawing.Color.White;
-            this.btnApplyCmdParams.Location = new System.Drawing.Point(540, 138);
+            this.btnApplyCmdParams.Location = new System.Drawing.Point(538, 138);
             this.btnApplyCmdParams.Name = "btnApplyCmdParams";
-            this.btnApplyCmdParams.Size = new System.Drawing.Size(60, 24);
-            this.btnApplyCmdParams.TabIndex = 63;
+            this.btnApplyCmdParams.Size = new System.Drawing.Size(62, 24);
+            this.btnApplyCmdParams.TabIndex = 65;
             this.btnApplyCmdParams.Text = "Apply";
             this.btnApplyCmdParams.UseVisualStyleBackColor = false;
             this.btnApplyCmdParams.Click += new System.EventHandler(this.btnApplyCmdParams_Click);
@@ -815,6 +843,8 @@ namespace OpenBirdsOperation
             this.tabPage1.Controls.Add(this.lblStartAddr);
             this.tabPage1.Controls.Add(this.txtStartAddr);
             this.tabPage1.Controls.Add(this.cmbAddrPreset);
+            this.tabPage1.Controls.Add(this.lblSkipPkts);
+            this.tabPage1.Controls.Add(this.numSkipPackets);
             this.tabPage1.Controls.Add(this.lblPktCount);
             this.tabPage1.Controls.Add(this.numPacketCount);
             this.tabPage1.Controls.Add(this.lblPktHexPreview);
@@ -1888,6 +1918,7 @@ namespace OpenBirdsOperation
             ((System.ComponentModel.ISupportInitialize)(this.pictureBox2)).EndInit();
             ((System.ComponentModel.ISupportInitialize)(this.pictureBox3)).EndInit();
             ((System.ComponentModel.ISupportInitialize)(this.numPacketCount)).EndInit();
+            ((System.ComponentModel.ISupportInitialize)(this.numSkipPackets)).EndInit();
             this.ResumeLayout(false);
             this.PerformLayout();
 
@@ -1900,6 +1931,8 @@ namespace OpenBirdsOperation
         private System.Windows.Forms.Label lblStartAddr;
         private System.Windows.Forms.TextBox txtStartAddr;
         private System.Windows.Forms.ComboBox cmbAddrPreset;
+        private System.Windows.Forms.Label lblSkipPkts;
+        private System.Windows.Forms.NumericUpDown numSkipPackets;
         private System.Windows.Forms.Label lblPktCount;
         private System.Windows.Forms.NumericUpDown numPacketCount;
         private System.Windows.Forms.Label lblPktHexPreview;
