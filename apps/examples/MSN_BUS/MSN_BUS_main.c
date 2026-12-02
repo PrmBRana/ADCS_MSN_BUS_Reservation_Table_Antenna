@@ -1,0 +1,1743 @@
+/****************************************************************************
+ * apps/examples/MSN_BUS/MSN_BUS_main.c
+ *
+ * ADCS / Camera / EPDM Mission Bus Controller for NuttX (stm32f427-custom)
+ * Exact conversion from bare-metal Msn_Bus_Cam_CMD_ADCS.
+ *
+ * MCU: STM32F427VIT6
+ *
+ * Hardware Mapping:
+ *   UART7  (PE7 RX, PE8 TX) : OBC communication
+ *   UART8  (PE0 RX, PE1 TX) : Camera controller communication
+ *   UART4  (PA0 TX, PA1 RX) : EPDM board communication
+ *   USART2 (PA2 TX, PA3 RX) : FTDI debug console
+ *   SPI1   (PA5/6/7, CS=PA4): ADCS Magnetometer (MMC5983MA)
+ *   SPI4   (PE2/5/6, CS=PE4): ADCS Gyroscope (IAM20380 / MPU)
+ *   PB12   (EN_CAM)         : Camera power enable (active HIGH)
+ *   PB13   (EN_EPDM)        : EPDM power enable (active HIGH)
+ *   PB14   (OCP_EPDM)       : EPDM OCP enable (active HIGH)
+ ****************************************************************************/
+
+#include <nuttx/config.h>
+
+#include <stdio.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <termios.h>
+#include <poll.h>
+#include <time.h>
+
+#include <nuttx/spi/spi.h>
+
+/* Kernel-exported STM32 flat-build GPIO & SPI APIs */
+
+extern int  stm32_configgpio(uint32_t cfgset);
+extern void stm32_gpiowrite(uint32_t pinset, bool value);
+extern struct spi_dev_s *stm32_spibus_initialize(int bus);
+
+/* STM32F4 20-bit GPIO pinset encoding (mirrors arch/arm/src/stm32/stm32_gpio.h) */
+
+#define MSN_GPIO_OUTPUT        (1u << 18)
+#define MSN_GPIO_SPEED_2MHz    (0u << 10)
+#define MSN_GPIO_SPEED_50MHz   (2u << 10)
+#define MSN_GPIO_PUSHPULL      (0u)
+#define MSN_GPIO_OUTPUT_SET    (1u << 8)
+#define MSN_GPIO_OUTPUT_CLEAR  (0u)
+
+#define MSN_GPIO_PORTA         (0u << 4)
+#define MSN_GPIO_PORTB         (1u << 4)
+#define MSN_GPIO_PORTE         (4u << 4)
+
+#define GPIO_EN_CAM            (MSN_GPIO_OUTPUT | MSN_GPIO_PUSHPULL | \
+                                MSN_GPIO_SPEED_2MHz | MSN_GPIO_OUTPUT_CLEAR | \
+                                MSN_GPIO_PORTB | 12u)
+#define GPIO_EN_EPDM           (MSN_GPIO_OUTPUT | MSN_GPIO_PUSHPULL | \
+                                MSN_GPIO_SPEED_2MHz | MSN_GPIO_OUTPUT_CLEAR | \
+                                MSN_GPIO_PORTB | 13u)
+#define GPIO_OCP_EPDM          (MSN_GPIO_OUTPUT | MSN_GPIO_PUSHPULL | \
+                                MSN_GPIO_SPEED_2MHz | MSN_GPIO_OUTPUT_CLEAR | \
+                                MSN_GPIO_PORTB | 14u)
+
+#define GPIO_ADCS_MAG_CS       (MSN_GPIO_OUTPUT | MSN_GPIO_PUSHPULL | \
+                                MSN_GPIO_SPEED_50MHz | MSN_GPIO_OUTPUT_SET | \
+                                MSN_GPIO_PORTA | 4u)
+#define GPIO_ADCS_GYRO_CS      (MSN_GPIO_OUTPUT | MSN_GPIO_PUSHPULL | \
+                                MSN_GPIO_SPEED_50MHz | MSN_GPIO_OUTPUT_SET | \
+                                MSN_GPIO_PORTE | 4u)
+
+/* ================================================================== */
+/*  Protocol & Timing Constants (exact match to bare-metal)           */
+/* ================================================================== */
+
+typedef enum
+{
+  ADCS_STATE_WAIT_HANDSHAKE = 0,
+  ADCS_STATE_WAIT_COMMAND,
+  ADCS_STATE_CAPTURING,
+  ADCS_STATE_DRAINING
+} AdcsState_t;
+
+#define CAM_COMMAND                 0xCAu
+#define CMD_SAT_ID                  0x53u
+#define CMD_FRAME_LEN               13u
+#define MCU_ID_ADCS                 0x03u
+#define MCU_ID_CAM                  0x04u
+#define MCU_ID_EPDM                 0x05u
+#define EPDM_COMMAND                0xEAu
+#define EPDM_DURATION_MS            60000u
+#define EPDM_BOOT_DELAY_MS          200u
+#define EPDM_HS_RETRY_MS            500u
+#define EPDM_RX_BUFFER_SIZE         2048u
+#define EPDM_RX_BUFFER_MASK         (EPDM_RX_BUFFER_SIZE - 1u)
+
+#define ADCS_DURATION_SAMPLES       60u     /* 1 min @ 1 sample / sec */
+#define ADCS_SAMPLE_INTERVAL_MS     1000u   /* 1 second interval      */
+#define ADCS_SPI_FREQ               650000u /* Mode 0, 8-bit, <= 1 MHz */
+
+#define CAM_CAPTURE_TIME_MS         28000u
+#define CAM_BOOT_DELAY_MS           200u
+#define CAM_TRIGGER_RETRY_MS        1500u
+#define CAM_POST_IMAGES_IDLE_MS     800u
+#define CAM_EXPECTED_IMAGES         2u
+
+#define OBC_RX_BUFFER_SIZE          256u
+#define OBC_RX_BUFFER_MASK          (OBC_RX_BUFFER_SIZE - 1u)
+
+#define CAM_RX_BUFFER_SIZE          16384u
+#define CAM_RX_BUFFER_MASK          (CAM_RX_BUFFER_SIZE - 1u)
+
+#define CAM_TX_CHUNK_SIZE           128u
+#define CAM_UART_TIMEOUT            100u
+
+#define CAM_PACKETS_PER_SENSOR      1u
+#define CAM_EXPECTED_PACKETS        2u
+
+/* ================================================================== */
+/*  Device Handles & Static State                                     */
+/* ================================================================== */
+
+static int g_fd_uart7  = -1;  /* OBC interface */
+static int g_fd_uart8  = -1;  /* Camera interface */
+static int g_fd_uart4  = -1;  /* EPDM interface */
+static int g_fd_usart2 = -1;  /* Debug interface (or -1 if stdout) */
+
+static struct spi_dev_s *g_spi1 = NULL; /* ADCS Mag (PA4 CS) */
+static struct spi_dev_s *g_spi4 = NULL; /* ADCS Gyro (PE4 CS) */
+
+/* OBC command reception (UART7 ring buffer) */
+static uint8_t  obc_rx_buffer[OBC_RX_BUFFER_SIZE];
+static uint16_t obc_head = 0;
+static uint16_t obc_tail = 0;
+static uint32_t obc_dropped_bytes = 0;
+
+/* ADCS / Mission Bus state machine */
+static AdcsState_t adcs_state = ADCS_STATE_WAIT_HANDSHAKE;
+static uint8_t  handshake_match_idx  = 0;
+static uint8_t  cam_ascii_match_idx  = 0;
+static uint8_t  epdm_ascii_match_idx = 0;
+
+/* EPDM state */
+static uint8_t  epdm_rx_buffer[EPDM_RX_BUFFER_SIZE];
+static uint16_t epdm_head              = 0;
+static uint16_t epdm_tail              = 0;
+static uint8_t  epdm_active            = 0;
+static uint8_t  epdm_hs_done           = 0;
+static uint8_t  epdm_start_cmd_pending = 0;
+static uint8_t  epdm_hs_rx_idx         = 0;
+static uint32_t epdm_start_tick        = 0;
+static uint32_t epdm_last_hs_tick      = 0;
+static uint32_t epdm_forwarded_bytes   = 0;
+
+/* ADCS 1-min mission state (Gyro SPI4 PE4 + Mag SPI1 PA4) */
+static uint8_t  adcs_msn_active      = 0;
+static uint16_t adcs_sample_count    = 0;
+static uint32_t adcs_last_sample_ms  = 0;
+static uint32_t adcs_sent_bytes      = 0;
+static uint8_t  adcs_ascii_match_idx = 0;
+static uint8_t  adcs_spi_inited      = 0;
+
+static uint8_t  cmd_frame[CMD_FRAME_LEN];
+static uint8_t  cmd_frame_idx        = 0;
+static uint32_t last_cmd_start_addr  = 0;
+static uint16_t last_cmd_num_packets = 0;
+static uint32_t cam_trigger_count    = 0;
+static uint32_t last_cam_trigger_tick = 0;
+static uint32_t last_cam_rx_tick     = 0;
+
+/* Camera circular buffer & state */
+static uint8_t  cam_rx_buffer[CAM_RX_BUFFER_SIZE];
+static uint16_t cam_head             = 0;
+static uint16_t cam_tail             = 0;
+static uint8_t  cam_active           = 0;
+static uint8_t  cam_draining         = 0;
+static uint32_t cam_start_tick       = 0;
+
+/* Statistics */
+static uint32_t cam_received_bytes   = 0;
+static uint32_t cam_dropped_bytes    = 0;
+static uint32_t cam_uart_errors      = 0;
+static uint32_t cam_forwarded_bytes  = 0;
+
+/* Debug event flags */
+static uint8_t  cam_start_log_pending   = 0;
+static uint8_t  cam_start_fail_pending  = 0;
+static uint8_t  cam_busy_pending        = 0;
+static uint8_t  cam_stop_log_pending    = 0;
+static uint8_t  unknown_command_pending = 0;
+static uint8_t  unknown_command_value   = 0;
+static uint8_t  uart7_tx_error_pending  = 0;
+static uint32_t uart7_tx_error_code     = 0;
+static uint8_t  cam_finish_pending      = 0;
+
+/* JPEG marker statistics */
+static uint32_t jpeg_soi_count         = 0;
+static uint32_t jpeg_eoi_count         = 0;
+static uint32_t jpeg_completed_count   = 0;
+static uint32_t logged_soi_count       = 0;
+static uint32_t logged_eoi_count       = 0;
+static uint32_t logged_completed_count = 0;
+static uint8_t  jpeg_previous_byte     = 0;
+static uint8_t  jpeg_previous_valid    = 0;
+static uint8_t  jpeg_in_frame          = 0;
+
+/* JPEG-only forwarding filter */
+static uint8_t  jpeg_stream_active     = 0;
+static uint8_t  jpeg_wait_ff           = 0;
+static uint32_t cam_nonimage_bytes     = 0;
+
+/* Debug monitoring */
+static uint8_t  cam_rx_activity_pending = 0;
+static uint8_t  cam_first_byte          = 0;
+
+/* ================================================================== */
+/*  Timing, UART & Dynamic /dev/ttySx Helpers                         */
+/* ================================================================== */
+
+static uint32_t get_tick_ms(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint32_t)((uint64_t)ts.tv_sec * 1000ULL +
+                    (uint64_t)ts.tv_nsec / 1000000ULL);
+}
+
+static int get_stm32_uart_devpath(int uart_num, char *out, size_t out_len)
+{
+  static const uint8_t enabled[9] =
+  {
+    0,
+#ifdef CONFIG_STM32_USART1_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_USART2_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_USART3_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_UART4_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_UART5_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_USART6_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_UART7_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_UART8_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+  };
+
+  int console_uart = 0;
+#if defined(CONFIG_USART1_SERIAL_CONSOLE)
+  console_uart = 1;
+#elif defined(CONFIG_USART2_SERIAL_CONSOLE)
+  console_uart = 2;
+#elif defined(CONFIG_USART3_SERIAL_CONSOLE)
+  console_uart = 3;
+#elif defined(CONFIG_UART4_SERIAL_CONSOLE)
+  console_uart = 4;
+#elif defined(CONFIG_UART5_SERIAL_CONSOLE)
+  console_uart = 5;
+#elif defined(CONFIG_USART6_SERIAL_CONSOLE)
+  console_uart = 6;
+#elif defined(CONFIG_UART7_SERIAL_CONSOLE)
+  console_uart = 7;
+#elif defined(CONFIG_UART8_SERIAL_CONSOLE)
+  console_uart = 8;
+#endif
+
+  if (uart_num < 1 || uart_num > 8 || !enabled[uart_num])
+    {
+      return -1;
+    }
+
+  int minor = 0;
+#ifndef CONFIG_STM32_SERIAL_DISABLE_REORDERING
+  if (console_uart > 0)
+    {
+      if (uart_num == console_uart)
+        {
+          snprintf(out, out_len, "/dev/ttyS0");
+          return 0;
+        }
+      minor = 1;
+    }
+#endif
+
+  for (int i = 1; i <= 8; i++)
+    {
+      if (!enabled[i])
+        {
+          continue;
+        }
+#ifndef CONFIG_STM32_SERIAL_DISABLE_REORDERING
+      if (i == console_uart)
+        {
+          continue;
+        }
+#endif
+      if (i == uart_num)
+        {
+          snprintf(out, out_len, "/dev/ttyS%d", minor);
+          return 0;
+        }
+      minor++;
+    }
+
+  return -1;
+}
+
+static int uart_open_raw_115200(const char *devpath)
+{
+  struct termios t;
+  int fd = open(devpath, O_RDWR | O_NOCTTY | O_NONBLOCK);
+  if (fd < 0)
+    {
+      return -1;
+    }
+
+  if (tcgetattr(fd, &t) == 0)
+    {
+      cfsetispeed(&t, B115200);
+      cfsetospeed(&t, B115200);
+      t.c_cflag     = CS8 | CREAD | CLOCAL;
+      t.c_iflag     = 0;
+      t.c_oflag     = 0;
+      t.c_lflag     = 0;
+      t.c_cc[VMIN]  = 0;
+      t.c_cc[VTIME] = 0;
+      tcsetattr(fd, TCSANOW, &t);
+    }
+
+  tcflush(fd, TCIOFLUSH);
+  return fd;
+}
+
+static void uart_flush_rx(int fd)
+{
+  uint8_t dump[64];
+  if (fd < 0)
+    {
+      return;
+    }
+  while (read(fd, dump, sizeof(dump)) > 0)
+    {
+    }
+  tcflush(fd, TCIFLUSH);
+}
+
+static int uart_write_all(int fd, const uint8_t *buf, uint16_t len,
+                          uint32_t timeout_ms)
+{
+  uint16_t sent = 0;
+  uint32_t start = get_tick_ms();
+
+  if (fd < 0 || buf == NULL || len == 0)
+    {
+      return -1;
+    }
+
+  while (sent < len)
+    {
+      ssize_t n = write(fd, &buf[sent], len - sent);
+      if (n > 0)
+        {
+          sent += (uint16_t)n;
+        }
+      else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+        {
+          if ((uint32_t)(get_tick_ms() - start) >= timeout_ms)
+            {
+              return -1;
+            }
+          usleep(200);
+        }
+      else
+        {
+          return -1;
+        }
+    }
+
+  return 0;
+}
+
+/* ================================================================== */
+/*  DEBUG FUNCTION - USART2 / FTDI                                    */
+/* ================================================================== */
+
+static void Debug_Printf(const char *format, ...)
+{
+  char message[192];
+  va_list args;
+
+  va_start(args, format);
+  int length = vsnprintf(message, sizeof(message), format, args);
+  va_end(args);
+
+  if (length <= 0)
+    {
+      return;
+    }
+
+  if (length >= (int)sizeof(message))
+    {
+      length = (int)sizeof(message) - 1;
+    }
+
+  if (g_fd_usart2 >= 0)
+    {
+      uart_write_all(g_fd_usart2, (const uint8_t *)message,
+                     (uint16_t)length, 100u);
+    }
+  else
+    {
+      fwrite(message, 1, (size_t)length, stdout);
+      fflush(stdout);
+    }
+}
+
+/* ================================================================== */
+/*  Ring Buffer Helpers                                               */
+/* ================================================================== */
+
+static void Camera_ResetParser(void)
+{
+  jpeg_soi_count         = 0;
+  jpeg_eoi_count         = 0;
+  jpeg_completed_count   = 0;
+
+  logged_soi_count       = 0;
+  logged_eoi_count       = 0;
+  logged_completed_count = 0;
+
+  jpeg_previous_byte     = 0;
+  jpeg_previous_valid    = 0;
+  jpeg_in_frame          = 0;
+}
+
+static void OBC_BufferPush(uint8_t data)
+{
+  uint16_t next_index = (uint16_t)((obc_head + 1u) & OBC_RX_BUFFER_MASK);
+
+  if (next_index != obc_tail)
+    {
+      obc_rx_buffer[obc_head] = data;
+      obc_head = next_index;
+    }
+  else
+    {
+      obc_dropped_bytes++;
+    }
+}
+
+static uint8_t OBC_BufferPop(uint8_t *data)
+{
+  if (obc_head == obc_tail)
+    {
+      return 0u;
+    }
+
+  *data = obc_rx_buffer[obc_tail];
+  obc_tail = (uint16_t)((obc_tail + 1u) & OBC_RX_BUFFER_MASK);
+  return 1u;
+}
+
+static void Camera_BufferPush(uint8_t data)
+{
+  uint16_t next_index = (uint16_t)((cam_head + 1u) & CAM_RX_BUFFER_MASK);
+
+  if (next_index != cam_tail)
+    {
+      cam_rx_buffer[cam_head] = data;
+      cam_head = next_index;
+    }
+  else
+    {
+      cam_dropped_bytes++;
+    }
+}
+
+static void EPDM_BufferPush(uint8_t data)
+{
+  uint16_t next = (uint16_t)((epdm_head + 1u) & EPDM_RX_BUFFER_MASK);
+  if (next != epdm_tail)
+    {
+      epdm_rx_buffer[epdm_head] = data;
+      epdm_head = next;
+    }
+}
+
+static void EPDM_ForwardData(void)
+{
+  uint8_t  tx_buf[CAM_TX_CHUNK_SIZE];
+  uint16_t rd  = epdm_tail;
+  uint16_t hd  = epdm_head;
+  uint16_t cnt = 0u;
+
+  while ((rd != hd) && (cnt < CAM_TX_CHUNK_SIZE))
+    {
+      tx_buf[cnt++] = epdm_rx_buffer[rd];
+      rd = (uint16_t)((rd + 1u) & EPDM_RX_BUFFER_MASK);
+    }
+
+  if (cnt > 0u)
+    {
+      if (uart_write_all(g_fd_uart7, tx_buf, cnt, CAM_UART_TIMEOUT) == 0)
+        {
+          uint32_t prev = epdm_forwarded_bytes;
+          epdm_tail = rd;
+          epdm_forwarded_bytes += cnt;
+          if (prev == 0u)
+            {
+              Debug_Printf("[EPDM] Received data from UART4 & sent first %u B to OBC (UART7)\r\n",
+                           (unsigned)cnt);
+            }
+          else if ((epdm_forwarded_bytes / 2048u) > (prev / 2048u))
+            {
+              Debug_Printf("[EPDM] Received & sent %lu B to OBC (UART7)\r\n",
+                           (unsigned long)epdm_forwarded_bytes);
+            }
+        }
+    }
+}
+
+/* ================================================================== */
+/*  ADCS Sensors: Gyro on SPI4 (CS=PE4) & Mag on SPI1 (CS=PA4)        */
+/* ================================================================== */
+
+static void ADCS_SPI_Init(void)
+{
+  if (adcs_spi_inited)
+    {
+      return;
+    }
+
+  stm32_configgpio(GPIO_ADCS_MAG_CS);
+  stm32_gpiowrite(GPIO_ADCS_MAG_CS, true);
+
+  stm32_configgpio(GPIO_ADCS_GYRO_CS);
+  stm32_gpiowrite(GPIO_ADCS_GYRO_CS, true);
+
+  g_spi1 = stm32_spibus_initialize(1);
+  g_spi4 = stm32_spibus_initialize(4);
+
+  adcs_spi_inited = 1;
+}
+
+static void ADCS_Gyro_WriteReg(uint8_t reg, uint8_t val)
+{
+  uint8_t tx[2] = { (uint8_t)(reg & 0x7Fu), val };
+  uint8_t rx[2] = { 0, 0 };
+
+  if (g_spi4 == NULL)
+    {
+      return;
+    }
+
+  SPI_LOCK(g_spi4, true);
+  SPI_SETMODE(g_spi4, SPIDEV_MODE0);
+  SPI_SETBITS(g_spi4, 8);
+  SPI_SETFREQUENCY(g_spi4, ADCS_SPI_FREQ);
+
+  stm32_gpiowrite(GPIO_ADCS_GYRO_CS, false);
+  SPI_EXCHANGE(g_spi4, tx, rx, 2u);
+  stm32_gpiowrite(GPIO_ADCS_GYRO_CS, true);
+
+  SPI_LOCK(g_spi4, false);
+}
+
+static uint8_t ADCS_Gyro_ReadReg(uint8_t reg)
+{
+  uint8_t tx[2] = { (uint8_t)(reg | 0x80u), 0x00u };
+  uint8_t rx[2] = { 0, 0 };
+
+  if (g_spi4 == NULL)
+    {
+      return 0;
+    }
+
+  SPI_LOCK(g_spi4, true);
+  SPI_SETMODE(g_spi4, SPIDEV_MODE0);
+  SPI_SETBITS(g_spi4, 8);
+  SPI_SETFREQUENCY(g_spi4, ADCS_SPI_FREQ);
+
+  stm32_gpiowrite(GPIO_ADCS_GYRO_CS, false);
+  SPI_EXCHANGE(g_spi4, tx, rx, 2u);
+  stm32_gpiowrite(GPIO_ADCS_GYRO_CS, true);
+
+  SPI_LOCK(g_spi4, false);
+  return rx[1];
+}
+
+static void ADCS_Gyro_ReadBurst(uint8_t start_reg, uint8_t *buf, uint8_t len)
+{
+  uint8_t tx[16];
+  uint8_t rx[16];
+
+  if (g_spi4 == NULL || len == 0 || len > 15)
+    {
+      return;
+    }
+
+  memset(tx, 0, sizeof(tx));
+  memset(rx, 0, sizeof(rx));
+  tx[0] = (uint8_t)(start_reg | 0x80u);
+
+  SPI_LOCK(g_spi4, true);
+  SPI_SETMODE(g_spi4, SPIDEV_MODE0);
+  SPI_SETBITS(g_spi4, 8);
+  SPI_SETFREQUENCY(g_spi4, ADCS_SPI_FREQ);
+
+  stm32_gpiowrite(GPIO_ADCS_GYRO_CS, false);
+  SPI_EXCHANGE(g_spi4, tx, rx, (size_t)len + 1u);
+  stm32_gpiowrite(GPIO_ADCS_GYRO_CS, true);
+
+  SPI_LOCK(g_spi4, false);
+  memcpy(buf, &rx[1], len);
+}
+
+static void ADCS_Mag_WriteReg(uint8_t reg, uint8_t val)
+{
+  uint8_t tx[2] = { (uint8_t)(reg & 0x3Fu), val };
+  uint8_t rx[2] = { 0, 0 };
+
+  if (g_spi1 == NULL)
+    {
+      return;
+    }
+
+  SPI_LOCK(g_spi1, true);
+  SPI_SETMODE(g_spi1, SPIDEV_MODE0);
+  SPI_SETBITS(g_spi1, 8);
+  SPI_SETFREQUENCY(g_spi1, ADCS_SPI_FREQ);
+
+  stm32_gpiowrite(GPIO_ADCS_MAG_CS, false);
+  SPI_EXCHANGE(g_spi1, tx, rx, 2u);
+  stm32_gpiowrite(GPIO_ADCS_MAG_CS, true);
+
+  SPI_LOCK(g_spi1, false);
+}
+
+static uint8_t ADCS_Mag_ReadReg(uint8_t reg)
+{
+  uint8_t tx[2] = { (uint8_t)(reg | 0x80u), 0x00u };
+  uint8_t rx[2] = { 0, 0 };
+
+  if (g_spi1 == NULL)
+    {
+      return 0;
+    }
+
+  SPI_LOCK(g_spi1, true);
+  SPI_SETMODE(g_spi1, SPIDEV_MODE0);
+  SPI_SETBITS(g_spi1, 8);
+  SPI_SETFREQUENCY(g_spi1, ADCS_SPI_FREQ);
+
+  stm32_gpiowrite(GPIO_ADCS_MAG_CS, false);
+  SPI_EXCHANGE(g_spi1, tx, rx, 2u);
+  stm32_gpiowrite(GPIO_ADCS_MAG_CS, true);
+
+  SPI_LOCK(g_spi1, false);
+  return rx[1];
+}
+
+static void ADCS_Mag_ReadBurst(uint8_t start_reg, uint8_t *buf, uint8_t len)
+{
+  uint8_t tx[16];
+  uint8_t rx[16];
+
+  if (g_spi1 == NULL || len == 0 || len > 15)
+    {
+      return;
+    }
+
+  memset(tx, 0, sizeof(tx));
+  memset(rx, 0, sizeof(rx));
+  tx[0] = (uint8_t)(start_reg | 0x80u);
+
+  SPI_LOCK(g_spi1, true);
+  SPI_SETMODE(g_spi1, SPIDEV_MODE0);
+  SPI_SETBITS(g_spi1, 8);
+  SPI_SETFREQUENCY(g_spi1, ADCS_SPI_FREQ);
+
+  stm32_gpiowrite(GPIO_ADCS_MAG_CS, false);
+  SPI_EXCHANGE(g_spi1, tx, rx, (size_t)len + 1u);
+  stm32_gpiowrite(GPIO_ADCS_MAG_CS, true);
+
+  SPI_LOCK(g_spi1, false);
+  memcpy(buf, &rx[1], len);
+}
+
+static void ADCS_ReadSample(int16_t *gx100, int16_t *gy100, int16_t *gz100,
+                            int16_t *gt100, int16_t *mx100, int16_t *my100,
+                            int16_t *mz100)
+{
+  uint8_t gbuf[8] = { 0 };
+  ADCS_Gyro_ReadBurst(0x41u, gbuf, 8u);
+  int16_t raw_t = (int16_t)(((uint16_t)gbuf[0] << 8) | gbuf[1]);
+  int16_t raw_x = (int16_t)(((uint16_t)gbuf[2] << 8) | gbuf[3]);
+  int16_t raw_y = (int16_t)(((uint16_t)gbuf[4] << 8) | gbuf[5]);
+  int16_t raw_z = (int16_t)(((uint16_t)gbuf[6] << 8) | gbuf[7]);
+
+  *gx100 = (int16_t)((raw_x * 100L) / 131L);
+  *gy100 = (int16_t)((raw_y * 100L) / 131L);
+  *gz100 = (int16_t)((raw_z * 100L) / 131L);
+  *gt100 = (int16_t)(((raw_t * 100L) / 327L) + 2500L);
+
+  ADCS_Mag_WriteReg(0x09u, 0x01u);
+  usleep(10000u);
+  uint8_t mbuf[7] = { 0 };
+  ADCS_Mag_ReadBurst(0x00u, mbuf, 7u);
+
+  uint32_t ux = ((uint32_t)mbuf[0] << 10) | ((uint32_t)mbuf[1] << 2) |
+                ((mbuf[6] >> 6) & 0x03u);
+  uint32_t uy = ((uint32_t)mbuf[2] << 10) | ((uint32_t)mbuf[3] << 2) |
+                ((mbuf[6] >> 4) & 0x03u);
+  uint32_t uz = ((uint32_t)mbuf[4] << 10) | ((uint32_t)mbuf[5] << 2) |
+                ((mbuf[6] >> 2) & 0x03u);
+
+  int32_t sx = (int32_t)ux - 131072L;
+  int32_t sy = (int32_t)uy - 131072L;
+  int32_t sz = (int32_t)uz - 131072L;
+
+  *mx100 = (int16_t)((sx * 10000L) / 16384L);
+  *my100 = (int16_t)((sy * 10000L) / 16384L);
+  *mz100 = (int16_t)((sz * 10000L) / 16384L);
+}
+
+static void ADCS_StartMission(void)
+{
+  if (adcs_msn_active || epdm_active || cam_active || cam_draining)
+    {
+      Debug_Printf("[OBC] ADCS command rejected: mission active\r\n");
+      return;
+    }
+
+  ADCS_SPI_Init();
+
+  uint8_t gyro_id = ADCS_Gyro_ReadReg(0x75u);
+  ADCS_Gyro_WriteReg(0x6Bu, 0x01u);
+  ADCS_Gyro_WriteReg(0x1Bu, 0x00u);
+
+  uint8_t mag_id = ADCS_Mag_ReadReg(0x2Fu);
+  ADCS_Mag_WriteReg(0x09u, 0x08u);
+  usleep(5000u);
+
+  Debug_Printf("[ADCS] Mission started (1 min @ 1 Hz) | Gyro SPI4(PE4) WHO_AM_I=0x%02X | Mag SPI1(PA4) ID=0x%02X\r\n",
+               gyro_id, mag_id);
+
+  static const uint8_t adcs_hdr[4] = { 'A', 'D', 'C', 'S' };
+  uart_write_all(g_fd_uart7, adcs_hdr, 4u, CAM_UART_TIMEOUT);
+
+  adcs_msn_active     = 1;
+  adcs_sample_count   = 0;
+  adcs_sent_bytes     = 4u;
+  adcs_last_sample_ms = get_tick_ms() - ADCS_SAMPLE_INTERVAL_MS;
+}
+
+static void ADCS_Service(void)
+{
+  if (!adcs_msn_active)
+    {
+      return;
+    }
+
+  uint32_t now = get_tick_ms();
+  if ((uint32_t)(now - adcs_last_sample_ms) < ADCS_SAMPLE_INTERVAL_MS)
+    {
+      return;
+    }
+  adcs_last_sample_ms = now;
+  adcs_sample_count++;
+
+  int16_t gx, gy, gz, gt, mx, my, mz;
+  ADCS_ReadSample(&gx, &gy, &gz, &gt, &mx, &my, &mz);
+
+  uint8_t pkt[16];
+  pkt[0]  = (uint8_t)(adcs_sample_count >> 8);
+  pkt[1]  = (uint8_t)(adcs_sample_count & 0xFFu);
+  pkt[2]  = (uint8_t)((uint16_t)gx >> 8); pkt[3]  = (uint8_t)(gx & 0xFF);
+  pkt[4]  = (uint8_t)((uint16_t)gy >> 8); pkt[5]  = (uint8_t)(gy & 0xFF);
+  pkt[6]  = (uint8_t)((uint16_t)gz >> 8); pkt[7]  = (uint8_t)(gz & 0xFF);
+  pkt[8]  = (uint8_t)((uint16_t)gt >> 8); pkt[9]  = (uint8_t)(gt & 0xFF);
+  pkt[10] = (uint8_t)((uint16_t)mx >> 8); pkt[11] = (uint8_t)(mx & 0xFF);
+  pkt[12] = (uint8_t)((uint16_t)my >> 8); pkt[13] = (uint8_t)(my & 0xFF);
+  pkt[14] = (uint8_t)((uint16_t)mz >> 8); pkt[15] = (uint8_t)(mz & 0xFF);
+
+  if (uart_write_all(g_fd_uart7, pkt, sizeof(pkt), CAM_UART_TIMEOUT) == 0)
+    {
+      adcs_sent_bytes += sizeof(pkt);
+    }
+
+  Debug_Printf("[ADCS] Sample #%u/%u | G(x100)=%d,%d,%d T=%d | M(x100)=%d,%d,%d -> sent to OBC\r\n",
+               (unsigned)adcs_sample_count, (unsigned)ADCS_DURATION_SAMPLES,
+               (int)gx, (int)gy, (int)gz, (int)gt, (int)mx, (int)my, (int)mz);
+
+  if (adcs_sample_count >= ADCS_DURATION_SAMPLES)
+    {
+      static const uint8_t adcs_ftr[2] = { 0xFFu, 0xD9u };
+      uart_write_all(g_fd_uart7, adcs_ftr, 2u, CAM_UART_TIMEOUT);
+      adcs_sent_bytes += 2u;
+      adcs_msn_active = 0;
+      Debug_Printf("[ADCS] 1-min mission complete (%u samples, %lu B sent + FF D9)\r\n",
+                   (unsigned)adcs_sample_count, (unsigned long)adcs_sent_bytes);
+      adcs_state = ADCS_STATE_WAIT_HANDSHAKE;
+      handshake_match_idx = 0;
+    }
+}
+
+/* ================================================================== */
+/*  EPDM Mission Control                                              */
+/* ================================================================== */
+
+static void EPDM_StartMission(void)
+{
+  if (epdm_active || cam_active || cam_draining)
+    {
+      Debug_Printf("[OBC] EPDM command rejected: mission active\r\n");
+      return;
+    }
+
+  if (g_fd_uart4 < 0)
+    {
+      Debug_Printf("[ERROR] UART4 EPDM reception failed\r\n");
+      return;
+    }
+
+  epdm_head              = 0;
+  epdm_tail              = 0;
+  epdm_hs_done           = 0;
+  epdm_start_cmd_pending = 0;
+  epdm_hs_rx_idx         = 0;
+  epdm_forwarded_bytes   = 0;
+  epdm_active            = 1;
+  epdm_start_tick        = get_tick_ms();
+  epdm_last_hs_tick      = epdm_start_tick;
+
+  uart_flush_rx(g_fd_uart4);
+
+  stm32_gpiowrite(GPIO_OCP_EPDM, true);
+  stm32_gpiowrite(GPIO_EN_EPDM, true);
+  Debug_Printf("[EPDM] PB14 OCP_EPDM = HIGH, PB13 EN_EPDM = HIGH (1-min mission started)\r\n");
+}
+
+static void EPDM_StopMission(void)
+{
+  if (!epdm_active)
+    {
+      return;
+    }
+
+  epdm_active = 0;
+  stm32_gpiowrite(GPIO_EN_EPDM, false);
+  stm32_gpiowrite(GPIO_OCP_EPDM, false);
+
+  while (epdm_tail != epdm_head)
+    {
+      EPDM_ForwardData();
+    }
+
+  uart_flush_rx(g_fd_uart4);
+  Debug_Printf("[EPDM] 1-min timeout -> PB13 EN_EPDM = LOW, PB14 OCP_EPDM = LOW | Forwarded %lu B\r\n",
+               (unsigned long)epdm_forwarded_bytes);
+  adcs_state = ADCS_STATE_WAIT_HANDSHAKE;
+  handshake_match_idx = 0;
+}
+
+/* ================================================================== */
+/*  Camera Mission Control                                            */
+/* ================================================================== */
+
+static void Camera_StartCapture(void)
+{
+  if (cam_active || cam_draining)
+    {
+      cam_busy_pending = 1;
+      return;
+    }
+
+  cam_head                = 0;
+  cam_tail                = 0;
+  cam_received_bytes      = 0;
+  cam_dropped_bytes       = 0;
+  cam_uart_errors         = 0;
+  cam_forwarded_bytes     = 0;
+
+  Camera_ResetParser();
+
+  jpeg_stream_active      = 0;
+  jpeg_wait_ff            = 0;
+  cam_nonimage_bytes      = 0;
+  cam_rx_activity_pending = 0;
+  cam_first_byte          = 0;
+  cam_finish_pending      = 0;
+  cam_stop_log_pending    = 0;
+
+  if (g_fd_uart8 < 0)
+    {
+      cam_active = 0;
+      adcs_state = ADCS_STATE_WAIT_HANDSHAKE;
+      stm32_gpiowrite(GPIO_EN_CAM, false);
+      cam_start_fail_pending = 1;
+      return;
+    }
+
+  uart_flush_rx(g_fd_uart8);
+
+  cam_active        = 1;
+  adcs_state        = ADCS_STATE_CAPTURING;
+  cam_trigger_count = 0;
+
+  /* Enable camera power (PB12 HIGH triggers OCP of camera board) */
+  stm32_gpiowrite(GPIO_EN_CAM, true);
+
+  cam_start_tick        = get_tick_ms();
+  last_cam_trigger_tick = cam_start_tick;
+  last_cam_rx_tick      = cam_start_tick;
+  cam_start_log_pending = 1;
+}
+
+static void Camera_StopCapture(void)
+{
+  if (!cam_active)
+    {
+      return;
+    }
+
+  cam_active   = 0;
+  cam_draining = 1;
+  adcs_state   = ADCS_STATE_DRAINING;
+
+  stm32_gpiowrite(GPIO_EN_CAM, false);
+
+  cam_finish_pending   = 1;
+  cam_stop_log_pending = 1;
+}
+
+/* ================================================================== */
+/*  JPEG Marker Parser & Logger                                       */
+/* ================================================================== */
+
+static void Camera_ParseByte(uint8_t data)
+{
+  if (jpeg_previous_valid && jpeg_previous_byte == 0xFFu)
+    {
+      if (data == 0xD8u)
+        {
+          jpeg_soi_count++;
+          jpeg_in_frame = 1;
+        }
+      else if (data == 0xD9u)
+        {
+          jpeg_eoi_count++;
+          if (jpeg_in_frame)
+            {
+              jpeg_completed_count++;
+              jpeg_in_frame = 0;
+            }
+        }
+    }
+
+  jpeg_previous_byte  = data;
+  jpeg_previous_valid = 1;
+}
+
+static void Camera_LogMarkers(void)
+{
+  while (logged_soi_count < jpeg_soi_count)
+    {
+      logged_soi_count++;
+      Debug_Printf("[JPEG] SOI detected. Marker #%lu\r\n",
+                   (unsigned long)logged_soi_count);
+    }
+
+  while (logged_eoi_count < jpeg_eoi_count)
+    {
+      logged_eoi_count++;
+      if (logged_completed_count < jpeg_completed_count)
+        {
+          logged_completed_count++;
+          if (logged_completed_count <= CAM_PACKETS_PER_SENSOR)
+            {
+              Debug_Printf("[RGB] Packet %lu/%u COMPLETED\r\n",
+                           (unsigned long)logged_completed_count,
+                           CAM_PACKETS_PER_SENSOR);
+            }
+          else if (logged_completed_count <= CAM_EXPECTED_PACKETS)
+            {
+              Debug_Printf("[NIR] Packet %lu/%u COMPLETED\r\n",
+                           (unsigned long)(logged_completed_count -
+                                           CAM_PACKETS_PER_SENSOR),
+                           CAM_PACKETS_PER_SENSOR);
+            }
+          else
+            {
+              Debug_Printf("[CAM] Additional JPEG frame completed: %lu\r\n",
+                           (unsigned long)logged_completed_count);
+            }
+        }
+      else
+        {
+          Debug_Printf("[JPEG] EOI detected without matching SOI\r\n");
+        }
+    }
+}
+
+static void Camera_ForwardOneChunk(void)
+{
+  static uint8_t tx_error_reported = 0;
+  uint8_t  tx_buffer[CAM_TX_CHUNK_SIZE];
+  uint16_t read_index    = cam_tail;
+  uint16_t head_snapshot = cam_head;
+  uint16_t count         = 0;
+
+  while ((read_index != head_snapshot) && (count < CAM_TX_CHUNK_SIZE))
+    {
+      tx_buffer[count++] = cam_rx_buffer[read_index];
+      read_index = (uint16_t)((read_index + 1u) & CAM_RX_BUFFER_MASK);
+    }
+
+  if (count == 0u)
+    {
+      return;
+    }
+
+  if (uart_write_all(g_fd_uart7, tx_buffer, count, CAM_UART_TIMEOUT) == 0)
+    {
+      cam_tail = read_index;
+      cam_forwarded_bytes += count;
+
+      for (uint16_t i = 0; i < count; i++)
+        {
+          Camera_ParseByte(tx_buffer[i]);
+        }
+
+      tx_error_reported = 0;
+    }
+  else
+    {
+      if (!tx_error_reported)
+        {
+          uart7_tx_error_code    = (uint32_t)errno;
+          uart7_tx_error_pending = 1;
+          tx_error_reported      = 1;
+        }
+    }
+
+  Camera_LogMarkers();
+}
+
+static uint8_t Camera_BufferEmpty(void)
+{
+  return (cam_head == cam_tail) ? 1u : 0u;
+}
+
+/* ================================================================== */
+/*  Non-blocking UART RX Drain (mirrors bare-metal RxCpltCallback)    */
+/* ================================================================== */
+
+static void drain_uart7_obc(void)
+{
+  uint8_t buf[64];
+  ssize_t n;
+
+  while ((n = read(g_fd_uart7, buf, sizeof(buf))) > 0)
+    {
+      for (ssize_t i = 0; i < n; i++)
+        {
+          OBC_BufferPush(buf[i]);
+        }
+    }
+}
+
+static void drain_uart4_epdm(void)
+{
+  uint8_t buf[128];
+  ssize_t n;
+
+  if (!epdm_active || g_fd_uart4 < 0)
+    {
+      return;
+    }
+
+  while ((n = read(g_fd_uart4, buf, sizeof(buf))) > 0)
+    {
+      for (ssize_t i = 0; i < n; i++)
+        {
+          uint8_t b = buf[i];
+          if (!epdm_hs_done)
+            {
+              if ((epdm_hs_rx_idx == 0u && b == 'M') ||
+                  (epdm_hs_rx_idx == 1u && b == 'S'))
+                {
+                  epdm_hs_rx_idx++;
+                }
+              else if (epdm_hs_rx_idx == 2u && b == 'N')
+                {
+                  epdm_hs_rx_idx         = 0u;
+                  epdm_hs_done           = 1u;
+                  epdm_start_cmd_pending = 1u;
+                }
+              else
+                {
+                  epdm_hs_rx_idx = (b == 'M') ? 1u : 0u;
+                }
+            }
+          else
+            {
+              EPDM_BufferPush(b);
+            }
+        }
+    }
+}
+
+static void drain_uart8_cam(void)
+{
+  uint8_t buf[256];
+  ssize_t n;
+
+  if (!cam_active || g_fd_uart8 < 0)
+    {
+      return;
+    }
+
+  while ((n = read(g_fd_uart8, buf, sizeof(buf))) > 0)
+    {
+      last_cam_rx_tick = get_tick_ms();
+
+      for (ssize_t i = 0; i < n; i++)
+        {
+          uint8_t cam_rx_byte = buf[i];
+
+          if (cam_received_bytes == 0u)
+            {
+              cam_first_byte          = cam_rx_byte;
+              cam_rx_activity_pending = 1;
+            }
+
+          cam_received_bytes++;
+
+          if (!jpeg_stream_active)
+            {
+              if (jpeg_wait_ff)
+                {
+                  if (cam_rx_byte == 0xD8u)
+                    {
+                      Camera_BufferPush(0xFFu);
+                      Camera_BufferPush(0xD8u);
+                      jpeg_stream_active = 1;
+                      jpeg_wait_ff       = 0;
+                    }
+                  else if (cam_rx_byte == 0xFFu)
+                    {
+                      cam_nonimage_bytes++;
+                      jpeg_wait_ff = 1;
+                    }
+                  else
+                    {
+                      cam_nonimage_bytes += 2u;
+                      jpeg_wait_ff = 0;
+                    }
+                }
+              else
+                {
+                  if (cam_rx_byte == 0xFFu)
+                    {
+                      jpeg_wait_ff = 1;
+                    }
+                  else
+                    {
+                      cam_nonimage_bytes++;
+                    }
+                }
+            }
+          else
+            {
+              uint8_t previous_was_ff = jpeg_wait_ff;
+              Camera_BufferPush(cam_rx_byte);
+
+              if (previous_was_ff && cam_rx_byte == 0xD9u)
+                {
+                  jpeg_stream_active = 0;
+                  jpeg_wait_ff       = 0;
+                }
+              else
+                {
+                  jpeg_wait_ff = (cam_rx_byte == 0xFFu) ? 1u : 0u;
+                }
+            }
+        }
+    }
+}
+
+/* ================================================================== */
+/*  Application Entry Point                                           */
+/* ================================================================== */
+
+int main(int argc, FAR char *argv[])
+{
+  char devpath[16];
+
+  (void)argc;
+  (void)argv;
+  (void)obc_dropped_bytes;
+
+  /* Configure mission power GPIOs (PB12/PB13/PB14 = LOW) */
+  stm32_configgpio(GPIO_EN_CAM);
+  stm32_configgpio(GPIO_EN_EPDM);
+  stm32_configgpio(GPIO_OCP_EPDM);
+  stm32_gpiowrite(GPIO_EN_CAM, false);
+  stm32_gpiowrite(GPIO_EN_EPDM, false);
+  stm32_gpiowrite(GPIO_OCP_EPDM, false);
+
+  /* Open USART2 debug console unless USART2 is already /dev/console */
+#ifndef CONFIG_USART2_SERIAL_CONSOLE
+  if (get_stm32_uart_devpath(2, devpath, sizeof(devpath)) == 0)
+    {
+      g_fd_usart2 = uart_open_raw_115200(devpath);
+    }
+#endif
+
+  /* Open UART7 (OBC), UART8 (Camera), UART4 (EPDM) */
+  if (get_stm32_uart_devpath(7, devpath, sizeof(devpath)) == 0)
+    {
+      g_fd_uart7 = uart_open_raw_115200(devpath);
+    }
+  if (get_stm32_uart_devpath(8, devpath, sizeof(devpath)) == 0)
+    {
+      g_fd_uart8 = uart_open_raw_115200(devpath);
+    }
+  if (get_stm32_uart_devpath(4, devpath, sizeof(devpath)) == 0)
+    {
+      g_fd_uart4 = uart_open_raw_115200(devpath);
+    }
+
+  Debug_Printf("\r\n");
+  Debug_Printf("================================\r\n");
+  Debug_Printf("       ADCS CAMERA CONTROLLER   \r\n");
+  Debug_Printf("================================\r\n");
+  Debug_Printf("[BOOT] STM32F427 initialized\r\n");
+  Debug_Printf("[GPIO] PB12 EN_CAM = LOW\r\n");
+  Debug_Printf("[UART] UART7 OBC interface initialized\r\n");
+  Debug_Printf("[UART] UART8 Camera interface initialized\r\n");
+  Debug_Printf("[UART] USART2 Debug interface initialized\r\n");
+
+  if (g_fd_uart7 < 0)
+    {
+      Debug_Printf("[ERROR] UART7 command reception failed\r\n");
+      return -1;
+    }
+
+  Debug_Printf("[READY] Always waiting for OBC handshake 'MSN' -> command 0xCA\r\n");
+
+  uint32_t last_progress_tick = get_tick_ms();
+  uint32_t last_progress_rx   = 0;
+  uint32_t last_progress_tx   = 0;
+
+  while (1)
+    {
+      /* Poll active UARTs briefly to avoid busy-waiting while staying responsive */
+      struct pollfd pfds[3];
+      nfds_t nfds = 0;
+
+      pfds[nfds].fd      = g_fd_uart7;
+      pfds[nfds].events  = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+
+      if (cam_active && g_fd_uart8 >= 0)
+        {
+          pfds[nfds].fd      = g_fd_uart8;
+          pfds[nfds].events  = POLLIN;
+          pfds[nfds].revents = 0;
+          nfds++;
+        }
+
+      if (epdm_active && g_fd_uart4 >= 0)
+        {
+          pfds[nfds].fd      = g_fd_uart4;
+          pfds[nfds].events  = POLLIN;
+          pfds[nfds].revents = 0;
+          nfds++;
+        }
+
+      int poll_ms = (cam_active || cam_draining || epdm_active || adcs_msn_active)
+                    ? 1 : 10;
+      poll(pfds, nfds, poll_ms);
+
+      /* Drain UART RX buffers (mirrors ISR RxCpltCallback) */
+      drain_uart7_obc();
+      drain_uart4_epdm();
+      drain_uart8_cam();
+
+      /* =========================================
+       * 0. PROCESS OBC UART7 RING BUFFER
+       * ========================================= */
+      {
+        uint8_t rx_b = 0;
+        while (OBC_BufferPop(&rx_b))
+          {
+            if (cam_active || cam_draining)
+              {
+                if (rx_b == CAM_COMMAND)
+                  {
+                    cam_busy_pending = 1;
+                  }
+                continue;
+              }
+
+            if (adcs_state == ADCS_STATE_WAIT_HANDSHAKE)
+              {
+                if (rx_b == CAM_COMMAND)
+                  {
+                    handshake_match_idx = 0;
+                    cam_ascii_match_idx = 0;
+                    cmd_frame_idx       = 0;
+                    Camera_StartCapture();
+                    continue;
+                  }
+
+                /* Handshake mode: echo back handshake bytes */
+                uart_write_all(g_fd_uart7, &rx_b, 1u, 50u);
+
+                if ((handshake_match_idx == 0u && rx_b == 'M') ||
+                    (handshake_match_idx == 1u && rx_b == 'S'))
+                  {
+                    handshake_match_idx++;
+                  }
+                else if (handshake_match_idx == 2u && rx_b == 'N')
+                  {
+                    handshake_match_idx = 0;
+                    cam_ascii_match_idx = 0;
+                    cmd_frame_idx       = 0;
+                    adcs_state          = ADCS_STATE_WAIT_COMMAND;
+                    Debug_Printf("[OBC] Handshake 'MSN' OK -> Waiting for command (0xCA / 'CAM' / 13B 0x53)\r\n");
+                  }
+                else
+                  {
+                    handshake_match_idx = (rx_b == 'M') ? 1u : 0u;
+                  }
+              }
+            else if (cmd_frame_idx > 0u)
+              {
+                cmd_frame[cmd_frame_idx++] = rx_b;
+                if (cmd_frame_idx >= CMD_FRAME_LEN)
+                  {
+                    cmd_frame_idx = 0;
+                    uint8_t mcu_id = cmd_frame[1];
+                    uint8_t op0    = cmd_frame[2];
+                    uint8_t op1    = cmd_frame[3];
+                    uint8_t op2    = cmd_frame[4];
+                    last_cmd_start_addr = ((uint32_t)cmd_frame[7] << 24) |
+                                          ((uint32_t)cmd_frame[8] << 16) |
+                                          ((uint32_t)cmd_frame[9] << 8)  |
+                                          (uint32_t)cmd_frame[10];
+                    last_cmd_num_packets = ((uint16_t)cmd_frame[11] << 8) |
+                                           (uint16_t)cmd_frame[12];
+
+                    Debug_Printf("[OBC] 13B CMD: MCU=0x%02X OP=%02X %02X %02X ADDR=0x%08lX PKTS=%u\r\n",
+                                 mcu_id, op0, op1, op2,
+                                 (unsigned long)last_cmd_start_addr,
+                                 (unsigned)last_cmd_num_packets);
+
+                    if (mcu_id == MCU_ID_CAM && op0 == 0xCCu &&
+                        (op1 == 0x5Eu || op1 == 0x58u) &&
+                        (op2 == 0xBDu || op2 == 0xBCu || op2 == 0xBEu))
+                      {
+                        Camera_StartCapture();
+                      }
+                    else if (mcu_id == MCU_ID_EPDM)
+                      {
+                        Debug_Printf("[MSN] EPDM mission command accepted\r\n");
+                        EPDM_StartMission();
+                      }
+                    else if (mcu_id == MCU_ID_ADCS)
+                      {
+                        Debug_Printf("[MSN] ADCS mission command accepted\r\n");
+                        ADCS_StartMission();
+                      }
+                    else
+                      {
+                        unknown_command_value   = mcu_id;
+                        unknown_command_pending = 1;
+                      }
+                  }
+              }
+            else if (adcs_ascii_match_idx == 3u && rx_b == 'S')
+              {
+                adcs_ascii_match_idx = 0;
+                cam_ascii_match_idx  = 0;
+                epdm_ascii_match_idx = 0;
+                Debug_Printf("[OBC] Command 'ADCS' RECEIVED\r\n");
+                ADCS_StartMission();
+              }
+            else if (rx_b == CMD_SAT_ID)
+              {
+                cam_ascii_match_idx  = 0;
+                adcs_ascii_match_idx = 0;
+                cmd_frame[0]         = rx_b;
+                cmd_frame_idx        = 1;
+              }
+            else if (rx_b == CAM_COMMAND)
+              {
+                cam_ascii_match_idx  = 0;
+                epdm_ascii_match_idx = 0;
+                Camera_StartCapture();
+              }
+            else if (rx_b == EPDM_COMMAND)
+              {
+                cam_ascii_match_idx  = 0;
+                epdm_ascii_match_idx = 0;
+                EPDM_StartMission();
+              }
+            else
+              {
+                /* Independent ASCII matchers for CAM, EPDM, ADCS, and MSN */
+                uint8_t matched_cmd = 0;
+
+                if ((adcs_ascii_match_idx == 0u && rx_b == 'A') ||
+                    (adcs_ascii_match_idx == 1u && rx_b == 'D') ||
+                    (adcs_ascii_match_idx == 2u && rx_b == 'C'))
+                  {
+                    adcs_ascii_match_idx++;
+                  }
+                else
+                  {
+                    adcs_ascii_match_idx = (rx_b == 'A') ? 1u : 0u;
+                  }
+
+                if ((epdm_ascii_match_idx == 0u && rx_b == 'E') ||
+                    (epdm_ascii_match_idx == 1u && rx_b == 'P') ||
+                    (epdm_ascii_match_idx == 2u && rx_b == 'D'))
+                  {
+                    epdm_ascii_match_idx++;
+                  }
+                else if (epdm_ascii_match_idx == 3u && rx_b == 'M')
+                  {
+                    epdm_ascii_match_idx = 0;
+                    cam_ascii_match_idx  = 0;
+                    adcs_ascii_match_idx = 0;
+                    matched_cmd          = 1;
+                    Debug_Printf("[OBC] Command 'EPDM' RECEIVED\r\n");
+                    EPDM_StartMission();
+                  }
+                else
+                  {
+                    epdm_ascii_match_idx = (rx_b == 'E') ? 1u : 0u;
+                  }
+
+                if (!matched_cmd)
+                  {
+                    if ((cam_ascii_match_idx == 0u && rx_b == 'C') ||
+                        (cam_ascii_match_idx == 1u && rx_b == 'A'))
+                      {
+                        cam_ascii_match_idx++;
+                      }
+                    else if (cam_ascii_match_idx == 2u && rx_b == 'M')
+                      {
+                        cam_ascii_match_idx  = 0;
+                        epdm_ascii_match_idx = 0;
+                        adcs_ascii_match_idx = 0;
+                        matched_cmd          = 1;
+                        Debug_Printf("[OBC] Command 'CAM' RECEIVED\r\n");
+                        Camera_StartCapture();
+                      }
+                    else
+                      {
+                        cam_ascii_match_idx = (rx_b == 'C') ? 1u : 0u;
+                      }
+                  }
+
+                if (!matched_cmd)
+                  {
+                    if ((handshake_match_idx == 0u && rx_b == 'M') ||
+                        (handshake_match_idx == 1u && rx_b == 'S'))
+                      {
+                        handshake_match_idx++;
+                      }
+                    else if (handshake_match_idx == 2u && rx_b == 'N')
+                      {
+                        handshake_match_idx = 0;
+                        uart_write_all(g_fd_uart7, (const uint8_t *)"MSN",
+                                       3u, 50u);
+                        Debug_Printf("[OBC] Re-handshake 'MSN' OK\r\n");
+                      }
+                    else
+                      {
+                        handshake_match_idx = (rx_b == 'M') ? 1u : 0u;
+                      }
+                  }
+              }
+          }
+      }
+
+      /* Trigger camera board on UART8 after PB12 power-on, retry if no data yet */
+      if (cam_active && (cam_received_bytes == 0u))
+        {
+          uint32_t now_tick = get_tick_ms();
+          uint32_t wait_ms  = (cam_trigger_count == 0u)
+                              ? CAM_BOOT_DELAY_MS : CAM_TRIGGER_RETRY_MS;
+          if ((uint32_t)(now_tick - last_cam_trigger_tick) >= wait_ms)
+            {
+              uint8_t trigger_cmd = CAM_COMMAND;
+              uart_write_all(g_fd_uart8, &trigger_cmd, 1u, 50u);
+              last_cam_trigger_tick = now_tick;
+              cam_trigger_count++;
+              Debug_Printf("[CAM] Sent 0xCA trigger to camera (#%lu)\r\n",
+                           (unsigned long)cam_trigger_count);
+            }
+        }
+
+      /* =========================================
+       * 1. CAMERA START EVENTS
+       * ========================================= */
+      if (cam_start_log_pending)
+        {
+          cam_start_log_pending = 0;
+          last_progress_tick    = get_tick_ms();
+          last_progress_rx      = 0;
+          last_progress_tx      = 0;
+
+          Debug_Printf("\r\n");
+          Debug_Printf("[OBC] Command 0xCA RECEIVED\r\n");
+          Debug_Printf("[GPIO] PB12 EN_CAM = HIGH\r\n");
+          Debug_Printf("[CAM] Camera power enabled\r\n");
+          Debug_Printf("[CAM] Capture window = 28 seconds\r\n");
+          Debug_Printf("[CAM] UART8 reception ACTIVE\r\n");
+        }
+
+      if (cam_start_fail_pending)
+        {
+          cam_start_fail_pending = 0;
+          Debug_Printf("[ERROR] Could not start UART8 reception\r\n");
+          Debug_Printf("[GPIO] Camera disabled for safety\r\n");
+        }
+
+      if (cam_busy_pending)
+        {
+          cam_busy_pending = 0;
+          Debug_Printf("[OBC] Camera command rejected: previous capture/drain active\r\n");
+        }
+
+      /* =========================================
+       * 2. UNKNOWN COMMANDS
+       * ========================================= */
+      if (unknown_command_pending)
+        {
+          unknown_command_pending = 0;
+          Debug_Printf("[OBC] Unknown command: 0x%02X\r\n",
+                       unknown_command_value);
+        }
+
+      /* =========================================
+       * 3. FIRST CAMERA BYTE DIAGNOSTIC
+       * ========================================= */
+      if (cam_rx_activity_pending)
+        {
+          cam_rx_activity_pending = 0;
+          Debug_Printf("[UART8] First raw byte received: 0x%02X\r\n",
+                       cam_first_byte);
+        }
+
+      /* =========================================
+       * 4. PERIODIC PROGRESS DIAGNOSTIC
+       * ========================================= */
+      if ((uint32_t)(get_tick_ms() - last_progress_tick) >= 1000u)
+        {
+          last_progress_tick = get_tick_ms();
+          if (cam_active)
+            {
+              uint32_t current_rx = cam_received_bytes;
+              uint32_t current_tx = cam_forwarded_bytes;
+              if ((current_rx != last_progress_rx) ||
+                  (current_tx != last_progress_tx))
+                {
+                  Debug_Printf("[PROGRESS] RX: %lu B | JPEG forwarded: %lu B | Filtered: %lu B | Dropped: %lu B\r\n",
+                               (unsigned long)current_rx,
+                               (unsigned long)current_tx,
+                               (unsigned long)cam_nonimage_bytes,
+                               (unsigned long)cam_dropped_bytes);
+                }
+              last_progress_rx = current_rx;
+              last_progress_tx = current_tx;
+            }
+        }
+
+      /* =========================================
+       * 5. CAMERA TIMEOUT / EARLY COMPLETION
+       * ========================================= */
+      if (cam_active &&
+          (jpeg_completed_count >= CAM_EXPECTED_IMAGES) &&
+          Camera_BufferEmpty() &&
+          ((uint32_t)(get_tick_ms() - last_cam_rx_tick) >= CAM_POST_IMAGES_IDLE_MS))
+        {
+          Debug_Printf("[CAM] %lu JPEG images completed -> stopping capture\r\n",
+                       (unsigned long)jpeg_completed_count);
+          Camera_StopCapture();
+        }
+      else if (cam_active &&
+               ((uint32_t)(get_tick_ms() - cam_start_tick) >= CAM_CAPTURE_TIME_MS))
+        {
+          Debug_Printf("[CAM] 28-second capture timeout\r\n");
+          Camera_StopCapture();
+        }
+
+      if (cam_stop_log_pending)
+        {
+          cam_stop_log_pending = 0;
+          Debug_Printf("[GPIO] PB12 EN_CAM = LOW\r\n");
+          Debug_Printf("[CAM] Camera reception stopped\r\n");
+          Debug_Printf("[CAM] Forwarding buffered data...\r\n");
+        }
+
+      /* =========================================
+       * 6. UART ERROR REPORTING
+       * ========================================= */
+      if (uart7_tx_error_pending)
+        {
+          uart7_tx_error_pending = 0;
+          Debug_Printf("[ERROR] UART7 transmission error: 0x%08lX\r\n",
+                       (unsigned long)uart7_tx_error_code);
+        }
+
+      /* =========================================
+       * 7. SERVICE ADCS, EPDM, AND CAMERA STREAM
+       * ========================================= */
+      ADCS_Service();
+
+      if (epdm_active)
+        {
+          uint32_t now_epdm = get_tick_ms();
+          if (!epdm_hs_done)
+            {
+              uint32_t wait_hs = (epdm_last_hs_tick == epdm_start_tick)
+                                 ? EPDM_BOOT_DELAY_MS : EPDM_HS_RETRY_MS;
+              if ((uint32_t)(now_epdm - epdm_last_hs_tick) >= wait_hs)
+                {
+                  uart_write_all(g_fd_uart4, (const uint8_t *)"MSN", 3u, 50u);
+                  epdm_last_hs_tick = now_epdm;
+                  Debug_Printf("[EPDM] Sent 'MSN' handshake on UART4 (PA0/PA1)\r\n");
+                }
+            }
+          else
+            {
+              if (epdm_start_cmd_pending)
+                {
+                  epdm_start_cmd_pending = 0;
+                  uart_write_all(g_fd_uart4, (const uint8_t *)"START\r\n",
+                                 7u, 50u);
+                  Debug_Printf("[EPDM] Handshake 'MSN' OK -> Sent 'START' command on UART4\r\n");
+                }
+              EPDM_ForwardData();
+            }
+
+          if ((uint32_t)(now_epdm - epdm_start_tick) >= EPDM_DURATION_MS)
+            {
+              EPDM_StopMission();
+            }
+        }
+
+      Camera_ForwardOneChunk();
+
+      /* =========================================
+       * 8. FINAL STATISTICS
+       * ========================================= */
+      if (cam_finish_pending && Camera_BufferEmpty())
+        {
+          cam_finish_pending = 0;
+
+          Debug_Printf("\r\n");
+          Debug_Printf("========== CAMERA SUMMARY ==========\r\n");
+          Debug_Printf("[CAM] Total raw bytes received : %lu\r\n",
+                       (unsigned long)cam_received_bytes);
+          Debug_Printf("[OBC] JPEG bytes forwarded     : %lu\r\n",
+                       (unsigned long)cam_forwarded_bytes);
+          Debug_Printf("[CAM] Non-JPEG bytes filtered  : %lu\r\n",
+                       (unsigned long)cam_nonimage_bytes);
+          Debug_Printf("[CAM] Dropped JPEG bytes       : %lu\r\n",
+                       (unsigned long)cam_dropped_bytes);
+          Debug_Printf("[UART8] UART errors            : %lu\r\n",
+                       (unsigned long)cam_uart_errors);
+          Debug_Printf("[JPEG] SOI markers             : %lu\r\n",
+                       (unsigned long)jpeg_soi_count);
+          Debug_Printf("[JPEG] EOI markers             : %lu\r\n",
+                       (unsigned long)jpeg_eoi_count);
+          Debug_Printf("[JPEG] Completed frames        : %lu\r\n",
+                       (unsigned long)jpeg_completed_count);
+
+          if (jpeg_in_frame)
+            {
+              Debug_Printf("[WARNING] Incomplete JPEG: SOI received without EOI\r\n");
+            }
+          if (cam_dropped_bytes > 0u)
+            {
+              Debug_Printf("[WARNING] Camera buffer overflow detected\r\n");
+            }
+          if (cam_uart_errors > 0u)
+            {
+              Debug_Printf("[WARNING] UART8 reception errors occurred\r\n");
+            }
+          if (jpeg_completed_count != CAM_EXPECTED_PACKETS)
+            {
+              Debug_Printf("[WARNING] Expected %u frames, received %lu\r\n",
+                           CAM_EXPECTED_PACKETS,
+                           (unsigned long)jpeg_completed_count);
+            }
+
+          Debug_Printf("====================================\r\n");
+
+          cam_draining        = 0;
+          adcs_state          = ADCS_STATE_WAIT_HANDSHAKE;
+          handshake_match_idx = 0;
+          Debug_Printf("[READY] Always waiting for OBC handshake 'MSN' -> command 0xCA\r\n");
+        }
+    }
+
+  return 0;
+}

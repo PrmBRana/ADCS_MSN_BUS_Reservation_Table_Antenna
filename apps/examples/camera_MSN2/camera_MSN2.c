@@ -1,23 +1,24 @@
 /****************************************************************************
  * apps/examples/camera_MSN2/camera_MSN2.c
  *
- * Dual OpenMV (RGB + NIR) Camera Mission Application for NuttX (STM32F427)
- * Mirrors bare-metal CAM_Board_Test logic, upgraded to use:
- *   - UART for handshake ("SNAP" -> ASCII size -> "READY")
- *   - SPI  for image data reception from each OpenMV H7 sensor
+ * Dual OpenMV Pure UART Handshake & Transfer for NuttX (stm32f427-custom)
+ * Exact conversion from bare-metal CAM_Board_Test.
  *
- * Hardware Mapping (stm32f427-custom):
- *   Console Debug : USART2 -> /dev/console (PA2 TX, PA3 RX)
- *   RGB Handshake : USART3 -> /dev/ttyS1   (PD8 TX, PD9 RX)
- *   RGB SPI Data  : SPI3   -> bus 3        (PC12 MOSI, PC11 MISO, PC10 SCK, PC9 CS)
- *   NIR Handshake : UART7  -> /dev/ttyS4   (PE8 TX, PE7 RX)
- *   NIR SPI Data  : SPI4   -> bus 4        (PE6 MOSI, PE5 MISO, PE2 SCK, PE3 CS)
- *   CMD RX / Out1 : UART4  -> /dev/ttyS2   (PA0 TX, PA1 RX)
- *   CMD RX / Out2 : USART6 -> /dev/ttyS3   (PC6 TX, PC7 RX)
- *   Camera Power  : PB4    -> driven HIGH in stm32_bringup()
+ * MCU: STM32F427VIT6
+ *
+ * Hardware Mapping:
+ *   USART2 (PA2 TX, PA3 RX) : Debug Terminal (115200 8N1)
+ *   USART3 (PD8 TX, PD9 RX) : RGB OpenMV Handshake + Pure UART JPEG Data
+ *   UART7  (PE8 TX, PE7 RX) : NIR OpenMV Handshake + Pure UART JPEG Data
+ *   UART4  (PA0 TX, PA1 RX) : CMD RX (0xCA/CAM/SNAP) & Raw JPEG Out 1
+ *   USART6 (PC6 TX, PC7 RX) : CMD RX (0xCA/CAM/SNAP) & Raw JPEG Out 2
+ *   PB4    (ENABLE_Pin)     : Driven HIGH on boot to power on H7 OpenMVs
+ *   PC9    (SPI3_CS_PIN)    : Driven HIGH (idle)
+ *   PE3    (SPI4_CS_PIN)    : Driven HIGH (idle)
  ****************************************************************************/
 
 #include <nuttx/config.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -30,54 +31,56 @@
 #include <poll.h>
 #include <time.h>
 
-#include <nuttx/spi/spi.h>
+/* Kernel-exported STM32 flat-build GPIO APIs */
 
-struct spi_dev_s;
-extern struct spi_dev_s *stm32_spibus_initialize(int bus);
+extern int  stm32_configgpio(uint32_t cfgset);
+extern void stm32_gpiowrite(uint32_t pinset, bool value);
+
+/* STM32F4 20-bit GPIO pinset encoding (mirrors arch/arm/src/stm32/stm32_gpio.h) */
+
+#define CAM_GPIO_OUTPUT        (1u << 18)
+#define CAM_GPIO_SPEED_2MHz    (0u << 10)
+#define CAM_GPIO_SPEED_50MHz   (2u << 10)
+#define CAM_GPIO_PUSHPULL      (0u)
+#define CAM_GPIO_OUTPUT_SET    (1u << 8)
+#define CAM_GPIO_OUTPUT_CLEAR  (0u)
+
+#define CAM_GPIO_PORTB         (1u << 4)
+#define CAM_GPIO_PORTC         (2u << 4)
+#define CAM_GPIO_PORTE         (4u << 4)
+
+#define GPIO_ENABLE_PIN        (CAM_GPIO_OUTPUT | CAM_GPIO_PUSHPULL | \
+                                CAM_GPIO_SPEED_2MHz | CAM_GPIO_OUTPUT_SET | \
+                                CAM_GPIO_PORTB | 4u)
+#define GPIO_SPI3_CS_PIN       (CAM_GPIO_OUTPUT | CAM_GPIO_PUSHPULL | \
+                                CAM_GPIO_SPEED_50MHz | CAM_GPIO_OUTPUT_SET | \
+                                CAM_GPIO_PORTC | 9u)
+#define GPIO_SPI4_CS_PIN       (CAM_GPIO_OUTPUT | CAM_GPIO_PUSHPULL | \
+                                CAM_GPIO_SPEED_50MHz | CAM_GPIO_OUTPUT_SET | \
+                                CAM_GPIO_PORTE | 3u)
 
 /* ================================================================== */
-/*  Hardware Device Paths & SPI Configuration                         */
+/*  Protocol & Buffer Constants (exact match to CAM_Board_Test)       */
 /* ================================================================== */
 
-/* STM32 serial numbering with USART2 as /dev/console (/dev/ttyS0):
- *   /dev/ttyS1 = USART3 (RGB Handshake: PD8 TX, PD9 RX)
- *   /dev/ttyS2 = UART4  (CMD RX & Raw JPEG Out 1: PA0 TX, PA1 RX)
- *   /dev/ttyS3 = USART6 (CMD RX & Raw JPEG Out 2: PC6 TX, PC7 RX)
- *   /dev/ttyS4 = UART7  (NIR Handshake: PE8 TX, PE7 RX)
- */
-#define RGB_UART_DEV     "/dev/ttyS1"
-#define CMD_UART4_DEV    "/dev/ttyS2"
-#define CMD_USART6_DEV   "/dev/ttyS3"
-#define NIR_UART_DEV     "/dev/ttyS4"
-
-#define RGB_SPI_BUS      3
-#define NIR_SPI_BUS      4
-#define CAM_SPI_FREQ     1000000u       /* 1 MHz (Mode 0, 8-bit, MSB-first) */
-#define CAM_SPI_MODE     SPIDEV_MODE0
-#define SPI_XFER_CHUNK   256u
-
-/* ================================================================== */
-/*  Protocol & Buffer Constants (matching bare-metal CAM_Board_Test)  */
-/* ================================================================== */
-
-#define CAM_CMD_BYTE          0xCAU
+#define CAM_CMD_BYTE          0xCAu
 #define MAX_IMAGE_SIZE        30000u
-#define SPI_SYNC_BYTES        1024u     /* sync zero bytes before JPEG (matches OpenMV) */
-#define SPI_EXTRA_PAD         256u      /* extra headroom if idle bytes precede sync */
-#define IMG_BUF_TOTAL_SIZE    (MAX_IMAGE_SIZE + SPI_SYNC_BYTES + SPI_EXTRA_PAD)
+#define EXTRA_SYNC_PAD        32u
 
 #define SNAP_MAX_ATTEMPTS     8
 #define SNAP_TIMEOUT_MS       1000u
-#define SPI_READY_DELAY_US    35000u    /* 35 ms settle after "READY" before CS */
+#define IMG_TOTAL_TIMEOUT_MS  10000u
+#define IMG_BYTE_TIMEOUT_MS   1500u
+#define TX_OUT_TIMEOUT_MS     20000u
 #define INTER_CAM_DELAY_US    200000u   /* 200 ms gap between RGB and NIR */
 
 /* ================================================================== */
-/*  Static Buffers (kept off the 2 KB task stack)                     */
+/*  Static Buffers (kept off the task stack)                          */
 /* ================================================================== */
 
-static uint8_t  cam_image_buf[IMG_BUF_TOTAL_SIZE];
-static uint8_t  spi_tx_dummy[SPI_XFER_CHUNK];
+static uint8_t  uart_rx_image_buffer[MAX_IMAGE_SIZE + EXTRA_SYNC_PAD];
 static uint32_t packet_counter = 0;
+static int      g_fd_usart2    = -1;    /* Debug terminal (-1 => stdout) */
 
 /* ================================================================== */
 /*  Monotonic Millisecond Timer                                       */
@@ -92,6 +95,117 @@ static uint32_t get_tick_ms(void)
 }
 
 /* ================================================================== */
+/*  Dynamic STM32 /dev/ttySx Path Resolver                            */
+/* ================================================================== */
+
+static int get_stm32_uart_devpath(int uart_num, char *out, size_t out_len)
+{
+  static const uint8_t enabled[9] =
+  {
+    0,
+#ifdef CONFIG_STM32_USART1_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_USART2_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_USART3_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_UART4_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_UART5_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_USART6_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_UART7_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+#ifdef CONFIG_STM32_UART8_SERIALDRIVER
+    1,
+#else
+    0,
+#endif
+  };
+
+  int console_uart = 0;
+#if defined(CONFIG_USART1_SERIAL_CONSOLE)
+  console_uart = 1;
+#elif defined(CONFIG_USART2_SERIAL_CONSOLE)
+  console_uart = 2;
+#elif defined(CONFIG_USART3_SERIAL_CONSOLE)
+  console_uart = 3;
+#elif defined(CONFIG_UART4_SERIAL_CONSOLE)
+  console_uart = 4;
+#elif defined(CONFIG_UART5_SERIAL_CONSOLE)
+  console_uart = 5;
+#elif defined(CONFIG_USART6_SERIAL_CONSOLE)
+  console_uart = 6;
+#elif defined(CONFIG_UART7_SERIAL_CONSOLE)
+  console_uart = 7;
+#elif defined(CONFIG_UART8_SERIAL_CONSOLE)
+  console_uart = 8;
+#endif
+
+  if (uart_num < 1 || uart_num > 8 || !enabled[uart_num])
+    {
+      return -1;
+    }
+
+  int minor = 0;
+#ifndef CONFIG_STM32_SERIAL_DISABLE_REORDERING
+  if (console_uart > 0)
+    {
+      if (uart_num == console_uart)
+        {
+          snprintf(out, out_len, "/dev/ttyS0");
+          return 0;
+        }
+      minor = 1;
+    }
+#endif
+
+  for (int i = 1; i <= 8; i++)
+    {
+      if (!enabled[i])
+        {
+          continue;
+        }
+#ifndef CONFIG_STM32_SERIAL_DISABLE_REORDERING
+      if (i == console_uart)
+        {
+          continue;
+        }
+#endif
+      if (i == uart_num)
+        {
+          snprintf(out, out_len, "/dev/ttyS%d", minor);
+          return 0;
+        }
+      minor++;
+    }
+
+  return -1;
+}
+
+/* ================================================================== */
 /*  UART Helpers (115200 8N1 raw, non-blocking)                       */
 /* ================================================================== */
 
@@ -101,8 +215,6 @@ static int uart_open_and_configure(const char *devpath)
   int fd = open(devpath, O_RDWR | O_NOCTTY | O_NONBLOCK);
   if (fd < 0)
     {
-      printf("[CAM_BOARD] ERROR: open(%s) failed: %d (%s)\n",
-             devpath, errno, strerror(errno));
       return -1;
     }
 
@@ -125,7 +237,7 @@ static int uart_open_and_configure(const char *devpath)
 
 static void uart_flush_rx(int fd)
 {
-  uint8_t dump[32];
+  uint8_t dump[64];
   if (fd < 0)
     {
       return;
@@ -138,7 +250,8 @@ static void uart_flush_rx(int fd)
   tcflush(fd, TCIFLUSH);
 }
 
-static int uart_write_all(int fd, const uint8_t *buf, size_t len)
+static int uart_write_all(int fd, const uint8_t *buf, size_t len,
+                          uint32_t timeout_ms)
 {
   size_t sent = 0;
   uint32_t start_ms = get_tick_ms();
@@ -157,7 +270,7 @@ static int uart_write_all(int fd, const uint8_t *buf, size_t len)
         }
       else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
         {
-          if ((uint32_t)(get_tick_ms() - start_ms) > 20000u)
+          if ((uint32_t)(get_tick_ms() - start_ms) >= timeout_ms)
             {
               return -1;
             }
@@ -172,80 +285,81 @@ static int uart_write_all(int fd, const uint8_t *buf, size_t len)
   return 0;
 }
 
-/* ================================================================== */
-/*  SPI Image Reception Helper                                        */
-/* ================================================================== */
-
-static void spi_exchange_chunked(struct spi_dev_s *spi,
-                                 uint8_t *rx_dst,
-                                 uint32_t len)
+static void UART2_Debug_Print(const char *msg)
 {
-  uint32_t offset = 0;
-
-  while (offset < len)
+  size_t len = strlen(msg);
+  if (len == 0)
     {
-      uint32_t xfer = len - offset;
-      if (xfer > SPI_XFER_CHUNK)
-        {
-          xfer = SPI_XFER_CHUNK;
-        }
+      return;
+    }
 
-      SPI_EXCHANGE(spi, spi_tx_dummy, &rx_dst[offset], xfer);
-      offset += xfer;
+  if (g_fd_usart2 >= 0)
+    {
+      uart_write_all(g_fd_usart2, (const uint8_t *)msg, len, 1000u);
+    }
+  else
+    {
+      fwrite(msg, 1, len, stdout);
+      fflush(stdout);
     }
 }
 
 /* ================================================================== */
-/*  Fetch_Camera_Image                                                */
-/*    1. UART Handshake: "SNAP" -> ASCII decimal payload_size         */
-/*    2. UART Ready    : "READY"                                      */
-/*    3. SPI Transfer  : Assert CS, clock JPEG bytes, align to FF D8  */
-/*    4. Forward JPEG  : Transmit to UART4 & USART6                   */
+/*  Fetch_Camera_Image (Pure UART Handshake & Transfer)               */
+/*    1. Send "SNAP" (up to 8 retries, 1.0 s each)                    */
+/*    2. Receive ASCII decimal payload_size                           */
+/*    3. Send "READY"                                                 */
+/*    4. Receive payload_size bytes over UART                         */
+/*    5. Align on JPEG SOI (FF D8) & forward to UART4 + USART6        */
 /* ================================================================== */
 
-static void fetch_camera_image(const char *cam_name,
-                               int fd_cam_uart,
-                               struct spi_dev_s *spi_dev,
+static void Fetch_Camera_Image(const char *cam_name,
+                               int fd_cam,
                                int fd_uart4,
                                int fd_usart6)
 {
   char     uart_rx_buf[16];
+  char     debug_msg[128];
   uint32_t payload_size = 0;
   uint8_t  ch = 0;
 
-  printf("\r\n[%s] Requesting Image (UART Handshake + SPI Data)...\r\n",
-         cam_name);
+  snprintf(debug_msg, sizeof(debug_msg), "\r\n[%s] Requesting Image...\r\n",
+           cam_name);
+  UART2_Debug_Print(debug_msg);
 
-  if (fd_cam_uart < 0 || spi_dev == NULL)
+  if (fd_cam < 0)
     {
-      printf("[%s] Error: UART or SPI handle not ready.\r\n", cam_name);
+      snprintf(debug_msg, sizeof(debug_msg),
+               "[%s] Error: Camera UART not available.\r\n", cam_name);
+      UART2_Debug_Print(debug_msg);
       return;
     }
 
-  /* 1. HANDSHAKE: Retry "SNAP" up to 8 times (1.0 s each) */
+  /* Retry SNAP up to 8 times (1.0s each) so OpenMV catches it right after PB4/PB12 boot */
   for (int attempt = 1; attempt <= SNAP_MAX_ATTEMPTS && payload_size == 0; attempt++)
     {
-      uart_flush_rx(fd_cam_uart);
-      uart_write_all(fd_cam_uart, (const uint8_t *)"SNAP", 4);
+      uart_flush_rx(fd_cam);
 
-      /* 2. HANDSHAKE: Receive ASCII payload size string over camera UART */
+      /* 1. HANDSHAKE: Send "SNAP" command over UART to OpenMV */
+      uart_write_all(fd_cam, (const uint8_t *)"SNAP", 4u, 1000u);
+
+      /* 2. HANDSHAKE: Receive the payload size string over UART */
       memset(uart_rx_buf, 0, sizeof(uart_rx_buf));
       int idx = 0;
       uint32_t line_start = get_tick_ms();
 
-      while (idx < (int)(sizeof(uart_rx_buf) - 1) &&
+      while (idx < 15 &&
              (uint32_t)(get_tick_ms() - line_start) < SNAP_TIMEOUT_MS)
         {
           struct pollfd pfd;
-          pfd.fd      = fd_cam_uart;
+          pfd.fd      = fd_cam;
           pfd.events  = POLLIN;
           pfd.revents = 0;
 
           int pret = poll(&pfd, 1, 20);
           if (pret > 0 && (pfd.revents & POLLIN))
             {
-              while (idx < (int)(sizeof(uart_rx_buf) - 1) &&
-                     read(fd_cam_uart, &ch, 1) == 1)
+              while (idx < 15 && read(fd_cam, &ch, 1) == 1)
                 {
                   if (ch == '\n' || ch == '\r')
                     {
@@ -266,186 +380,201 @@ line_done:
       payload_size = (uint32_t)atoi(uart_rx_buf);
       if (payload_size == 0)
         {
-          printf("[%s] No size response yet (attempt %d/%d)...\r\n",
-                 cam_name, attempt, SNAP_MAX_ATTEMPTS);
+          snprintf(debug_msg, sizeof(debug_msg),
+                   "[%s] No size response yet (attempt %d/%d)...\r\n",
+                   cam_name, attempt, SNAP_MAX_ATTEMPTS);
+          UART2_Debug_Print(debug_msg);
         }
     }
 
   /* Safety check against buffer overflow or timeout */
   if (payload_size == 0 || payload_size >= MAX_IMAGE_SIZE)
     {
-      printf("[%s] Error: Invalid size %lu bytes.\r\n",
-             cam_name, (unsigned long)payload_size);
+      snprintf(debug_msg, sizeof(debug_msg),
+               "[%s] Error: Invalid size %lu bytes.\r\n",
+               cam_name, (unsigned long)payload_size);
+      UART2_Debug_Print(debug_msg);
       return;
     }
 
-  printf("[%s] Expecting %lu bytes (+ %u sync) via SPI Mode 0. Sending READY over UART...\r\n",
-         cam_name, (unsigned long)payload_size, (unsigned)SPI_SYNC_BYTES);
+  snprintf(debug_msg, sizeof(debug_msg),
+           "[%s] Expecting %lu bytes via UART ring buffer. Sending READY...\r\n",
+           cam_name, (unsigned long)payload_size);
+  UART2_Debug_Print(debug_msg);
 
-  /* 3. HANDSHAKE: Clear image buffer and send "READY" over camera UART */
-  memset(cam_image_buf, 0, payload_size + SPI_SYNC_BYTES + SPI_EXTRA_PAD);
-  memset(spi_tx_dummy, 0x00, sizeof(spi_tx_dummy));
-  uart_flush_rx(fd_cam_uart);
-  uart_write_all(fd_cam_uart, (const uint8_t *)"READY", 5);
+  /* 3. HANDSHAKE: Clear buffer and send "READY" via UART */
+  memset(uart_rx_image_buffer, 0, payload_size + EXTRA_SYNC_PAD);
+  uart_flush_rx(fd_cam);
+  uart_write_all(fd_cam, (const uint8_t *)"READY", 5u, 1000u);
 
-  /* Give OpenMV time to finish reading "READY" and enter SPI slave send */
-  usleep(SPI_READY_DELAY_US);
+  /* 4. DATA TRANSFER: Read full JPEG payload from UART driver RX buffer */
+  uint32_t rx_count = 0;
+  uint32_t rx_start = get_tick_ms();
+  uint32_t last_rx  = rx_start;
 
-  /* 4. SPI DATA TRANSFER (Mode 0): Assert CS, read sync + payload, align on FF D8 */
-  SPI_LOCK(spi_dev, true);
-  SPI_SETMODE(spi_dev, CAM_SPI_MODE);
-  SPI_SETBITS(spi_dev, 8);
-  SPI_SETFREQUENCY(spi_dev, CAM_SPI_FREQ);
-  SPI_SELECT(spi_dev, 0, true);
-
-  uint32_t total_rx = SPI_SYNC_BYTES + payload_size;
-  spi_exchange_chunked(spi_dev, cam_image_buf, total_rx);
-
-  /* Search for JPEG Start-of-Image marker (0xFF 0xD8) */
-  int soi_offset = -1;
-  for (uint32_t k = 0; k + 1 < total_rx; k++)
+  while (rx_count < payload_size &&
+         (uint32_t)(get_tick_ms() - rx_start) < IMG_TOTAL_TIMEOUT_MS)
     {
-      if (cam_image_buf[k] == 0xFF && cam_image_buf[k + 1] == 0xD8)
+      struct pollfd pfd;
+      pfd.fd      = fd_cam;
+      pfd.events  = POLLIN;
+      pfd.revents = 0;
+
+      int pret = poll(&pfd, 1, 100);
+      if (pret > 0 && (pfd.revents & POLLIN))
         {
-          soi_offset = (int)k;
+          ssize_t n = read(fd_cam,
+                           &uart_rx_image_buffer[rx_count],
+                           payload_size - rx_count);
+          if (n > 0)
+            {
+              rx_count += (uint32_t)n;
+              last_rx   = get_tick_ms();
+            }
+        }
+      else if ((uint32_t)(get_tick_ms() - last_rx) >= IMG_BYTE_TIMEOUT_MS)
+        {
           break;
         }
     }
 
-  /* If extra idle bytes preceded the sync zeros, clock in the remaining
-   * tail bytes while CS is still asserted so we keep the full payload_size
-   * JPEG through FF D9.
-   */
-  if (soi_offset > (int)SPI_SYNC_BYTES)
-    {
-      uint32_t extra = (uint32_t)soi_offset - SPI_SYNC_BYTES;
-      if (extra > SPI_EXTRA_PAD)
-        {
-          extra = SPI_EXTRA_PAD;
-        }
-      spi_exchange_chunked(spi_dev, &cam_image_buf[total_rx], extra);
-      total_rx += extra;
-    }
-
-  SPI_SELECT(spi_dev, 0, false);
-  SPI_LOCK(spi_dev, false);
-
   /* 5. Output Results & Forward JPEG to UART4 & USART6 */
-  printf("[%s] SPI Image Transfer Complete (%lu B read)!\r\n",
-         cam_name, (unsigned long)total_rx);
-
-  printf("First 24 bytes: ");
-  for (uint32_t k = 0; k < 24u && k < total_rx; k++)
+  if (rx_count == payload_size)
     {
-      printf("%02X ", cam_image_buf[k]);
-    }
-  printf("\r\n");
+      snprintf(debug_msg, sizeof(debug_msg),
+               "[%s] UART Image Transfer Complete (%lu B, dropped=0)!\r\n",
+               cam_name, (unsigned long)rx_count);
+      UART2_Debug_Print(debug_msg);
 
-  printf("Bytes @ sync offset (%u): ", (unsigned)SPI_SYNC_BYTES);
-  for (uint32_t k = SPI_SYNC_BYTES;
-       k < SPI_SYNC_BYTES + 16u && k < total_rx; k++)
-    {
-      printf("%02X ", cam_image_buf[k]);
-    }
-  printf("\r\n");
-
-  if (soi_offset >= 0)
-    {
-      uint8_t *jpeg_start = &cam_image_buf[soi_offset];
-      uint32_t valid_len  = total_rx - (uint32_t)soi_offset;
-      if (valid_len > payload_size)
+      /* Dump the first 24 bytes to USART2 debug terminal */
+      UART2_Debug_Print("First 24 bytes: ");
+      for (uint32_t k = 0; k < 24u && k < rx_count; k++)
         {
-          valid_len = payload_size;
+          snprintf(debug_msg, sizeof(debug_msg), "%02X ",
+                   uart_rx_image_buffer[k]);
+          UART2_Debug_Print(debug_msg);
+        }
+      UART2_Debug_Print("\r\n");
+
+      /* Search for JPEG Start-of-Image marker (0xFF 0xD8) */
+      int soi_offset = -1;
+      for (uint32_t k = 0; k + 1u < payload_size; k++)
+        {
+          if (uart_rx_image_buffer[k] == 0xFFu &&
+              uart_rx_image_buffer[k + 1u] == 0xD8u)
+            {
+              soi_offset = (int)k;
+              break;
+            }
         }
 
-      printf("Valid JPEG Detected at offset %d! End bytes: %02X %02X. "
-             "Forwarding %lu B via UART4 & USART6...\r\n",
-             soi_offset,
-             (valid_len >= 2) ? jpeg_start[valid_len - 2] : 0,
-             (valid_len >= 1) ? jpeg_start[valid_len - 1] : 0,
-             (unsigned long)valid_len);
+      if (soi_offset >= 0)
+        {
+          uint8_t *jpeg_start = &uart_rx_image_buffer[soi_offset];
+          uint32_t valid_len  = payload_size - (uint32_t)soi_offset;
 
-      /* TRANSMIT OUT: Clean aligned JPEG payload to UART4 & USART6 */
-      uart_write_all(fd_uart4, jpeg_start, valid_len);
-      uart_write_all(fd_usart6, jpeg_start, valid_len);
+          snprintf(debug_msg, sizeof(debug_msg),
+                   "Valid JPEG Detected at offset %d! End bytes: %02X %02X. "
+                   "Forwarding via UART4 & UART6...\r\n",
+                   soi_offset,
+                   (valid_len >= 2u) ? jpeg_start[valid_len - 2u] : 0u,
+                   (valid_len >= 1u) ? jpeg_start[valid_len - 1u] : 0u);
+          UART2_Debug_Print(debug_msg);
 
-      printf("UART4 & USART6 Transfer Complete.\r\n");
+          /* TRANSMIT OUT: Clean aligned JPEG payload to UART4 */
+          uart_write_all(fd_uart4, jpeg_start, valid_len, TX_OUT_TIMEOUT_MS);
+
+          /* TRANSMIT OUT: Clean aligned JPEG payload to USART6 */
+          uart_write_all(fd_usart6, jpeg_start, valid_len, TX_OUT_TIMEOUT_MS);
+
+          UART2_Debug_Print("UART4 & UART6 Transfer Complete.\r\n");
+        }
+      else
+        {
+          UART2_Debug_Print(
+            "WARNING: FF D8 not found in UART payload! Forwarding raw buffer anyway...\r\n");
+          uart_write_all(fd_uart4, uart_rx_image_buffer, payload_size,
+                         TX_OUT_TIMEOUT_MS);
+          uart_write_all(fd_usart6, uart_rx_image_buffer, payload_size,
+                         TX_OUT_TIMEOUT_MS);
+        }
     }
   else
     {
-      printf("WARNING: FF D8 not found in SPI payload! Forwarding raw buffer anyway...\r\n");
-      uart_write_all(fd_uart4, cam_image_buf, payload_size);
-      uart_write_all(fd_usart6, cam_image_buf, payload_size);
+      snprintf(debug_msg, sizeof(debug_msg),
+               "[%s] Error: RingBuffer RX Timeout (%lu / %lu bytes).\r\n",
+               cam_name, (unsigned long)rx_count, (unsigned long)payload_size);
+      UART2_Debug_Print(debug_msg);
     }
 }
 
 /* ================================================================== */
-/*  Entry Point — Always Waiting for Command (same logic as bare)     */
+/*  Application Entry Point                                           */
 /* ================================================================== */
 
-int camera_MSN2_main(int argc, char *argv[])
+int main(int argc, FAR char *argv[])
 {
-  int fd_rgb    = -1;
-  int fd_nir    = -1;
-  int fd_uart4  = -1;
-  int fd_usart6 = -1;
-  struct spi_dev_s *spi_rgb = NULL;
-  struct spi_dev_s *spi_nir = NULL;
+  char devpath[16];
+  int  fd_rgb    = -1;
+  int  fd_nir    = -1;
+  int  fd_uart4  = -1;
+  int  fd_usart6 = -1;
 
-  printf("\r\n================ CAMERA MSN2 START ================\r\n");
+  (void)argc;
+  (void)argv;
 
-  /* Open & configure all UARTs (115200 8N1) */
-  fd_rgb    = uart_open_and_configure(RGB_UART_DEV);
-  fd_nir    = uart_open_and_configure(NIR_UART_DEV);
-  fd_uart4  = uart_open_and_configure(CMD_UART4_DEV);
-  fd_usart6 = uart_open_and_configure(CMD_USART6_DEV);
+  /* Set PB4 HIGH (ENABLE_Pin) to power on the H7 OpenMVs */
+  stm32_configgpio(GPIO_ENABLE_PIN);
+  stm32_gpiowrite(GPIO_ENABLE_PIN, true);
+
+  /* Keep SPI CS pins HIGH (Idle State) */
+  stm32_configgpio(GPIO_SPI3_CS_PIN);
+  stm32_gpiowrite(GPIO_SPI3_CS_PIN, true);
+  stm32_configgpio(GPIO_SPI4_CS_PIN);
+  stm32_gpiowrite(GPIO_SPI4_CS_PIN, true);
+
+  /* Open USART2 debug terminal unless USART2 is already /dev/console */
+#ifndef CONFIG_USART2_SERIAL_CONSOLE
+  if (get_stm32_uart_devpath(2, devpath, sizeof(devpath)) == 0)
+    {
+      g_fd_usart2 = uart_open_and_configure(devpath);
+    }
+#endif
+
+  /* Open USART3 (RGB), UART7 (NIR), UART4 (Out1/CMD), USART6 (Out2/CMD) */
+  if (get_stm32_uart_devpath(3, devpath, sizeof(devpath)) == 0)
+    {
+      fd_rgb = uart_open_and_configure(devpath);
+    }
+  if (get_stm32_uart_devpath(7, devpath, sizeof(devpath)) == 0)
+    {
+      fd_nir = uart_open_and_configure(devpath);
+    }
+  if (get_stm32_uart_devpath(4, devpath, sizeof(devpath)) == 0)
+    {
+      fd_uart4 = uart_open_and_configure(devpath);
+    }
+  if (get_stm32_uart_devpath(6, devpath, sizeof(devpath)) == 0)
+    {
+      fd_usart6 = uart_open_and_configure(devpath);
+    }
 
   if (fd_uart4 < 0 && fd_usart6 < 0)
     {
-      printf("[CAM_BOARD] FATAL: Neither UART4 (%s) nor USART6 (%s) could be opened!\r\n",
-             CMD_UART4_DEV, CMD_USART6_DEV);
+      UART2_Debug_Print("[CAM_BOARD] FATAL: Neither UART4 nor USART6 could be opened!\r\n");
       goto cleanup;
-    }
-
-  /* Initialize SPI3 (RGB: PC10/11/12, CS=PC9) & SPI4 (NIR: PE2/5/6, CS=PE3) */
-  spi_rgb = stm32_spibus_initialize(RGB_SPI_BUS);
-  if (spi_rgb == NULL)
-    {
-      printf("[CAM_BOARD] ERROR: SPI%d (RGB) init failed!\r\n", RGB_SPI_BUS);
-    }
-  else
-    {
-      SPI_LOCK(spi_rgb, true);
-      SPI_SELECT(spi_rgb, 0, false); /* Keep CS PC9 idle HIGH */
-      SPI_LOCK(spi_rgb, false);
-      printf("[CAM_BOARD] RGB ready: UART=%s (USART3 PD8/PD9), SPI%d (PC10/11/12, CS=PC9)\r\n",
-             RGB_UART_DEV, RGB_SPI_BUS);
-    }
-
-  spi_nir = stm32_spibus_initialize(NIR_SPI_BUS);
-  if (spi_nir == NULL)
-    {
-      printf("[CAM_BOARD] ERROR: SPI%d (NIR) init failed!\r\n", NIR_SPI_BUS);
-    }
-  else
-    {
-      SPI_LOCK(spi_nir, true);
-      SPI_SELECT(spi_nir, 0, false); /* Keep CS PE3 idle HIGH */
-      SPI_LOCK(spi_nir, false);
-      printf("[CAM_BOARD] NIR ready: UART=%s (UART7 PE8/PE7), SPI%d (PE2/5/6, CS=PE3)\r\n",
-             NIR_UART_DEV, NIR_SPI_BUS);
     }
 
   uart_flush_rx(fd_uart4);
   uart_flush_rx(fd_usart6);
 
-  printf("\r\n[CAM_BOARD] Boot OK. Always waiting for command (0xCA / CAM / SNAP)...\r\n");
+  UART2_Debug_Print("\r\n[CAM_BOARD] Boot OK. Always waiting for command (0xCA / CAM / SNAP)...\r\n");
 
   char    ascii_cmd[8];
   uint8_t ascii_idx = 0;
   memset(ascii_cmd, 0, sizeof(ascii_cmd));
 
-  /* Infinite command wait loop — exact same trigger logic as bare-metal */
+  /* Infinite command wait loop — exact match to CAM_Board_Test */
   while (1)
     {
       struct pollfd pfds[2];
@@ -518,21 +647,20 @@ int camera_MSN2_main(int argc, char *argv[])
       if (trigger_capture)
         {
           packet_counter++;
-          printf("\r\n[CAM_BOARD] Command #%lu received! Capturing RGB + NIR...\r\n",
-                 (unsigned long)packet_counter);
+          UART2_Debug_Print("\r\n[CAM_BOARD] Command received! Capturing RGB + NIR...\r\n");
 
-          /* Notify ADCS/OBC that command was received */
-          uart_write_all(fd_uart4, (const uint8_t *)"CAM_OK\n", 7);
-          uart_write_all(fd_usart6, (const uint8_t *)"CAM_OK\n", 7);
+          /* Notify ADCS that command was received (filtered as non-JPEG before FFD8) */
+          uart_write_all(fd_uart4, (const uint8_t *)"CAM_OK\n", 7u, 100u);
+          uart_write_all(fd_usart6, (const uint8_t *)"CAM_OK\n", 7u, 100u);
 
-          /* 1. Fetch image from RGB Camera (USART3 handshake + SPI3 data) */
-          fetch_camera_image("RGB", fd_rgb, spi_rgb, fd_uart4, fd_usart6);
+          /* 1. Fetch image from RGB Camera via USART3 and forward to UART4 & USART6 */
+          Fetch_Camera_Image("RGB", fd_rgb, fd_uart4, fd_usart6);
 
           /* 2. Short gap before NIR image */
           usleep(INTER_CAM_DELAY_US);
 
-          /* 3. Fetch image from NIR Camera (UART7 handshake + SPI4 data) */
-          fetch_camera_image("NIR", fd_nir, spi_nir, fd_uart4, fd_usart6);
+          /* 3. Fetch image from NIR Camera via UART7 and forward to UART4 & USART6 */
+          Fetch_Camera_Image("NIR", fd_nir, fd_uart4, fd_usart6);
 
           /* Flush any duplicate command bytes queued during capture */
           uart_flush_rx(fd_uart4);
@@ -540,8 +668,8 @@ int camera_MSN2_main(int argc, char *argv[])
           ascii_idx = 0;
           memset(ascii_cmd, 0, sizeof(ascii_cmd));
 
-          printf("\r\n[CAM_BOARD] Capture & transmit complete. "
-                 "Returning to command waiting mode...\r\n");
+          UART2_Debug_Print(
+            "\r\n[CAM_BOARD] Capture & transmit complete. Returning to command waiting mode...\r\n");
         }
     }
 
@@ -550,5 +678,6 @@ cleanup:
   if (fd_nir >= 0) close(fd_nir);
   if (fd_uart4 >= 0) close(fd_uart4);
   if (fd_usart6 >= 0) close(fd_usart6);
+  if (g_fd_usart2 >= 0) close(g_fd_usart2);
   return -1;
 }

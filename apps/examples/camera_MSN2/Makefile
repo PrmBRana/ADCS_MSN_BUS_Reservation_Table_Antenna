@@ -30,6 +30,8 @@ MODULE = $(CONFIG_EXAMPLES_CAMERA_MSN2)
 # Camera MSN2 Example.
 
 MAINSRC = camera_MSN2.c
+ifeq ($(CONFIG_UORB),y)
 CSRCS = camera_status_uorb.c
+endif
 
 include $(APPDIR)/Application.mk

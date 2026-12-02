@@ -1,0 +1,30 @@
+#
+# For a description of the syntax of this configuration file,
+# see the file kconfig-language.txt in the NuttX tools repository.
+#
+
+config EXAMPLES_MSN_BUS
+	tristate "MSN_BUS ADCS / Camera / EPDM Mission Bus Controller"
+	default n
+	---help---
+		Enable the MSN_BUS Mission Bus & ADCS controller application
+		(converted from bare-metal Msn_Bus_Cam_CMD_ADCS for stm32f427-custom).
+
+if EXAMPLES_MSN_BUS
+
+config EXAMPLES_MSN_BUS_PROGNAME
+	string "Program name"
+	default "MSN_BUS"
+	---help---
+		This is the name of the program that will be used when the NSH ELF
+		program is installed.
+
+config EXAMPLES_MSN_BUS_PRIORITY
+	int "MSN_BUS task priority"
+	default 100
+
+config EXAMPLES_MSN_BUS_STACKSIZE
+	int "MSN_BUS stack size"
+	default 4096
+
+endif

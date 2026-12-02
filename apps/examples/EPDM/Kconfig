@@ -1,0 +1,30 @@
+#
+# For a description of the syntax of this configuration file,
+# see the file kconfig-language.txt in the NuttX tools repository.
+#
+
+config EXAMPLES_EPDM
+	tristate "EPDM Quad RM3100 Magnetometer Mission Application"
+	default n
+	---help---
+		Enable the EPDM Quad RM3100 Magnetometer mission application
+		(converted from bare-metal EPDM_Quad_MAG_BBM_Test for stm32f427-custom).
+
+if EXAMPLES_EPDM
+
+config EXAMPLES_EPDM_PROGNAME
+	string "Program name"
+	default "EPDM"
+	---help---
+		This is the name of the program that will be used when the NSH ELF
+		program is installed.
+
+config EXAMPLES_EPDM_PRIORITY
+	int "EPDM task priority"
+	default 100
+
+config EXAMPLES_EPDM_STACKSIZE
+	int "EPDM stack size"
+	default 4096
+
+endif

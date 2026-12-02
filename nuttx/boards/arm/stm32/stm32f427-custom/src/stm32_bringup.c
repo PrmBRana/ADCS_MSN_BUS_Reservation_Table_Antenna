@@ -99,6 +99,9 @@
 
 int stm32_bringup(void)
 {
+#if defined(CONFIG_STM32_SPI1)
+  struct spi_dev_s *spi1 = NULL;
+#endif
 #if defined(CONFIG_STM32_SPI4)
   struct spi_dev_s *spi4 = NULL;
 #endif
@@ -128,10 +131,12 @@ int stm32_bringup(void)
     }
 #endif
 
+#ifdef CONFIG_EXAMPLES_CAMERA_MSN2
   /* Power on OpenMV H7 RGB & NIR cameras (PB4 HIGH, matching bare-metal) */
 
   stm32_configgpio(GPIO_CAM_ENABLE);
   stm32_gpiowrite(GPIO_CAM_ENABLE, true);
+#endif
 
   /* Configure SPI-based devices */
 
@@ -150,8 +155,38 @@ int stm32_bringup(void)
 
 #endif
 
+#ifdef CONFIG_STM32_SPI1
+  /* Get the SPI port 1 */
+
+  syslog(LOG_INFO, "Initializing SPI port 1\n");
+
+  spi1 = stm32_spibus_initialize(1);
+  if (!spi1)
+    {
+      syslog(LOG_ERR, "ERROR: Failed to initialize SPI port 1\n");
+      return -ENODEV;
+    }
+
+  syslog(LOG_INFO, "Successfully initialized SPI port 1\n");
+#endif
+
+#ifdef CONFIG_STM32_SPI3
+  /* Get the SPI port 3 */
+
+  syslog(LOG_INFO, "Initializing SPI port 3\n");
+
+  spi3 = stm32_spibus_initialize(3);
+  if (!spi3)
+    {
+      syslog(LOG_ERR, "ERROR: Failed to initialize SPI port 3\n");
+      return -ENODEV;
+    }
+
+  syslog(LOG_INFO, "Successfully initialized SPI port 3\n");
+#endif
+
 #ifdef CONFIG_STM32_SPI4
-  /* Get the SPI port */
+  /* Get the SPI port 4 */
 
   syslog(LOG_INFO, "Initializing SPI port 4\n");
 
@@ -164,20 +199,6 @@ int stm32_bringup(void)
 
   syslog(LOG_INFO, "Successfully initialized SPI port 4\n");
 
-#ifdef CONFIG_STM32_SPI3
-  /* Get the SPI port */
-
-  syslog(LOG_INFO, "Initializing SPI port 3\n");
-
-  spi3 = stm32_spibus_initialize(3);
-  if (!spi3)
-    {
-      syslog(LOG_ERR, "ERROR: Failed to initialize SPI port 3\n");
-      return -ENODEV;
-    }
-
-  syslog(LOG_INFO, "Successfully initialized SPI port 3\n");
-
   /* Now bind the SPI interface to the SST25F064 SPI FLASH driver.  This
    * is a FLASH device that has been added external to the board (i.e.
    * the board does not ship from STM with any on-board FLASH.
@@ -186,7 +207,7 @@ int stm32_bringup(void)
 #if defined(CONFIG_MTD) && defined(CONFIG_MTD_SST25XX)
   syslog(LOG_INFO, "Bind SPI to the SPI flash driver\n");
 
-  mtd = sst25xx_initialize(spi);
+  mtd = sst25xx_initialize(spi4);
   if (!mtd)
     {
       syslog(LOG_ERR, "ERROR: Failed to bind SPI port 3 to the SPI FLASH"
@@ -338,7 +359,6 @@ int stm32_bringup(void)
 
 #endif /* CONFIG_MTD */
 #endif /* CONFIG_STM32_SPI4 */
-#endif /* CONFIG_STM32_SPI3 */
 
 #ifdef CONFIG_VIDEO_FB
   /* Initialize and register the framebuffer driver */

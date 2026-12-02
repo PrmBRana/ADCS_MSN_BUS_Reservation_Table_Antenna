@@ -24,7 +24,7 @@ config EXAMPLES_CAMERA_MSN2_PRIORITY
 
 config EXAMPLES_CAMERA_MSN2_STACKSIZE
 	int "Camera MSN2 stack size"
-	default DEFAULT_TASK_STACKSIZE
+	default 4096
 
 endif
 
