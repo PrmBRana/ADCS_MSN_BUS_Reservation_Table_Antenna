@@ -154,6 +154,58 @@ static int storage_mount_locked(uint8_t part)
   return 0;
 }
 
+static int storage_open_append_aligned_locked(const struct storage_part_desc_s *p,
+                                              bool align128,
+                                              long *out_offset)
+{
+  if (g_active_fd >= 0)
+    {
+      fsync(g_active_fd);
+      close(g_active_fd);
+      g_active_fd = -1;
+    }
+
+  struct stat st;
+  off_t existing_sz = (stat(p->file_path, &st) == 0) ? st.st_size : 0;
+
+  g_active_written = 0;
+  g_active_fd = open(p->file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+  if (g_active_fd < 0)
+    {
+      printf("[STORAGE] ERROR: open(%s, APPEND) failed (errno=%d) - preserving existing data\n",
+             p->file_path, errno);
+      storage_close_and_unmount_locked();
+      return -errno;
+    }
+
+  /* Zero-pad previous capture to a 128-byte packet boundary so Skip*128 lands cleanly */
+  if (align128 && existing_sz > 0)
+    {
+      uint32_t rem = (uint32_t)(existing_sz % 128);
+      if (rem != 0U)
+        {
+          uint8_t pad[128];
+          uint32_t pad_len = 128U - rem;
+          memset(pad, 0x00, pad_len);
+          if (write(g_active_fd, pad, pad_len) == (ssize_t)pad_len)
+            {
+              existing_sz += (off_t)pad_len;
+            }
+        }
+    }
+
+  if (out_offset != NULL)
+    {
+      *out_offset = (long)existing_sz;
+    }
+
+  printf("[STORAGE %s] Ready to append -> offset=%ld B (skip=%lu pkts, addr=0x%08lX)\n",
+         p->name, (long)existing_sz,
+         (unsigned long)(existing_sz / 128),
+         (unsigned long)(p->base_addr + (uint32_t)existing_sz));
+  return 0;
+}
+
 static void storage_write_item_locked(const struct storage_item_s *item)
 {
   if (item == NULL || item->part >= STORAGE_PART_COUNT)
@@ -168,50 +220,19 @@ static void storage_write_item_locked(const struct storage_item_s *item)
       return;
     }
 
-  /* Start a new 128-byte-aligned capture appended continuously (NEVER erase/truncate) */
+  /* Start a new 128-byte-aligned capture appended continuously (NEVER erase/truncate).
+   * If storage_prepare_partition() already mounted, aligned, and opened this file
+   * with 0 bytes written so far, keep it open without re-mounting or re-padding. */
 
   if ((item->flags & STORAGE_FLAG_ALIGN128) != 0U)
     {
-      if (g_active_fd >= 0)
+      if (g_active_fd < 0 || g_active_written > 0)
         {
-          fsync(g_active_fd);
-          close(g_active_fd);
-          g_active_fd = -1;
-        }
-
-      struct stat st;
-      off_t existing_sz = (stat(p->file_path, &st) == 0) ? st.st_size : 0;
-
-      g_active_written = 0;
-      g_active_fd = open(p->file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
-      if (g_active_fd < 0)
-        {
-          printf("[STORAGE] ERROR: open(%s, APPEND) failed (errno=%d) - preserving existing data\n",
-                 p->file_path, errno);
-          storage_close_and_unmount_locked();
-          return;
-        }
-
-      /* Zero-pad previous capture to a 128-byte packet boundary so Skip*128 lands cleanly */
-      if (existing_sz > 0)
-        {
-          uint32_t rem = (uint32_t)(existing_sz % 128);
-          if (rem != 0U)
+          if (storage_open_append_aligned_locked(p, true, NULL) < 0)
             {
-              uint8_t pad[128];
-              uint32_t pad_len = 128U - rem;
-              memset(pad, 0x00, pad_len);
-              if (write(g_active_fd, pad, pad_len) == (ssize_t)pad_len)
-                {
-                  existing_sz += (off_t)pad_len;
-                }
+              return;
             }
         }
-
-      printf("[STORAGE %s] New capture start -> offset=%ld B (skip=%lu pkts, addr=0x%08lX)\n",
-             p->name, (long)existing_sz,
-             (unsigned long)(existing_sz / 128),
-             (unsigned long)(p->base_addr + (uint32_t)existing_sz));
     }
   else if (g_active_fd < 0)
     {
@@ -234,8 +255,8 @@ static void storage_write_item_locked(const struct storage_item_s *item)
       if (w > 0)
         {
           g_active_written += (size_t)w;
-          if (item->part == STORAGE_PART_ADCS ||
-              (g_active_written % 2048U) < (size_t)w)
+          /* Avoid mid-stream console printf during high-speed camera LPUART1 capture */
+          if (item->part == STORAGE_PART_ADCS)
             {
               printf("[STORAGE %s] Stored +%zd B -> %s (total=%u B)\n",
                      p->name, w, p->file_path, (unsigned)g_active_written);
@@ -263,8 +284,11 @@ static void storage_write_item_locked(const struct storage_item_s *item)
       long disk_sz = (stat(p->file_path, &st) == 0) ? (long)st.st_size : -1L;
       if (disk_sz > 0)
         {
-          printf("[STORAGE %s] SUCCESSFULLY STORED in external flash -> %s (verified file size: %ld B)\n",
-                 p->name, p->file_path, disk_sz);
+          uint32_t next_skip = (uint32_t)(((uint32_t)disk_sz + 127U) / 128U);
+          printf("[STORAGE %s] SUCCESSFULLY STORED in external flash -> %s (this=%u B, total file=%ld B, next_skip=%lu, next_addr=0x%08lX)\n",
+                 p->name, p->file_path, (unsigned)g_active_written, disk_sz,
+                 (unsigned long)next_skip,
+                 (unsigned long)(p->base_addr + next_skip * 128U));
         }
       else
         {
@@ -384,6 +408,59 @@ int storage_rb_count(void)
   int n = (int)g_storage_rb.count;
   nxmutex_unlock(&g_storage_lock);
   return n;
+}
+
+int storage_prepare_partition(storage_part_t part, bool align128,
+                              long *out_offset)
+{
+  if (part >= STORAGE_PART_COUNT)
+    {
+      return -EINVAL;
+    }
+
+  storage_rb_init();
+
+  /* Drain any prior queued items first so previous partition is flushed cleanly */
+  if (g_consumer_running)
+    {
+      sem_post(&g_storage_items_sem);
+      int retries = 500;
+      while (storage_rb_count() > 0 && retries-- > 0)
+        {
+          usleep(10000);
+        }
+    }
+  else
+    {
+      struct storage_item_s item;
+      nxmutex_lock(&g_flash_io_lock);
+      while (storage_rb_pop_nowait(&item) == 0)
+        {
+          storage_write_item_locked(&item);
+        }
+      nxmutex_unlock(&g_flash_io_lock);
+    }
+
+  /* Pre-mount, 128B-align, and open target file BEFORE high-speed UART capture begins */
+  nxmutex_lock(&g_flash_io_lock);
+  int ret = storage_mount_locked(part);
+  if (ret == 0)
+    {
+      ret = storage_open_append_aligned_locked(&g_storage_parts[part], align128, out_offset);
+    }
+  nxmutex_unlock(&g_flash_io_lock);
+  return ret;
+}
+
+void storage_rb_drain_one(void)
+{
+  struct storage_item_s item;
+  if (storage_rb_pop_nowait(&item) == 0)
+    {
+      nxmutex_lock(&g_flash_io_lock);
+      storage_write_item_locked(&item);
+      nxmutex_unlock(&g_flash_io_lock);
+    }
 }
 
 void storage_rb_flush(void)

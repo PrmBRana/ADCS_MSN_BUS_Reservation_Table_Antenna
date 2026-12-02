@@ -1135,7 +1135,7 @@ int main(void) {
                         /* ---- ACK Accepted sent FIRST before any data downlink ---- */
                         /* CW beacon remains OFF during entire downlink via s_cmd_service_active=true */
 
-                        if (is_flash_cmd || (is_hk_cmd && (num_pkts > 1U || addr > 0U || op2 == 0xF3U))) {
+                        if (is_flash_cmd || (is_hk_cmd && (num_pkts > 1U || addr > 0U || op2 == 0xF3U || op1 == 0xD2U))) {
                             uart1_printf("\r\n>>> [M0+ DOWNLINK] FLASH/HK DOWNLOAD: addr=0x%08lX pkts=%u <<<\r\n",
                                          (unsigned long)addr, num_pkts);
                             Satellite_Send_Ack_Accepted(SAT_MISSION_HK);

@@ -350,14 +350,27 @@ namespace OpenBirdsOperation
                         return null;
                     }
 
-                    // Find SOI (FFD8) and EOI (FFD9)
+                    // Extract the first cleanly bounded JPEG (FFD8 .. FFD9) without merging
+                    // a subsequent appended image (Data1 + 00-pad + Data2) into one corrupted stream.
                     int soi = -1, eoi = -1;
                     for (int k = 0; k < assembled.Length - 1; k++)
                     {
-                        if (assembled[k] == 0xFF && assembled[k + 1] == 0xD8 && soi == -1)
-                            soi = k;
-                        if (assembled[k] == 0xFF && assembled[k + 1] == 0xD9)
+                        if (assembled[k] == 0xFF && assembled[k + 1] == 0xD8)
+                        {
+                            if (soi == -1)
+                            {
+                                soi = k;
+                            }
+                            else if (eoi != -1)
+                            {
+                                // Next appended capture started after valid EOI -> stop here
+                                break;
+                            }
+                        }
+                        else if (soi != -1 && assembled[k] == 0xFF && assembled[k + 1] == 0xD9)
+                        {
                             eoi = k + 2;
+                        }
                     }
 
                     if (soi != -1 && eoi != -1 && eoi > soi)
@@ -380,7 +393,7 @@ namespace OpenBirdsOperation
                 }
             }
 
-            // 6. Fallback for raw FFD8 ... FFD9 streams
+            // 6. Fallback for raw FFD8 ... FFD9 streams (stop before next appended FFD8)
             if (IsAllZeroOrAllFf(allBytes))
             {
                 return null;
@@ -388,10 +401,21 @@ namespace OpenBirdsOperation
             int fSoi = -1, fEoi = -1;
             for (int k = 0; k < allBytes.Length - 1; k++)
             {
-                if (allBytes[k] == 0xFF && allBytes[k + 1] == 0xD8 && fSoi == -1)
-                    fSoi = k;
-                if (allBytes[k] == 0xFF && allBytes[k + 1] == 0xD9)
+                if (allBytes[k] == 0xFF && allBytes[k + 1] == 0xD8)
+                {
+                    if (fSoi == -1)
+                    {
+                        fSoi = k;
+                    }
+                    else if (fEoi != -1)
+                    {
+                        break;
+                    }
+                }
+                else if (fSoi != -1 && allBytes[k] == 0xFF && allBytes[k + 1] == 0xD9)
+                {
                     fEoi = k + 2;
+                }
             }
             if (fSoi != -1 && fEoi != -1 && fEoi > fSoi)
             {

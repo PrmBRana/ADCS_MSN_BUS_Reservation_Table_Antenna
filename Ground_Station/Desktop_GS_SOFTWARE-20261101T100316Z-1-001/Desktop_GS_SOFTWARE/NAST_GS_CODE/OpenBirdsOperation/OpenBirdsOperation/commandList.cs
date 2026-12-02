@@ -309,7 +309,8 @@ namespace OpenBirdsOperation
             AddCommandRow(dataGridView1, "53011DD1F80000000000000005", "Request Flash Storage Telemetry (5 Chunks @ 128B)", "OBC");
             AddCommandRow(dataGridView1, "5304CC5EBE00D0000000000045", "Dummy Camera Capture to Flash (MSN+CAM -> ADCS / DC)", "Camera");
             AddCommandRow(dataGridView1, "5304CC5EBC0000000000000000", "Real Camera Capture to Flash (MSN+0xCA -> ADCS / CAMON)", "Camera");
-            AddCommandRow(dataGridView1, "5304CC5EBD0000000000000000", "Camera Data Downlink - Real & Dummy from Flash (CAM)", "Camera");
+            AddCommandRow(dataGridView1, "53011DD2F50000048000000045", "Camera RGB Data Downlink from Flash (0x04800000, 69 Pkts)", "Camera");
+            AddCommandRow(dataGridView1, "53011DD2F60000058000000045", "Camera NIR Data Downlink from Flash (0x05800000, 69 Pkts)", "Camera");
             AddCommandRow(dataGridView1, "53011DD1F50000000000000001", "Ping Satellite Alive Check (PING -> ALIVE! PONG)", "OBC");
             AddCommandRow(dataGridView1, "5301DEEFAA0000000000000000", "Antenna Deployment (Stop All 30m -> 10s Burn PA8+PA15 & Flag=1)", "OBC");
             AddCommandRow(dataGridView1, "5301DEEFAB0000000000000000", "Reset Antenna Deployment Flag (Both Flashes -> 0)", "OBC");

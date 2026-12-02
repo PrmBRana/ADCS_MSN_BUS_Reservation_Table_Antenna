@@ -104,7 +104,7 @@ FAR struct spi_dev_s *stm32wl5_spibus_initialize(int bus);
  */
 
 #define ADC_VREF_FULLSCALE  2.500f
-#define ADC_MAX_COUNTS      4095.0f
+#define ADC_MAX_COUNTS      4096.0f
 
 /* ADC1 voltage divider (Sheet 6): R_top = 1.1k, R_bot = 931R -> V_in = V_pin * (2031 / 931) */
 #define ADC1_VDIV_SLOPE     ((1100.0f + 931.0f) / 931.0f)
@@ -695,18 +695,28 @@ static int16_t pack_i16(float value)
  * Name: read_adc_chip
  ****************************************************************************/
 
+static uint16_t adc_median3(uint16_t a, uint16_t b, uint16_t c)
+{
+  if (a > b) { uint16_t t = a; a = b; b = t; }
+  if (b > c) { uint16_t t = b; b = c; c = t; }
+  if (a > b) { uint16_t t = a; a = b; b = t; }
+  return b;
+}
+
 static int read_adc_chip(const char *devpath,
                          uint16_t channels[ADS7953_CHANNELS])
 {
   struct adc_msg_s samples[ADS7953_CHANNELS];
+  uint16_t hist[ADS7953_CHANNELS][3];
+  uint8_t  cnt[ADS7953_CHANNELS];
   ssize_t nbytes;
-  int nsamples;
+  int nsamples = 0;
   int fd;
   int ret;
-  int i;
 
-  memset(channels, 0,
-         sizeof(uint16_t) * ADS7953_CHANNELS);
+  memset(channels, 0, sizeof(uint16_t) * ADS7953_CHANNELS);
+  memset(hist, 0, sizeof(hist));
+  memset(cnt, 0, sizeof(cnt));
 
   fd = open(devpath, O_RDONLY);
   if (fd < 0)
@@ -719,49 +729,64 @@ static int read_adc_chip(const char *devpath,
       return -err;
     }
 
-  /* Clear any stale or leftover samples in the driver FIFO so we only read fresh data */
-  ioctl(fd, ANIOC_RESET_FIFO, 0);
-
-  ret = ioctl(fd, ANIOC_TRIGGER, 0);
-
-  if (ret < 0)
+  /* Run 4 sweeps: discard sweep 0 (warmup), then take median-of-3 across
+   * sweeps 1..3 to eliminate single-frame SPI glitches and DC-DC ripple. */
+  for (int pass = 0; pass < 4; pass++)
     {
-      int err = errno;
+      ioctl(fd, ANIOC_RESET_FIFO, 0);
 
-      printf("ERROR: ANIOC_TRIGGER failed on %s (errno: %d)\n",
-             devpath, err);
-
-      close(fd);
-
-      return -err;
-    }
-
-  nbytes = read(fd,
-                samples,
-                sizeof(samples));
-
-  if (nbytes < 0)
-    {
-      int err = errno;
-
-      printf("ERROR: Read failed on %s (errno: %d)\n",
-             devpath, err);
-
-      close(fd);
-
-      return -err;
-    }
-
-  nsamples = nbytes / sizeof(struct adc_msg_s);
-
-  for (i = 0; i < nsamples; i++)
-    {
-      uint8_t ch = samples[i].am_channel;
-
-      if (ch < ADS7953_CHANNELS)
+      ret = ioctl(fd, ANIOC_TRIGGER, 0);
+      if (ret < 0)
         {
-          channels[ch] =
-            (uint16_t)(samples[i].am_data & 0x0FFF);
+          int err = errno;
+          printf("ERROR: ANIOC_TRIGGER failed on %s (errno: %d)\n",
+                 devpath, err);
+          close(fd);
+          return -err;
+        }
+
+      nbytes = read(fd, samples, sizeof(samples));
+      if (nbytes < 0)
+        {
+          int err = errno;
+          printf("ERROR: Read failed on %s (errno: %d)\n",
+                 devpath, err);
+          close(fd);
+          return -err;
+        }
+
+      int n = nbytes / (int)sizeof(struct adc_msg_s);
+      if (pass == 0)
+        {
+          continue; /* Discard warmup pass */
+        }
+
+      for (int i = 0; i < n; i++)
+        {
+          uint8_t ch = samples[i].am_channel;
+          if (ch < ADS7953_CHANNELS && cnt[ch] < 3)
+            {
+              hist[ch][cnt[ch]++] = (uint16_t)(samples[i].am_data & 0x0FFF);
+            }
+        }
+    }
+
+  for (int ch = 0; ch < ADS7953_CHANNELS; ch++)
+    {
+      if (cnt[ch] >= 3)
+        {
+          channels[ch] = adc_median3(hist[ch][0], hist[ch][1], hist[ch][2]);
+          nsamples++;
+        }
+      else if (cnt[ch] == 2)
+        {
+          channels[ch] = (uint16_t)(((uint32_t)hist[ch][0] + hist[ch][1]) / 2U);
+          nsamples++;
+        }
+      else if (cnt[ch] == 1)
+        {
+          channels[ch] = hist[ch][0];
+          nsamples++;
         }
     }
 
@@ -1527,22 +1552,24 @@ static void push_cam_chunk_to_rb(uint32_t frame_id, const uint8_t *data,
   chunk.is_last  = is_last;
   chunk.is_meta  = is_meta;
 
-  /* Push burst chunk to ring buffer; let littlefs daemon (4KB stack) drain to Flash CAM */
+  /* Push burst chunk to ring buffer; let littlefs daemon drain to Flash CAM.
+   * NEVER call cam_rb_drain_to_flash() / storage_rb_flush() mid-stream because
+   * that closes and unmounts the active partition while LPUART1 is still active. */
   int retries = 100;
   while (rb_write(&chunk) != 0 && retries-- > 0)
     {
-      sem_post(&g_telemetry_sem);
-      usleep(5000);
+      storage_rb_drain_one();
+      usleep(2000);
     }
 
   if (retries < 0)
     {
-      cam_rb_drain_to_flash();
+      storage_rb_drain_one();
       rb_write(&chunk);
     }
 
-  /* Wake littlefs daemon only at batch threshold or end-of-frame to avoid console spam */
-  if (is_last || rb_count() >= 8)
+  /* Wake littlefs daemon immediately on end-of-frame */
+  if (is_last)
     {
       sem_post(&g_telemetry_sem);
     }
@@ -1830,9 +1857,11 @@ static void lpuart1_pc0_pc1_hw_setup(void)
   WL55_GPIOC_PUPDR   = (WL55_GPIOC_PUPDR   & ~0x0FUL) | 0x05UL;
   WL55_GPIOC_AFRL    = (WL55_GPIOC_AFRL    & ~0xFFUL) | 0x88UL;
 
-  /* 3. Unlock LPUART1 (UE=0) so BRR/CR1/CR2/CR3 can be written,
-   *    preserve NuttX interrupt mask (RXNEIE), set 115200 8N1 (BRR=106667),
-   *    enable OVRDIS (CR3 bit 12) so Overrun never blocks RX, flush RX, and enable.
+  /* 3. Unlock LPUART1 (UE=0) so BRR/CR1/CR2/CR3/FIFOEN can be written,
+   *    enable the 8-byte hardware RX/TX FIFO (CR1 bit 29 = FIFOEN) for 8x
+   *    overrun margin against IRQ latency at 115200 bps, preserve NuttX
+   *    interrupt mask (RXNEIE), set 115200 8N1 (BRR=106667), enable OVRDIS
+   *    (CR3 bit 12) so Overrun never stalls RX, flush RX, and enable.
    */
   uint32_t saved_ie = WL55_LPUART1_CR1 & 0x000001F0UL;
   WL55_LPUART1_CR1   = 0;
@@ -1840,9 +1869,10 @@ static void lpuart1_pc0_pc1_hw_setup(void)
   WL55_LPUART1_CR3   = (1UL << 12); /* OVRDIS */
   WL55_LPUART1_PRESC = 0;
   WL55_LPUART1_BRR   = 106667UL;    /* (256 * 48,000,000) / 115,200 */
+  WL55_LPUART1_CR1   = (1UL << 29); /* FIFOEN must be set while UE=0 (RM0453) */
   WL55_LPUART1_RQR   = (1UL << 3);  /* RXFRQ: flush hardware RX */
   WL55_LPUART1_ICR   = 0xFFFFFFFFUL;
-  WL55_LPUART1_CR1   = saved_ie | (1UL << 5) | (1UL << 3) | (1UL << 2) | (1UL << 0);
+  WL55_LPUART1_CR1   = (1UL << 29) | saved_ie | (1UL << 5) | (1UL << 3) | (1UL << 2) | (1UL << 0);
 
   leave_critical_section(flags);
 }
@@ -1869,7 +1899,11 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
   const int max_photos = 2; /* Both real and dummy ADCS modes send 2 JPEG images (FFD8..FFD9 x2) */
   g_camera_capture_active = true;
   rb_init();
-  ensure_camera_partition_mounted();
+
+  /* Pre-mount, 128B-align, and open CAM RGB BEFORE powering MSN board so
+   * LittleFS mount latency never delays the MSN->0xCA handshake or drops
+   * live 115200 bps JPEG bytes on LPUART1. */
+  storage_prepare_partition(STORAGE_PART_CAM_RGB, true, NULL);
 
   /* 1. First enable PA0 (5V DC/DC) & PA12 (3.3V DC/DC), then trigger PC13 (MSN Board EN) */
   printf("\n[OBC] Power ON: PA0(5V), PA12(3V3), PC13(MSN) (%s)\n",
@@ -1881,6 +1915,7 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
     {
       printf("[OBC] Error: UART %s open failed (errno=%d)\n", CAM_UART_DEV, errno);
       printf("[OBC] Power OFF: PC13(MSN), PA12(3V3), PA0(5V)\n");
+      storage_rb_flush();
       obc_msn_power(false);
       g_camera_capture_active = false;
       return 0;
@@ -1970,6 +2005,7 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
           printf("[OBC] Handshake 'MSN' FAILED\n");
           printf("[OBC] Power OFF: PC13(MSN), PA12(3V3), PA0(5V)\n");
           close(fd);
+          storage_rb_flush();
           obc_msn_power(false);
           g_camera_capture_active = false;
           return 0;
@@ -2094,6 +2130,9 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
                   eoi_count = 0;
                   non_pad_after_eoi = 0;
                   prev_b = 0;
+                  /* Flush Photo 1 and pre-mount/align CAM NIR BEFORE Photo 2 SOI arrives
+                   * so mount/unmount latency never drops Photo 2 JPEG bytes on LPUART1! */
+                  storage_prepare_partition(STORAGE_PART_CAM_NIR, true, NULL);
                   /* Start fresh 30-second wait timer for Image 2 AFTER Image 1 is received */
                   clock_gettime(CLOCK_MONOTONIC, &t_photo_start);
                   t_last = t_photo_start;
@@ -2157,16 +2196,13 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
                           current_captured_len = 2;
                           write_buf_len = 0;
 
-                          /* Push start-of-frame marker to ring buffer so consumer opens/truncates file */
+                          /* Push start-of-frame marker (no-op if partition was pre-prepared;
+                           * aligns to 128B boundary if Photo 2 arrived back-to-back).
+                           * Avoid blocking printf() here so LPUART1 RX never stalls mid-JPEG. */
                           push_cam_chunk_to_rb((uint32_t)current_photo, NULL, 0, 0, 1);
 
                           write_buf[write_buf_len++] = 0xFF;
                           write_buf[write_buf_len++] = 0xD8;
-
-                          const char *target_file = (current_photo == 1) ?
-                                                    CAM_FLASH_STORAGE_PATH : CAM_FLASH_STORAGE_PATH2;
-                          printf("[OBC_MAIN] [CAMERA LPUART1] >>> Photo %d: JPEG SOI (0xFFD8) DETECTED (waited %lu ms) -> %s <<<\n",
-                                 current_photo, (unsigned long)cam_elapsed_ms(&t_photo_start), target_file);
                         }
                     }
                   else
@@ -2227,9 +2263,6 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
                               flush_cam_write_buf_to_rb((uint32_t)current_photo, write_buf, &write_buf_len, true);
                               sem_post(&g_telemetry_sem);
 
-                              printf("[OBC_MAIN] [CAMERA LPUART1] >>> Photo %d: JPEG EOI (0xFFD9 x%u) COMPLETE (%u B)! Next SOI (0xFFD8) detected <<<\n",
-                                     current_photo, eoi_count, (unsigned)current_captured_len);
-
                               if (current_photo == 1 && max_photos >= 2)
                                 {
                                   photo1_len = current_captured_len;
@@ -2247,8 +2280,6 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
 
                                   clock_gettime(CLOCK_MONOTONIC, &t_photo_start);
                                   t_last = t_photo_start;
-                                  printf("[OBC_MAIN] [CAMERA LPUART1] >>> Photo 2: JPEG SOI (0xFFD8) STARTED IMMEDIATELY -> %s <<<\n",
-                                         CAM_FLASH_STORAGE_PATH2);
                                 }
                               else
                                 {
@@ -3098,6 +3129,7 @@ static void sat_check_24h_global_reset(struct timespec *reset_ref_ts)
 
 static size_t epdm_capture_via_lpuart1(void)
 {
+  storage_prepare_partition(STORAGE_PART_EPDM, true, NULL);
   printf("\n[OBC] EPDM Power ON: PA12(3V3) + PC13(MSN) ONLY (PA0 5V OFF)\n");
   obc_msn_power_3v3_only(true);
 
@@ -3105,6 +3137,7 @@ static size_t epdm_capture_via_lpuart1(void)
   if (fd < 0)
     {
       printf("[OBC] EPDM Error: UART %s open failed (errno=%d)\n", CAM_UART_DEV, errno);
+      storage_rb_flush();
       obc_msn_power_3v3_only(false);
       return 0;
     }
@@ -3159,6 +3192,7 @@ static size_t epdm_capture_via_lpuart1(void)
     {
       printf("[OBC] EPDM Handshake 'MSN' FAILED\n");
       close(fd);
+      storage_rb_flush();
       obc_msn_power_3v3_only(false);
       return 0;
     }
@@ -3167,9 +3201,6 @@ static size_t epdm_capture_via_lpuart1(void)
   usleep(50000);
   tcflush(fd, TCIOFLUSH);
   write(fd, "EPDM", 4);
-
-  /* Signal unified storage consumer to append new EPDM capture on a 128B boundary */
-  storage_rb_push(STORAGE_PART_EPDM, STORAGE_FLAG_ALIGN128, NULL, 0);
 
   size_t total_rx = 0;
   size_t total_queued = 0;
@@ -3249,6 +3280,7 @@ static size_t epdm_capture_via_lpuart1(void)
 
 static size_t adcs_capture_via_lpuart1(void)
 {
+  storage_prepare_partition(STORAGE_PART_ADCS, true, NULL);
   printf("\n[OBC] ADCS Power ON: PA0(5V) + PA12(3V3) + PC13(MSN)\n");
   obc_msn_power(true);
 
@@ -3256,6 +3288,7 @@ static size_t adcs_capture_via_lpuart1(void)
   if (fd < 0)
     {
       printf("[OBC] ADCS Error: UART %s open failed (errno=%d)\n", CAM_UART_DEV, errno);
+      storage_rb_flush();
       obc_msn_power(false);
       return 0;
     }
@@ -3310,6 +3343,7 @@ static size_t adcs_capture_via_lpuart1(void)
     {
       printf("[OBC] ADCS Handshake 'MSN' FAILED\n");
       close(fd);
+      storage_rb_flush();
       obc_msn_power(false);
       return 0;
     }
@@ -3318,8 +3352,6 @@ static size_t adcs_capture_via_lpuart1(void)
   usleep(50000);
   tcflush(fd, TCIOFLUSH);
   write(fd, "ADCS", 4);
-
-  storage_rb_push(STORAGE_PART_ADCS, STORAGE_FLAG_ALIGN128, NULL, 0);
 
   size_t total_rx = 0;
   size_t total_queued = 0;
@@ -3653,8 +3685,6 @@ static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts
 
   int cam_fd = open(selected_path, O_RDONLY);
   off_t file_size = 0;
-  uint8_t hdr0[2] = { 0, 0 };
-  uint8_t hdr_rel[2] = { 0, 0 };
   bool valid_data = false;
 
   if (cam_fd >= 0)
@@ -3662,20 +3692,9 @@ static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts
       file_size = lseek(cam_fd, 0, SEEK_END);
       if (file_size >= 4 && (uint32_t)file_size > rel_addr)
         {
-          /* Accept if file begins with JPEG SOI OR requested skip offset has valid data */
-          lseek(cam_fd, 0, SEEK_SET);
-          if (read(cam_fd, hdr0, 2) == 2 && hdr0[0] == 0xFF && hdr0[1] == 0xD8)
-            {
-              valid_data = true;
-            }
-          else
-            {
-              lseek(cam_fd, (off_t)rel_addr, SEEK_SET);
-              if (read(cam_fd, hdr_rel, 2) == 2 && hdr_rel[0] == 0xFF && hdr_rel[1] == 0xD8)
-                {
-                  valid_data = true;
-                }
-            }
+          /* Any non-empty file with rel_addr inside [0, file_size) is valid for
+           * continuous multi-image storage and mid-image skip-address resumes. */
+          valid_data = true;
         }
       lseek(cam_fd, (off_t)rel_addr, SEEK_SET);
     }
@@ -3878,21 +3897,6 @@ static bool stream_hk_from_flash(uint32_t start_addr, uint16_t num_pkts)
       if (n < (ssize_t)FLASH_DATA_LEN)
         {
           memset(&chunk.data[n], 0x00, FLASH_DATA_LEN - n);
-        }
-
-      /* Reject if chunk is completely blank (all 0x00 or all 0xFF) */
-      bool all_zero = true;
-      bool all_ff   = true;
-      for (ssize_t bi = 0; bi < n; bi++)
-        {
-          if (chunk.data[bi] != 0x00) all_zero = false;
-          if (chunk.data[bi] != 0xFF) all_ff   = false;
-        }
-      if (all_zero || all_ff)
-        {
-          printf("[OBC_MAIN] [HK FLASH IPC] Chunk %u is null/blank (all 0x00/0xFF) -> Rejecting!\n",
-                 p + 1);
-          break;
         }
 
       /* Wait up to 15 seconds per chunk for M0+ to drain SRAM2 ring buffer */
@@ -4126,13 +4130,14 @@ static void process_ground_commands(void)
          ********************************************************************/
 
         else if (rx_cmd.cmd[1] == CMD_TYPE_HK && rx_cmd.cmd[2] == 0x1D &&
-                 rx_cmd.cmd[3] == 0xD1 &&
+                 (rx_cmd.cmd[3] == 0xD1 || rx_cmd.cmd[3] == 0xD2) &&
                  (rx_cmd.cmd[4] == 0xF2 || rx_cmd.cmd[4] == 0xF3))
           {
             uint16_t num_pkts = (cmd_pkts == 0) ? 1 : cmd_pkts;
+            bool is_hk2_cmd = (rx_cmd.cmd[4] == 0xF3 || rx_cmd.cmd[3] == 0xD2);
 
-            /* Live HK (count 0/1 at addr 0 for F2): refresh beacon only */
-            if (rx_cmd.cmd[4] == 0xF2 && num_pkts <= 1 && cmd_addr == 0)
+            /* Live HK (count 0/1 at addr 0 for D1 F2): refresh beacon only */
+            if (!is_hk2_cmd && num_pkts <= 1 && cmd_addr == 0)
               {
                 printf("[OBC_MAIN] Detected LIVE HK (1D D1 F2, pkts=%u) -> beacon telem only\n",
                        (unsigned)num_pkts);
@@ -4143,16 +4148,16 @@ static void process_ground_commands(void)
               }
             else
               {
-                uint32_t addr = (rx_cmd.cmd[4] == 0xF3)
+                uint32_t addr = is_hk2_cmd
                   ? resolve_partition_addr(cmd_addr, FLASH_PART_HK2_ADDR, FLASH_PART_HK2_SIZE)
                   : resolve_partition_addr(cmd_addr, FLASH_PART_HK1_ADDR, FLASH_PART_HK1_SIZE);
                 uint32_t rel = 0;
                 const struct flash_part_desc_s *part = flash_part_find_by_addr(addr, &rel);
 
-                printf("[OBC_MAIN] Detected HK DOWNLOAD (1D D1 %02X): part=%s addr=0x%08lX pkts=%u\n",
-                       rx_cmd.cmd[4], part ? part->name : "UNKNOWN",
+                printf("[OBC_MAIN] Detected HK DOWNLOAD (1D %02X %02X): part=%s addr=0x%08lX pkts=%u\n",
+                       rx_cmd.cmd[3], rx_cmd.cmd[4], part ? part->name : "UNKNOWN",
                        (unsigned long)addr, (unsigned)num_pkts);
-                if (rx_cmd.cmd[4] == 0xF2)
+                if (!is_hk2_cmd)
                   {
                     pthread_mutex_lock(&g_beacon_mutex);
                     ipcc_m4_send(IPCC_CH_BEACON);

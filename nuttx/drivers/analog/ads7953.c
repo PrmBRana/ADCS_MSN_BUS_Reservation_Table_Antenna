@@ -50,8 +50,13 @@
  ****************************************************************************/
 
 #ifndef CONFIG_ADS7953_FREQUENCY
-#  define CONFIG_ADS7953_FREQUENCY 10000000
+#  define CONFIG_ADS7953_FREQUENCY 2000000
 #endif
+
+/* Safe SPI clock cap (2 MHz) and CS-high / MUX settling delay (5 us) for
+ * accurate 12-bit sampling on shared SPI2 with 1.1k/931R voltage dividers. */
+#define ADS7953_SAFE_MAX_FREQ     2000000
+#define ADS7953_SETTLE_US         5
 
 /* Device uses SPI Mode 0: CPOL = 0, CPHA = 0 */
 
@@ -129,10 +134,16 @@ static const struct adc_ops_s g_adcops =
 
 static void ads7953_configspi(FAR struct spi_dev_s *spi)
 {
+  uint32_t freq = CONFIG_ADS7953_FREQUENCY;
+  if (freq > ADS7953_SAFE_MAX_FREQ)
+    {
+      freq = ADS7953_SAFE_MAX_FREQ;
+    }
+
   SPI_SETMODE(spi, ADS7953_SPI_MODE);
   SPI_SETBITS(spi, ADS7953_SPI_BITS);
   SPI_HWFEATURES(spi, 0);
-  SPI_SETFREQUENCY(spi, CONFIG_ADS7953_FREQUENCY);
+  SPI_SETFREQUENCY(spi, freq);
 }
 
 
@@ -171,6 +182,20 @@ static int ads7953_readall(FAR struct adc_dev_s *dev)
   SPI_LOCK(spi, true);
   ads7953_configspi(spi);
 
+  /* Send 2 dummy Manual-Mode CH0 frames to resynchronize SPI2 after 8-bit
+   * IMU transfers (IAM-20380 / MMC5983MA) and pre-charge the CH0 MUX input. */
+
+  cmd = ADS7953_CMD_MANUAL |
+        ADS7953_EN_PROG_BIT |
+        ((uint16_t)(priv->range & 0x01) << ADS7953_RANGE_SHIFT);
+  for (cycle = 0; cycle < 2; cycle++)
+    {
+      SPI_SELECT(spi, priv->devno, true);
+      (void)SPI_SEND(spi, cmd);
+      SPI_SELECT(spi, priv->devno, false);
+      up_udelay(ADS7953_SETTLE_US);
+    }
+
   for (cycle = 0; cycle < (ADS7953_NCHANNELS + 2); cycle++)
     {
       if (cycle < ADS7953_NCHANNELS)
@@ -192,15 +217,20 @@ static int ads7953_readall(FAR struct adc_dev_s *dev)
       SPI_SELECT(spi, priv->devno, true);
       dout = (uint16_t)SPI_SEND(spi, cmd);
       SPI_SELECT(spi, priv->devno, false);
+      up_udelay(ADS7953_SETTLE_US);
 
       /* Pipeline yields valid sample from cycle 2 onward */
 
       if (cycle >= 2 && priv->cb != NULL)
         {
+          uint8_t expected_ch = (uint8_t)(cycle - 2);
           ch  = (dout >> 12) & 0x0F;
           val = dout & 0x0FFF;
 
-          priv->cb->au_receive(dev, ch, val);
+          if (ch == expected_ch)
+            {
+              priv->cb->au_receive(dev, ch, val);
+            }
         }
     }
 
