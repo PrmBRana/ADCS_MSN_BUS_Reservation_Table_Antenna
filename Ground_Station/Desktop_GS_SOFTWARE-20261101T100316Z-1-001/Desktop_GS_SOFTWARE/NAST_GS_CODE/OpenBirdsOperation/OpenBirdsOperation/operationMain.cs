@@ -483,7 +483,7 @@ namespace OpenBirdsOperation
         public operationMain()
         {
             InitializeComponent();
-            this.Text = "अन्तरिक्ष प्रतिष्ठान नेपाल | Antarikchya Pratisthan Nepal - GS (S2S-2)";
+            this.Text = "अन्तरिक्ष प्रतिष्ठान नेपाल | Antarikchya Pratisthan Nepal - GS";
             try
             {
                 string logoPath = FindRepoDataFile("Images/apn_logo.png", "antarikshya_logo.png");

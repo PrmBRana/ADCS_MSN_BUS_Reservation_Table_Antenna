@@ -1744,18 +1744,18 @@ namespace OpenBirdsOperation
             // 
             // panelOrgHeader
             // 
-            this.panelOrgHeader.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(15)))), ((int)(((byte)(23)))), ((int)(((byte)(42)))));
+            this.panelOrgHeader.BackColor = System.Drawing.SystemColors.Control;
             this.panelOrgHeader.Controls.Add(this.picOrgBanner);
             this.panelOrgHeader.Controls.Add(this.panelOrgAccent);
             this.panelOrgHeader.Dock = System.Windows.Forms.DockStyle.Top;
             this.panelOrgHeader.Location = new System.Drawing.Point(0, 0);
             this.panelOrgHeader.Name = "panelOrgHeader";
-            this.panelOrgHeader.Size = new System.Drawing.Size(785, 52);
+            this.panelOrgHeader.Size = new System.Drawing.Size(785, 51);
             this.panelOrgHeader.TabIndex = 58;
             // 
             // picOrgBanner
             // 
-            this.picOrgBanner.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(15)))), ((int)(((byte)(23)))), ((int)(((byte)(42)))));
+            this.picOrgBanner.BackColor = System.Drawing.Color.Transparent;
             this.picOrgBanner.Dock = System.Windows.Forms.DockStyle.Fill;
             this.picOrgBanner.Location = new System.Drawing.Point(0, 0);
             this.picOrgBanner.Name = "picOrgBanner";
@@ -1766,11 +1766,11 @@ namespace OpenBirdsOperation
             // 
             // panelOrgAccent
             // 
-            this.panelOrgAccent.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(56)))), ((int)(((byte)(189)))), ((int)(((byte)(248)))));
+            this.panelOrgAccent.BackColor = System.Drawing.SystemColors.ControlDark;
             this.panelOrgAccent.Dock = System.Windows.Forms.DockStyle.Bottom;
             this.panelOrgAccent.Location = new System.Drawing.Point(0, 50);
             this.panelOrgAccent.Name = "panelOrgAccent";
-            this.panelOrgAccent.Size = new System.Drawing.Size(785, 2);
+            this.panelOrgAccent.Size = new System.Drawing.Size(785, 1);
             this.panelOrgAccent.TabIndex = 1;
             // 
             // label12
@@ -1925,7 +1925,7 @@ namespace OpenBirdsOperation
             this.Margin = new System.Windows.Forms.Padding(2);
             this.MinimumSize = new System.Drawing.Size(801, 719);
             this.Name = "operationMain";
-            this.Text = "अन्तरिक्ष प्रतिष्ठान नेपाल | Antarikchya Pratisthan Nepal - GS (S2S-2)";
+            this.Text = "अन्तरिक्ष प्रतिष्ठान नेपाल | Antarikchya Pratisthan Nepal - GS";
             this.FormClosing += new System.Windows.Forms.FormClosingEventHandler(this.MainForm_FormClosing);
             this.Load += new System.EventHandler(this.MainForm_Load);
             this.Resize += new System.EventHandler(this.MainForm_Resize);
