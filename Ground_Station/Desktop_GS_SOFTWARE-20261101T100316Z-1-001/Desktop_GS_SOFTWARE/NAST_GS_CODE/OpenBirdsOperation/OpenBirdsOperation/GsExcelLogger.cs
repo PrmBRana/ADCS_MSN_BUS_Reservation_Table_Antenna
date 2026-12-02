@@ -86,6 +86,7 @@ namespace OpenBirdsOperation
         public int PktNum { get; set; }
         public int TotalPkts { get; set; }
         public uint Offset { get; set; }
+        public ulong FlashAddr { get; set; }
         public int DataLen { get; set; }
         public byte Status { get; set; }
         public bool HasSoi { get; set; }
@@ -166,6 +167,20 @@ namespace OpenBirdsOperation
         public string Details { get; set; }
     }
 
+    public class MissingPacketEntry
+    {
+        public string StreamName { get; set; }
+        public string PartitionName { get; set; }
+        public int TransferNumber { get; set; }
+        public int PacketNumber { get; set; }
+        public int TotalExpected { get; set; }
+        public ulong FlashAddress { get; set; }
+        public ulong RelativeOffset { get; set; }
+        public uint SkipFromPartitionBase { get; set; }
+        public int ContiguousRunLength { get; set; }
+        public string Status { get; set; }
+    }
+
     public class PacketLossStats
     {
         public string StreamName { get; set; }
@@ -176,6 +191,7 @@ namespace OpenBirdsOperation
         public int MissingCount { get; set; }
         public double LossPercent { get; set; }
         public string MissingList { get; set; }
+        public List<MissingPacketEntry> MissingEntries { get; set; } = new List<MissingPacketEntry>();
     }
 
     public class ExportFolderResult
@@ -243,12 +259,62 @@ namespace OpenBirdsOperation
         // Dedup window when PlutoSdrLink fires both structured OnAx25FrameDecoded and text log
         private bool _plutoDirectMode = false;
 
+        // Active camera flash partition base (0x04800000 = CAM_RGB default, 0x05800000 = CAM_NIR)
+        private ulong _activeCameraPartitionBase = 0x04800000UL;
+
         public void SetPlutoDirectMode(bool enabled)
         {
             lock (_sync)
             {
                 _plutoDirectMode = enabled;
             }
+        }
+
+        public void NotifyDownloadCommand(uint startAddr, ushort pktCount)
+        {
+            lock (_sync)
+            {
+                if (startAddr >= 0x04800000u && startAddr < 0x05800000u)
+                {
+                    _activeCameraPartitionBase = 0x04800000UL;
+                }
+                else if (startAddr >= 0x05800000u && startAddr < 0x06800000u)
+                {
+                    _activeCameraPartitionBase = 0x05800000UL;
+                }
+            }
+        }
+
+        public ulong ActiveCameraPartitionBase
+        {
+            get { lock (_sync) { return _activeCameraPartitionBase; } }
+        }
+
+        public static ulong ResolvePartitionBase(ulong addr, out string partName)
+        {
+            if (addr < 0x02000000UL) { partName = "HK_1"; return 0x00000000UL; }
+            if (addr < 0x04000000UL) { partName = "HK_2"; return 0x02000000UL; }
+            if (addr < 0x04800000UL) { partName = "ADCS"; return 0x04000000UL; }
+            if (addr < 0x05800000UL) { partName = "CAM_RGB"; return 0x04800000UL; }
+            if (addr < 0x06800000UL) { partName = "CAM_NIR"; return 0x05800000UL; }
+            if (addr < 0x07000000UL) { partName = "EPDM"; return 0x06800000UL; }
+            if (addr < 0x07800000UL) { partName = "DP_M"; return 0x07000000UL; }
+            if (addr < 0x07A00000UL) { partName = "RSV"; return 0x07800000UL; }
+            if (addr < 0x07C00000UL) { partName = "Flags"; return 0x07A00000UL; }
+            if (addr < 0x07E00000UL) { partName = "Size"; return 0x07C00000UL; }
+            if (addr < 0x08000000UL) { partName = "Seek"; return 0x07E00000UL; }
+            partName = "FLASH";
+            return 0x00000000UL;
+        }
+
+        public static ulong ResolveCameraFlashAddress(uint offset, ulong cameraPartitionBase)
+        {
+            if (offset >= 0x04800000u && offset < 0x06800000u)
+            {
+                return offset;
+            }
+            ulong partBase = (cameraPartitionBase == 0x05800000UL) ? 0x05800000UL : 0x04800000UL;
+            return partBase + offset;
         }
 
         public void ResetSession()
@@ -451,9 +517,11 @@ namespace OpenBirdsOperation
                 {
                     rec.Category = "CAMERA";
                     rec.StreamName = "CAMERA";
-                    int lost = RecordCameraChunkLocked(pktNum1, total, offset, dataLen, status, chunkData, rec.TimestampUtc, rec.RssiDbm);
+                    ulong camFlashAddr = ResolveCameraFlashAddress(offset, _activeCameraPartitionBase);
+                    rec.FlashAddr = camFlashAddr;
+                    int lost = RecordCameraChunkLocked(pktNum1, total, offset, camFlashAddr, dataLen, status, chunkData, rec.TimestampUtc, rec.RssiDbm);
                     rec.SeqGapLost = lost;
-                    rec.PayloadText = $"CAMERA Pkt {pktNum1}/{total} off=0x{offset:X4} len={dataLen} status={status}";
+                    rec.PayloadText = $"CAMERA Pkt {pktNum1}/{total} off=0x{offset:X4} addr=0x{camFlashAddr:X8} len={dataLen} status={status}";
                 }
                 else
                 {
@@ -993,7 +1061,7 @@ namespace OpenBirdsOperation
             return lostBefore;
         }
 
-        private int RecordCameraChunkLocked(int pktNum, int total, uint offset, int dataLen, byte status, byte[] data, DateTime now, int? rssi)
+        private int RecordCameraChunkLocked(int pktNum, int total, uint offset, ulong flashAddr, int dataLen, byte status, byte[] data, DateTime now, int? rssi)
         {
             int lostBefore = ComputeStreamGapLocked("CAMERA", pktNum, out string lossStatus);
             bool hasSoi = false, hasEoi = false;
@@ -1012,6 +1080,7 @@ namespace OpenBirdsOperation
                 PktNum = pktNum,
                 TotalPkts = total,
                 Offset = offset,
+                FlashAddr = flashAddr,
                 DataLen = dataLen,
                 Status = status,
                 HasSoi = hasSoi,
@@ -1237,9 +1306,9 @@ namespace OpenBirdsOperation
         {
             int total = 0;
             total += ComputeHkLossStats(_hkRecords).MissingCount;
-            total += ComputeIndexedLossStats("CAMERA", _camChunks.Select(c => c.PktNum), _camChunks.Select(c => c.TotalPkts)).MissingCount;
-            total += ComputeIndexedLossStats("ADCS", _adcsPackets.Select(p => p.PktNum), _adcsPackets.Select(p => p.TotalPkts)).MissingCount;
-            total += ComputeIndexedLossStats("EPDM", _epdmPackets.Select(p => p.PktNum), _epdmPackets.Select(p => p.TotalPkts)).MissingCount;
+            total += ComputeIndexedLossWithAddresses("CAMERA", _camChunks.Select(c => Tuple.Create(c.PktNum, c.TotalPkts, c.FlashAddr))).MissingCount;
+            total += ComputeIndexedLossWithAddresses("ADCS", _adcsPackets.Select(p => Tuple.Create(p.PktNum, p.TotalPkts, p.FlashAddr))).MissingCount;
+            total += ComputeIndexedLossWithAddresses("EPDM", _epdmPackets.Select(p => Tuple.Create(p.PktNum, p.TotalPkts, p.FlashAddr))).MissingCount;
             total += _rawAx25.Count(r => !r.CrcOk);
             return total;
         }
@@ -1247,6 +1316,161 @@ namespace OpenBirdsOperation
         // ====================================================================
         // PACKET LOSS CALCULATION HELPERS
         // ====================================================================
+
+        public static PacketLossStats ComputeIndexedLossWithAddresses(
+            string streamName,
+            IEnumerable<Tuple<int, int, ulong>> pktInfoList,
+            ulong packetStrideBytes = 128UL)
+        {
+            var items = pktInfoList != null ? pktInfoList.Where(t => t != null && t.Item1 > 0).ToList() : new List<Tuple<int, int, ulong>>();
+            var stats = new PacketLossStats { StreamName = streamName, ReceivedTotal = items.Count };
+
+            if (items.Count == 0)
+            {
+                stats.MissingList = "None";
+                return stats;
+            }
+
+            var allReceivedAddrs = new HashSet<ulong>(items.Select(t => t.Item3));
+
+            // Group into transfer segments so resumed downloads with different start addresses or totals are tracked accurately
+            var segments = new List<Tuple<ulong, int, HashSet<int>>>(); // (transferStartAddr, maxTotal, uniquePkts)
+            ulong curStart = 0UL;
+            int curTotal = 0;
+            HashSet<int> curSet = null;
+            int prevPkt = 0;
+
+            foreach (var it in items)
+            {
+                int pkt = it.Item1;
+                int tot = it.Item2;
+                ulong addr = it.Item3;
+                ulong strideOffset = (ulong)(pkt - 1) * packetStrideBytes;
+                ulong tStart = addr >= strideOffset ? (addr - strideOffset) : addr;
+
+                bool startNew = (curSet == null) ||
+                                (tStart != curStart) ||
+                                (tot > 0 && curTotal > 0 && tot != curTotal) ||
+                                (pkt == 1 && prevPkt > 1);
+
+                if (startNew)
+                {
+                    curStart = tStart;
+                    curTotal = tot;
+                    curSet = new HashSet<int>();
+                    segments.Add(Tuple.Create(curStart, curTotal, curSet));
+                }
+                else if (tot > curTotal)
+                {
+                    curTotal = tot;
+                    segments[segments.Count - 1] = Tuple.Create(curStart, curTotal, curSet);
+                }
+
+                curSet.Add(pkt);
+                prevPkt = pkt;
+            }
+
+            int totalUnique = 0;
+            int totalExpected = 0;
+            var stillMissingForFormat = new List<MissingPacketEntry>();
+
+            for (int sIdx = 0; sIdx < segments.Count; sIdx++)
+            {
+                ulong tStart = segments[sIdx].Item1;
+                int maxTot = segments[sIdx].Item2;
+                HashSet<int> uSet = segments[sIdx].Item3;
+                if (uSet.Count == 0) continue;
+
+                int expected = maxTot > 0 ? maxTot : uSet.Max();
+                if (uSet.Max() > expected) expected = uSet.Max();
+
+                totalUnique += uSet.Count;
+                totalExpected += expected;
+
+                var segMissing = new List<int>();
+                for (int p = 1; p <= expected; p++)
+                {
+                    if (!uSet.Contains(p)) segMissing.Add(p);
+                }
+
+                for (int i = 0; i < segMissing.Count; i++)
+                {
+                    int p = segMissing[i];
+                    int runLen = 1;
+                    while (i + runLen < segMissing.Count && segMissing[i + runLen] == p + runLen)
+                    {
+                        runLen++;
+                    }
+                    ulong missAddr = tStart + (ulong)(p - 1) * packetStrideBytes;
+                    ulong partBase = ResolvePartitionBase(missAddr, out string partName);
+                    ulong relOff = missAddr >= partBase ? (missAddr - partBase) : missAddr;
+                    uint skip = (uint)(relOff / packetStrideBytes);
+                    bool recovered = allReceivedAddrs.Contains(missAddr);
+
+                    var entry = new MissingPacketEntry
+                    {
+                        StreamName = streamName,
+                        PartitionName = partName,
+                        TransferNumber = sIdx + 1,
+                        PacketNumber = p,
+                        TotalExpected = expected,
+                        FlashAddress = missAddr,
+                        RelativeOffset = relOff,
+                        SkipFromPartitionBase = skip,
+                        ContiguousRunLength = runLen,
+                        Status = recovered ? "RECOVERED" : "MISSING"
+                    };
+                    stats.MissingEntries.Add(entry);
+                    if (!recovered) stillMissingForFormat.Add(entry);
+                }
+            }
+
+            stats.UniqueReceived = totalUnique;
+            stats.Duplicates = Math.Max(0, items.Count - totalUnique);
+            stats.ExpectedTotal = totalExpected;
+            stats.MissingCount = stillMissingForFormat.Count;
+            stats.LossPercent = totalExpected > 0 ? Math.Round(100.0 * stats.MissingCount / totalExpected, 2) : 0.0;
+            stats.MissingList = FormatMissingWithAddresses(stillMissingForFormat);
+            return stats;
+        }
+
+        private static string FormatMissingWithAddresses(List<MissingPacketEntry> missing)
+        {
+            if (missing == null || missing.Count == 0) return "None";
+            var parts = new List<string>();
+            int i = 0;
+            while (i < missing.Count)
+            {
+                var start = missing[i];
+                var end = start;
+                int j = i + 1;
+                while (j < missing.Count &&
+                       missing[j].TransferNumber == start.TransferNumber &&
+                       missing[j].PacketNumber == end.PacketNumber + 1 &&
+                       missing[j].FlashAddress == end.FlashAddress + 128UL)
+                {
+                    end = missing[j];
+                    j++;
+                }
+
+                if (start.PacketNumber == end.PacketNumber)
+                {
+                    parts.Add($"#{start.PacketNumber} (0x{start.FlashAddress:X8})");
+                }
+                else
+                {
+                    parts.Add($"#{start.PacketNumber}-#{end.PacketNumber} (0x{start.FlashAddress:X8}..0x{end.FlashAddress:X8})");
+                }
+
+                if (parts.Count >= 25 && j < missing.Count)
+                {
+                    parts.Add($"... (+{missing.Count - j} more)");
+                    break;
+                }
+                i = j;
+            }
+            return string.Join(", ", parts);
+        }
 
         public static PacketLossStats ComputeIndexedLossStats(string streamName, IEnumerable<int> pktNums, IEnumerable<int> totals)
         {
@@ -1455,16 +1679,17 @@ namespace OpenBirdsOperation
             };
 
             var hkLoss = ComputeHkLossStats(hkSnap);
-            var camLoss = ComputeIndexedLossStats("CAMERA", camSnap.Select(c => c.PktNum), camSnap.Select(c => c.TotalPkts));
-            var adcsLoss = ComputeIndexedLossStats("ADCS_Flash_Packets", adcsPktSnap.Select(p => p.PktNum), adcsPktSnap.Select(p => p.TotalPkts));
+            var camLoss = ComputeIndexedLossWithAddresses("CAMERA", camSnap.Select(c => Tuple.Create(c.PktNum, c.TotalPkts, c.FlashAddr)));
+            var adcsLoss = ComputeIndexedLossWithAddresses("ADCS_Flash_Packets", adcsPktSnap.Select(p => Tuple.Create(p.PktNum, p.TotalPkts, p.FlashAddr)));
             var adcsSampleLoss = ComputeAdcsSampleLossStats(adcsSampleSnap);
-            var epdmLoss = ComputeIndexedLossStats("EPDM_Flash_Packets", epdmPktSnap.Select(p => p.PktNum), epdmPktSnap.Select(p => p.TotalPkts));
+            var epdmLoss = ComputeIndexedLossWithAddresses("EPDM_Flash_Packets", epdmPktSnap.Select(p => Tuple.Create(p.PktNum, p.TotalPkts, p.FlashAddr)));
+            var otherFlashLoss = ComputeIndexedLossWithAddresses("Other_Flash_Packets", otherFlashSnap.Select(p => Tuple.Create(p.PktNum, p.TotalPkts, p.FlashAddr)));
 
             result.TotalDetectedLoss = hkLoss.MissingCount + camLoss.MissingCount + adcsLoss.MissingCount +
-                                       epdmLoss.MissingCount + result.RawAx25CrcFailCount;
+                                       epdmLoss.MissingCount + otherFlashLoss.MissingCount + result.RawAx25CrcFailCount;
 
             string pSummary = Path.Combine(targetFolder, "01_Session_Packet_Loss_Summary.xlsx");
-            WriteSessionSummaryExcel(pSummary, sessionStart, rawAx25Snap, cwSnap, hkLoss, camLoss, adcsLoss, adcsSampleLoss, epdmLoss, epdmSampleSnap.Count, linkSnap);
+            WriteSessionSummaryExcel(pSummary, sessionStart, rawAx25Snap, cwSnap, hkLoss, camLoss, adcsLoss, adcsSampleLoss, epdmLoss, epdmSampleSnap.Count, otherFlashLoss, linkSnap);
             result.CreatedFiles.Add(pSummary);
 
             string pAx25 = Path.Combine(targetFolder, "02_Raw_AX25_G3RUH_Decoded.xlsx");
@@ -1503,7 +1728,7 @@ namespace OpenBirdsOperation
             if (otherFlashSnap.Count > 0)
             {
                 string pOther = Path.Combine(targetFolder, "08_Other_Flash_Data.xlsx");
-                WriteOtherFlashExcel(pOther, otherFlashSnap);
+                WriteOtherFlashExcel(pOther, otherFlashSnap, otherFlashLoss);
                 result.CreatedFiles.Add(pOther);
             }
 
@@ -1562,7 +1787,7 @@ namespace OpenBirdsOperation
 
         private static void WriteLossStatsTable(ExcelWorksheet ws, int startRow, IEnumerable<PacketLossStats> rows)
         {
-            string[] hdrs = { "Stream", "Total Received", "Unique Received", "Duplicates", "Expected Total", "Missing / Lost", "Packet Loss (%)", "Missing Packet / Seq Numbers" };
+            string[] hdrs = { "Stream", "Total Received", "Unique Received", "Duplicates", "Expected Total", "Missing / Lost", "Packet Loss (%)", "Missing Packet / Seq Numbers & Flash Addresses" };
             for (int c = 0; c < hdrs.Length; c++)
             {
                 ws.Cells[startRow, c + 1].Value = hdrs[c];
@@ -1593,12 +1818,57 @@ namespace OpenBirdsOperation
             }
         }
 
+        private static void WriteMissingAddressesSheet(ExcelWorksheet ws, IEnumerable<MissingPacketEntry> entries)
+        {
+            string[] hdrs = {
+                "SN", "Stream", "Partition", "Transfer #", "Missed Packet #", "Total Expected",
+                "Missing Flash Addr (Hex)", "GS Addr Box (8-Hex)", "Skip Packets (from Base)",
+                "Relative Offset (Hex)", "Consecutive Missing Pkts", "Status"
+            };
+            for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
+            StyleHeaderRow(ws, hdrs.Length, Color.FromArgb(185, 28, 28));
+
+            int r = 2;
+            if (entries != null)
+            {
+                foreach (var e in entries)
+                {
+                    ws.Cells[r, 1].Value = r - 1;
+                    ws.Cells[r, 2].Value = e.StreamName ?? "";
+                    ws.Cells[r, 3].Value = e.PartitionName ?? "";
+                    ws.Cells[r, 4].Value = e.TransferNumber;
+                    ws.Cells[r, 5].Value = e.PacketNumber;
+                    ws.Cells[r, 6].Value = e.TotalExpected;
+                    ws.Cells[r, 7].Value = $"0x{e.FlashAddress:X8}";
+                    ws.Cells[r, 8].Value = $"{e.FlashAddress:X8}";
+                    ws.Cells[r, 9].Value = e.SkipFromPartitionBase;
+                    ws.Cells[r, 10].Value = $"0x{e.RelativeOffset:X6}";
+                    ws.Cells[r, 11].Value = e.ContiguousRunLength;
+                    ws.Cells[r, 12].Value = e.Status ?? "MISSING";
+                    if (string.Equals(e.Status, "MISSING", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ws.Cells[r, 5, r, 9].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                        ws.Cells[r, 5, r, 9].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
+                        ws.Cells[r, 7, r, 8].Style.Font.Bold = true;
+                    }
+                    else
+                    {
+                        ws.Cells[r, 12].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                        ws.Cells[r, 12].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(220, 252, 231));
+                    }
+                    r++;
+                }
+            }
+            ApplyBordersAndAutoFit(ws, 45);
+        }
+
         private static void WriteSessionSummaryExcel(
             string path, DateTime sessionStart,
             List<RawAx25FrameRecord> ax25, List<CwBeaconRecord> cw,
             PacketLossStats hkLoss, PacketLossStats camLoss,
             PacketLossStats adcsLoss, PacketLossStats adcsSampleLoss,
             PacketLossStats epdmLoss, int epdmSampleCount,
+            PacketLossStats otherFlashLoss,
             List<LinkEventRecord> links)
         {
             using (var pkg = new ExcelPackage())
@@ -1655,8 +1925,22 @@ namespace OpenBirdsOperation
                     MissingList = "See EPDM_Flash_Packets above"
                 };
 
-                WriteLossStatsTable(ws, 4, new[] { ax25Loss, cwLoss, hkLoss, camLoss, adcsLoss, adcsSampleLoss, epdmLoss, epdmSampleRow });
-                ApplyBordersAndAutoFit(ws);
+                var summaryRows = new List<PacketLossStats> { ax25Loss, cwLoss, hkLoss, camLoss, adcsLoss, adcsSampleLoss, epdmLoss, epdmSampleRow };
+                if (otherFlashLoss != null && otherFlashLoss.ReceivedTotal > 0)
+                {
+                    summaryRows.Add(otherFlashLoss);
+                }
+                WriteLossStatsTable(ws, 4, summaryRows);
+                ApplyBordersAndAutoFit(ws, 85);
+
+                var allMissingEntries = new List<MissingPacketEntry>();
+                if (camLoss?.MissingEntries != null) allMissingEntries.AddRange(camLoss.MissingEntries);
+                if (adcsLoss?.MissingEntries != null) allMissingEntries.AddRange(adcsLoss.MissingEntries);
+                if (epdmLoss?.MissingEntries != null) allMissingEntries.AddRange(epdmLoss.MissingEntries);
+                if (otherFlashLoss?.MissingEntries != null) allMissingEntries.AddRange(otherFlashLoss.MissingEntries);
+
+                var wsMiss = pkg.Workbook.Worksheets.Add("Missing_Packets_With_Address");
+                WriteMissingAddressesSheet(wsMiss, allMissingEntries);
 
                 var wsLink = pkg.Workbook.Worksheets.Add("Link_Events_Ping_ACK");
                 string[] lHdrs = { "SN", "Timestamp (UTC)", "Elapsed (s)", "Event Type", "RSSI (dBm)", "Details" };
@@ -1944,7 +2228,7 @@ namespace OpenBirdsOperation
                 var ws = pkg.Workbook.Worksheets.Add("Camera_Chunks");
                 string[] hdrs = {
                     "SN", "Timestamp (UTC)", "Elapsed (s)", "Packet #", "Total Expected",
-                    "Lost Before", "Packet Loss Status", "Offset (Hex)", "Offset (Dec)",
+                    "Lost Before", "Packet Loss Status", "Flash Addr (Hex)", "Offset (Hex)", "Offset (Dec)",
                     "Data Len (B)", "Status Byte", "JPEG SOI", "JPEG EOI", "RSSI (dBm)", "Raw Chunk Data (Hex)"
                 };
                 for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
@@ -1953,6 +2237,7 @@ namespace OpenBirdsOperation
                 int r = 2;
                 foreach (var ch in chunks)
                 {
+                    ulong fAddr = ch.FlashAddr != 0 ? ch.FlashAddr : ResolveCameraFlashAddress(ch.Offset, 0x04800000UL);
                     ws.Cells[r, 1].Value = r - 1;
                     ws.Cells[r, 2].Value = ch.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
                     ws.Cells[r, 3].Value = ch.ElapsedSec;
@@ -1965,20 +2250,21 @@ namespace OpenBirdsOperation
                         ws.Cells[r, 6, r, 7].Style.Fill.PatternType = ExcelFillStyle.Solid;
                         ws.Cells[r, 6, r, 7].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
                     }
-                    ws.Cells[r, 8].Value = $"0x{ch.Offset:X4}";
-                    ws.Cells[r, 9].Value = ch.Offset;
-                    ws.Cells[r, 10].Value = ch.DataLen;
-                    ws.Cells[r, 11].Value = ch.Status;
-                    ws.Cells[r, 12].Value = ch.HasSoi ? "YES (FFD8)" : "";
-                    ws.Cells[r, 13].Value = ch.HasEoi ? "YES (FFD9)" : "";
-                    if (ch.RssiDbm.HasValue) ws.Cells[r, 14].Value = ch.RssiDbm.Value;
-                    ws.Cells[r, 15].Value = ch.RawHex ?? "";
+                    ws.Cells[r, 8].Value = $"0x{fAddr:X8}";
+                    ws.Cells[r, 9].Value = $"0x{ch.Offset:X4}";
+                    ws.Cells[r, 10].Value = ch.Offset;
+                    ws.Cells[r, 11].Value = ch.DataLen;
+                    ws.Cells[r, 12].Value = ch.Status;
+                    ws.Cells[r, 13].Value = ch.HasSoi ? "YES (FFD8)" : "";
+                    ws.Cells[r, 14].Value = ch.HasEoi ? "YES (FFD9)" : "";
+                    if (ch.RssiDbm.HasValue) ws.Cells[r, 15].Value = ch.RssiDbm.Value;
+                    ws.Cells[r, 16].Value = ch.RawHex ?? "";
                     r++;
                 }
                 ApplyBordersAndAutoFit(ws, 85);
 
                 var wsLoss = pkg.Workbook.Worksheets.Add("Packet_Loss_Summary");
-                var computed = loss ?? ComputeIndexedLossStats("CAMERA", chunks.Select(c => c.PktNum), chunks.Select(c => c.TotalPkts));
+                var computed = loss ?? ComputeIndexedLossWithAddresses("CAMERA", chunks.Select(c => Tuple.Create(c.PktNum, c.TotalPkts, c.FlashAddr != 0 ? c.FlashAddr : ResolveCameraFlashAddress(c.Offset, 0x04800000UL))));
                 WriteLossStatsTable(wsLoss, 1, new[] { computed });
 
                 wsLoss.Cells[5, 1].Value = "Reassembled Image Bytes";
@@ -1988,7 +2274,10 @@ namespace OpenBirdsOperation
                 wsLoss.Cells[7, 1].Value = "JPEG EOI (FF D9) Found";
                 wsLoss.Cells[7, 2].Value = chunks.Any(c => c.HasEoi) ? "YES" : "NO";
                 wsLoss.Cells[5, 1, 7, 1].Style.Font.Bold = true;
-                ApplyBordersAndAutoFit(wsLoss);
+                ApplyBordersAndAutoFit(wsLoss, 85);
+
+                var wsMiss = pkg.Workbook.Worksheets.Add("Missing_Packets_With_Address");
+                WriteMissingAddressesSheet(wsMiss, computed.MissingEntries);
 
                 SavePackageSafe(pkg, path);
             }
@@ -2041,12 +2330,16 @@ namespace OpenBirdsOperation
                 var wsPkt = pkg.Workbook.Worksheets.Add("ADCS_Flash_Packets");
                 WriteFlashPacketsSheet(wsPkt, packets);
 
+                var resolvedPktLoss = pktLoss ?? ComputeIndexedLossWithAddresses("ADCS_Flash_Packets", packets.Select(p => Tuple.Create(p.PktNum, p.TotalPkts, p.FlashAddr)));
                 var wsLoss = pkg.Workbook.Worksheets.Add("Packet_Loss_Summary");
                 WriteLossStatsTable(wsLoss, 1, new[] {
-                    pktLoss ?? ComputeIndexedLossStats("ADCS_Flash_Packets", packets.Select(p => p.PktNum), packets.Select(p => p.TotalPkts)),
+                    resolvedPktLoss,
                     sampleLoss ?? ComputeAdcsSampleLossStats(samples)
                 });
-                ApplyBordersAndAutoFit(wsLoss);
+                ApplyBordersAndAutoFit(wsLoss, 85);
+
+                var wsMiss = pkg.Workbook.Worksheets.Add("Missing_Packets_With_Address");
+                WriteMissingAddressesSheet(wsMiss, resolvedPktLoss.MissingEntries);
 
                 SavePackageSafe(pkg, path);
             }
@@ -2090,22 +2383,33 @@ namespace OpenBirdsOperation
                 var wsPkt = pkg.Workbook.Worksheets.Add("EPDM_Flash_Packets");
                 WriteFlashPacketsSheet(wsPkt, packets);
 
+                var resolvedPktLoss = pktLoss ?? ComputeIndexedLossWithAddresses("EPDM_Flash_Packets", packets.Select(p => Tuple.Create(p.PktNum, p.TotalPkts, p.FlashAddr)));
                 var wsLoss = pkg.Workbook.Worksheets.Add("Packet_Loss_Summary");
-                WriteLossStatsTable(wsLoss, 1, new[] {
-                    pktLoss ?? ComputeIndexedLossStats("EPDM_Flash_Packets", packets.Select(p => p.PktNum), packets.Select(p => p.TotalPkts))
-                });
-                ApplyBordersAndAutoFit(wsLoss);
+                WriteLossStatsTable(wsLoss, 1, new[] { resolvedPktLoss });
+                ApplyBordersAndAutoFit(wsLoss, 85);
+
+                var wsMiss = pkg.Workbook.Worksheets.Add("Missing_Packets_With_Address");
+                WriteMissingAddressesSheet(wsMiss, resolvedPktLoss.MissingEntries);
 
                 SavePackageSafe(pkg, path);
             }
         }
 
-        private static void WriteOtherFlashExcel(string path, List<FlashChunkRecord> packets)
+        private static void WriteOtherFlashExcel(string path, List<FlashChunkRecord> packets, PacketLossStats pktLoss = null)
         {
             using (var pkg = new ExcelPackage())
             {
                 var ws = pkg.Workbook.Worksheets.Add("Other_Flash_Packets");
                 WriteFlashPacketsSheet(ws, packets);
+
+                var resolvedLoss = pktLoss ?? ComputeIndexedLossWithAddresses("Other_Flash_Packets", packets.Select(p => Tuple.Create(p.PktNum, p.TotalPkts, p.FlashAddr)));
+                var wsLoss = pkg.Workbook.Worksheets.Add("Packet_Loss_Summary");
+                WriteLossStatsTable(wsLoss, 1, new[] { resolvedLoss });
+                ApplyBordersAndAutoFit(wsLoss, 85);
+
+                var wsMiss = pkg.Workbook.Worksheets.Add("Missing_Packets_With_Address");
+                WriteMissingAddressesSheet(wsMiss, resolvedLoss.MissingEntries);
+
                 SavePackageSafe(pkg, path);
             }
         }

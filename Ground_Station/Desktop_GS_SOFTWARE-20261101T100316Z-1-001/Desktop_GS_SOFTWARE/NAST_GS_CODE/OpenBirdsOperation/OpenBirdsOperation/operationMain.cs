@@ -62,7 +62,9 @@ namespace OpenBirdsOperation
         private ulong lastFlashAddr = 0;
         private string dlMissionName = "";
         private int dlTotalPkts = 0;
+        private ulong dlTransferStartAddr = 0;
         private readonly HashSet<int> dlReceivedPkts = new HashSet<int>();
+        private readonly HashSet<int> dlLoggedMissingPkts = new HashSet<int>();
         private string cwAccumMain = "";
 
         public readonly GsExcelLogger sessionExcelLogger = new GsExcelLogger();
@@ -850,6 +852,20 @@ namespace OpenBirdsOperation
                 if (TncPortConnected)
                 {
                     string cleanHex = Sending_command.Trim().ToUpper();
+                    try
+                    {
+                        string[] txToks = cleanHex.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (txToks.Length >= 13)
+                        {
+                            uint txStartAddr = ((uint)Convert.ToByte(txToks[7], 16) << 24) |
+                                               ((uint)Convert.ToByte(txToks[8], 16) << 16) |
+                                               ((uint)Convert.ToByte(txToks[9], 16) << 8) |
+                                               Convert.ToByte(txToks[10], 16);
+                            ushort txPkts = (ushort)((Convert.ToByte(txToks[11], 16) << 8) | Convert.ToByte(txToks[12], 16));
+                            sessionExcelLogger.NotifyDownloadCommand(txStartAddr, txPkts);
+                        }
+                    }
+                    catch { }
                     if (plutoSdrConnected && plutoSdrLink != null && plutoSdrLink.IsConnected)
                     {
                         if (cleanHex.StartsWith("53 04 CC 5E BD") ||
@@ -2617,21 +2633,54 @@ namespace OpenBirdsOperation
         private void TrackMissionDownloadPacket(string mission, int pkt, int total, ulong addr)
         {
             if (pkt <= 0) return;
-            if (pkt == 1 || mission != dlMissionName || total != dlTotalPkts)
+            ulong strideOffset = (ulong)(pkt - 1) * PacketByteStride;
+            ulong computedStart = addr >= strideOffset ? (addr - strideOffset) : addr;
+            if (pkt == 1 || mission != dlMissionName || total != dlTotalPkts || (dlReceivedPkts.Count > 0 && computedStart != dlTransferStartAddr))
             {
                 dlMissionName = mission;
                 dlTotalPkts = total;
+                dlTransferStartAddr = computedStart;
                 dlReceivedPkts.Clear();
+                dlLoggedMissingPkts.Clear();
+            }
+            else if (dlReceivedPkts.Count == 0)
+            {
+                dlTransferStartAddr = computedStart;
             }
             dlReceivedPkts.Add(pkt);
 
-            var missing = new List<string>();
+            var missingShort = new List<string>();
+            int totalMissingSoFar = 0;
             int checkUpTo = (pkt <= total || total == 0) ? pkt : total;
-            for (int i = 1; i <= checkUpTo && missing.Count < 6; i++)
+            for (int i = 1; i <= checkUpTo; i++)
             {
-                if (!dlReceivedPkts.Contains(i)) missing.Add("#" + i);
+                if (!dlReceivedPkts.Contains(i))
+                {
+                    totalMissingSoFar++;
+                    ulong missAddr = dlTransferStartAddr + (ulong)(i - 1) * PacketByteStride;
+                    if (missingShort.Count < 4)
+                    {
+                        missingShort.Add($"#{i}(0x{missAddr:X8})");
+                    }
+                    if (!dlLoggedMissingPkts.Contains(i))
+                    {
+                        dlLoggedMissingPkts.Add(i);
+                        ulong partBase = GsExcelLogger.ResolvePartitionBase(missAddr, out string partName);
+                        uint skip = missAddr >= partBase ? (uint)((missAddr - partBase) / PacketByteStride) : 0u;
+                        string missMsg = $"[MISSING PKT] {mission} ({partName}) Pkt #{i}/{total} -> Addr=0x{missAddr:X8} (Skip={skip})";
+                        Console.WriteLine(missMsg);
+                        if (RxDataTextBox != null && !RxDataTextBox.IsDisposed)
+                        {
+                            try { RxDataTextBox.AppendText(missMsg + "\n"); } catch { }
+                        }
+                    }
+                }
             }
-            string missStr = missing.Count == 0 ? "none" : string.Join(",", missing);
+            if (totalMissingSoFar > missingShort.Count)
+            {
+                missingShort.Add($"+{totalMissingSoFar - missingShort.Count} more");
+            }
+            string missStr = missingShort.Count == 0 ? "none" : string.Join(", ", missingShort);
             string prog = $"[{mission}] Pkt #{pkt}/{total} | Rx: {dlReceivedPkts.Count}/{total} | Missing: {missStr}";
             bool done = (total > 0 && dlReceivedPkts.Count >= total);
 
@@ -2640,8 +2689,8 @@ namespace OpenBirdsOperation
                 done ? $"DL {mission} OK" : $"DL {mission}",
                 null,
                 prog,
-                $"Last: {mission} Pkt #{pkt}/{total} ({dlReceivedPkts.Count} rx)",
-                done ? Color.FromArgb(21, 128, 61) : Color.FromArgb(37, 99, 235));
+                $"Last: {mission} Pkt #{pkt}/{total} @ 0x{addr:X8} ({dlReceivedPkts.Count} rx, {totalMissingSoFar} missed)",
+                done ? Color.FromArgb(21, 128, 61) : (totalMissingSoFar > 0 ? Color.FromArgb(180, 83, 9) : Color.FromArgb(37, 99, 235)));
         }
 
         private void UpdatePongHeader(string statusText, Color statusBg)
@@ -2797,10 +2846,16 @@ namespace OpenBirdsOperation
                 line.IndexOf("\"type\":\"CAMERA\"", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 line.IndexOf("\"type\":\"HK\"", StringComparison.OrdinalIgnoreCase) >= 0)
             {
+                bool isCamJson = line.IndexOf("\"type\":\"CAMERA\"", StringComparison.OrdinalIgnoreCase) >= 0;
                 Match mAddr = Regex.Match(line, "\"addr\"\\s*:\\s*(\\d+)");
+                Match mOff = Regex.Match(line, "\"offset\"\\s*:\\s*(\\d+)");
                 if (mAddr.Success && ulong.TryParse(mAddr.Groups[1].Value, out ulong parsedAddr))
                 {
                     lastFlashAddr = parsedAddr;
+                }
+                else if (isCamJson && mOff.Success && uint.TryParse(mOff.Groups[1].Value, out uint parsedOff))
+                {
+                    lastFlashAddr = GsExcelLogger.ResolveCameraFlashAddress(parsedOff, sessionExcelLogger.ActiveCameraPartitionBase);
                 }
                 Match mPkt = Regex.Match(line, "\"pkt\"\\s*:\\s*(\\d+)");
                 Match mTot = Regex.Match(line, "\"total\"\\s*:\\s*(\\d+)");
@@ -2808,8 +2863,8 @@ namespace OpenBirdsOperation
                     int.TryParse(mPkt.Groups[1].Value, out int pktNum) &&
                     int.TryParse(mTot.Groups[1].Value, out int totNum))
                 {
-                    string mName = line.IndexOf("\"type\":\"CAMERA\"", StringComparison.OrdinalIgnoreCase) >= 0
-                        ? "CAMERA"
+                    string mName = isCamJson
+                        ? (sessionExcelLogger.ActiveCameraPartitionBase == 0x05800000UL ? "CAM_NIR" : "CAM_RGB")
                         : (line.IndexOf("\"type\":\"HK\"", StringComparison.OrdinalIgnoreCase) >= 0
                             ? "HK"
                             : GetMissionNameFromAddr(lastFlashAddr));
