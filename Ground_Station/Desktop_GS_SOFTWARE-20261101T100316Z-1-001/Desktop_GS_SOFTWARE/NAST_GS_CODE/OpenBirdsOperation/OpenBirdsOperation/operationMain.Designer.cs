@@ -30,8 +30,8 @@ namespace OpenBirdsOperation
         {
             System.ComponentModel.ComponentResourceManager resources = new System.ComponentModel.ComponentResourceManager(typeof(operationMain));
             this.panelOrgHeader = new System.Windows.Forms.Panel();
-            this.lblOrgTitle = new System.Windows.Forms.Label();
-            this.lblOrgSubtitle = new System.Windows.Forms.Label();
+            this.picOrgBanner = new System.Windows.Forms.PictureBox();
+            this.panelOrgAccent = new System.Windows.Forms.Panel();
             this.TransmitButton = new System.Windows.Forms.Button();
             this.Command_HEX = new System.Windows.Forms.MaskedTextBox();
             this.CommandLabel = new System.Windows.Forms.Label();
@@ -167,6 +167,7 @@ namespace OpenBirdsOperation
             this.pictureBox3 = new System.Windows.Forms.PictureBox();
             this.RadioMode.SuspendLayout();
             this.panelOrgHeader.SuspendLayout();
+            ((System.ComponentModel.ISupportInitialize)(this.picOrgBanner)).BeginInit();
             ((System.ComponentModel.ISupportInitialize)(this.pictureBox1)).BeginInit();
             this.mainTabControl.SuspendLayout();
             this.tabPage1.SuspendLayout();
@@ -1744,37 +1745,33 @@ namespace OpenBirdsOperation
             // panelOrgHeader
             // 
             this.panelOrgHeader.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(15)))), ((int)(((byte)(23)))), ((int)(((byte)(42)))));
-            this.panelOrgHeader.Controls.Add(this.lblOrgTitle);
-            this.panelOrgHeader.Controls.Add(this.lblOrgSubtitle);
+            this.panelOrgHeader.Controls.Add(this.picOrgBanner);
+            this.panelOrgHeader.Controls.Add(this.panelOrgAccent);
             this.panelOrgHeader.Dock = System.Windows.Forms.DockStyle.Top;
             this.panelOrgHeader.Location = new System.Drawing.Point(0, 0);
             this.panelOrgHeader.Name = "panelOrgHeader";
-            this.panelOrgHeader.Size = new System.Drawing.Size(785, 50);
+            this.panelOrgHeader.Size = new System.Drawing.Size(785, 52);
             this.panelOrgHeader.TabIndex = 58;
             // 
-            // lblOrgTitle
+            // picOrgBanner
             // 
-            this.lblOrgTitle.Dock = System.Windows.Forms.DockStyle.Top;
-            this.lblOrgTitle.Font = new System.Drawing.Font("Noto Sans Devanagari", 12F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
-            this.lblOrgTitle.ForeColor = System.Drawing.Color.White;
-            this.lblOrgTitle.Location = new System.Drawing.Point(0, 0);
-            this.lblOrgTitle.Name = "lblOrgTitle";
-            this.lblOrgTitle.Size = new System.Drawing.Size(785, 28);
-            this.lblOrgTitle.TabIndex = 0;
-            this.lblOrgTitle.Text = "अन्तरिक्ष प्रतिष्ठान नेपाल  |  Antarikchya Pratisthan Nepal";
-            this.lblOrgTitle.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
+            this.picOrgBanner.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(15)))), ((int)(((byte)(23)))), ((int)(((byte)(42)))));
+            this.picOrgBanner.Dock = System.Windows.Forms.DockStyle.Fill;
+            this.picOrgBanner.Location = new System.Drawing.Point(0, 0);
+            this.picOrgBanner.Name = "picOrgBanner";
+            this.picOrgBanner.Size = new System.Drawing.Size(785, 50);
+            this.picOrgBanner.SizeMode = System.Windows.Forms.PictureBoxSizeMode.CenterImage;
+            this.picOrgBanner.TabIndex = 0;
+            this.picOrgBanner.TabStop = false;
             // 
-            // lblOrgSubtitle
+            // panelOrgAccent
             // 
-            this.lblOrgSubtitle.Dock = System.Windows.Forms.DockStyle.Fill;
-            this.lblOrgSubtitle.Font = new System.Drawing.Font("Noto Sans Devanagari", 9F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
-            this.lblOrgSubtitle.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(125)))), ((int)(((byte)(211)))), ((int)(((byte)(252)))));
-            this.lblOrgSubtitle.Location = new System.Drawing.Point(0, 28);
-            this.lblOrgSubtitle.Name = "lblOrgSubtitle";
-            this.lblOrgSubtitle.Size = new System.Drawing.Size(785, 22);
-            this.lblOrgSubtitle.TabIndex = 1;
-            this.lblOrgSubtitle.Text = "Ground Station (GS)  •  भू-केन्द्र (GS)  •  S2S-2 / NEPSAT";
-            this.lblOrgSubtitle.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
+            this.panelOrgAccent.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(56)))), ((int)(((byte)(189)))), ((int)(((byte)(248)))));
+            this.panelOrgAccent.Dock = System.Windows.Forms.DockStyle.Bottom;
+            this.panelOrgAccent.Location = new System.Drawing.Point(0, 50);
+            this.panelOrgAccent.Name = "panelOrgAccent";
+            this.panelOrgAccent.Size = new System.Drawing.Size(785, 2);
+            this.panelOrgAccent.TabIndex = 1;
             // 
             // label12
             // 
@@ -1933,6 +1930,7 @@ namespace OpenBirdsOperation
             this.Load += new System.EventHandler(this.MainForm_Load);
             this.Resize += new System.EventHandler(this.MainForm_Resize);
             this.panelOrgHeader.ResumeLayout(false);
+            ((System.ComponentModel.ISupportInitialize)(this.picOrgBanner)).EndInit();
             this.RadioMode.ResumeLayout(false);
             this.RadioMode.PerformLayout();
             ((System.ComponentModel.ISupportInitialize)(this.pictureBox1)).EndInit();
@@ -1967,8 +1965,8 @@ namespace OpenBirdsOperation
 
         #endregion
         private System.Windows.Forms.Panel panelOrgHeader;
-        private System.Windows.Forms.Label lblOrgTitle;
-        private System.Windows.Forms.Label lblOrgSubtitle;
+        private System.Windows.Forms.PictureBox picOrgBanner;
+        private System.Windows.Forms.Panel panelOrgAccent;
         private System.Windows.Forms.Button TransmitButton;
         private System.Windows.Forms.MaskedTextBox Command_HEX;
         private System.Windows.Forms.Label CommandLabel;

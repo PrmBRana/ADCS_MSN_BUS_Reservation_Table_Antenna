@@ -31,7 +31,8 @@ RESOURCES     := \
 	-resource:$(PROJ_DIR)/obj/Debug/OpenBirdsOperation.inputDialogLOG.resources \
 	-resource:$(PROJ_DIR)/obj/Debug/OpenBirdsOperation.operationMain.resources \
 	-resource:$(PROJ_DIR)/obj/Debug/OpenBirdsOperation.Properties.Resources.resources \
-	-resource:$(PROJ_DIR)/obj/Debug/OpenBirdsOperation.sendDialogDigipeaterCMD.resources
+	-resource:$(PROJ_DIR)/obj/Debug/OpenBirdsOperation.sendDialogDigipeaterCMD.resources \
+	-resource:$(PROJ_DIR)/apn_header_banner.png,OpenBirdsOperation.apn_header_banner.png
 
 REFERENCES    := \
 	-lib:"$(API_DIR)","$(API_DIR)/Facades","$(PROJ_DIR)/bin/Debug" \

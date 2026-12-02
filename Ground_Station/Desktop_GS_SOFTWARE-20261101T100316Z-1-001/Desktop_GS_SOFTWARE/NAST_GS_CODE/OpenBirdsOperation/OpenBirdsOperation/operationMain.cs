@@ -97,19 +97,29 @@ namespace OpenBirdsOperation
             return baseAddr + (skipPackets * PacketByteStride);
         }
 
-        private static string ResolveNepaliDisplayFont()
+        private static Image LoadOrgHeaderBannerImage()
         {
-            string[] preferred = { "Nirmala UI", "Noto Sans Devanagari", "FreeSans", "Mangal", "Lohit Devanagari", "DejaVu Sans" };
             try
             {
-                using (var ifc = new System.Drawing.Text.InstalledFontCollection())
+                var asm = System.Reflection.Assembly.GetExecutingAssembly();
+                using (Stream st = asm.GetManifestResourceStream("OpenBirdsOperation.apn_header_banner.png"))
                 {
-                    var installed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var fam in ifc.Families) installed.Add(fam.Name);
-                    foreach (var name in preferred)
+                    if (st != null)
                     {
-                        if (installed.Contains(name)) return name;
+                        using (var img = Image.FromStream(st))
+                        {
+                            return new Bitmap(img);
+                        }
                     }
+                }
+            }
+            catch { }
+            try
+            {
+                string diskPath = FindRepoDataFile("OpenBirdsOperation/OpenBirdsOperation/apn_header_banner.png", "apn_header_banner.png");
+                if (!string.IsNullOrEmpty(diskPath) && File.Exists(diskPath))
+                {
+                    return Image.FromFile(diskPath);
                 }
             }
             catch { }
@@ -473,7 +483,7 @@ namespace OpenBirdsOperation
         public operationMain()
         {
             InitializeComponent();
-            this.Text = "Antarikchya Pratisthan Nepal - Satellite Ground Station (S2S-2)";
+            this.Text = "अन्तरिक्ष प्रतिष्ठान नेपाल | Antarikchya Pratisthan Nepal - GS (S2S-2)";
             try
             {
                 string logoPath = FindRepoDataFile("Images/apn_logo.png", "antarikshya_logo.png");
@@ -638,11 +648,13 @@ namespace OpenBirdsOperation
 
             try
             {
-                string devFont = ResolveNepaliDisplayFont();
-                if (!string.IsNullOrEmpty(devFont))
+                if (picOrgBanner != null)
                 {
-                    if (lblOrgTitle != null) lblOrgTitle.Font = new Font(devFont, 12F, FontStyle.Bold);
-                    if (lblOrgSubtitle != null) lblOrgSubtitle.Font = new Font(devFont, 9F, FontStyle.Bold);
+                    Image bannerImg = LoadOrgHeaderBannerImage();
+                    if (bannerImg != null)
+                    {
+                        picOrgBanner.Image = bannerImg;
+                    }
                 }
             }
             catch { }
