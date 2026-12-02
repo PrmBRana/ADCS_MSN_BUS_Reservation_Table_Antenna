@@ -452,37 +452,65 @@ namespace OpenBirdsOperation
         {
             try
             {
-                string storageDir = "../Storage/CW_DETAILS";
-                if (!Directory.Exists(storageDir)) Directory.CreateDirectory(storageDir);
+                string storageDir = operationMain.ResolveStorageDir("CW_DETAILS");
+                string filePath = Path.Combine(storageDir, $"CW_Beacon_Data_{DateTime.UtcNow:yyyyMMdd_HHmmss}.xlsx");
 
-                string filePath = Path.Combine(storageDir, $"CW_Decoded_{DateTime.UtcNow:yyyyMMdd_HHmmss}.txt");
-                var sb = new StringBuilder();
-                sb.AppendLine("=== CW DECODED TELEMETRY LOG (Slipper2Sat / 9NS2S2) ===");
-                sb.AppendLine($"Timestamp UTC: {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss}");
-                sb.AppendLine($"Last Beacon  : {lblLastText.Text}");
-                sb.AppendLine($"RSSI         : {lblRssi.Text}");
-                sb.AppendLine();
-                sb.AppendLine("--- CW-1 Telemetry ---");
-                sb.AppendLine($"Bat Voltage : {txtBatV.Text}");
-                sb.AppendLine($"Sol Voltage : {txtSolV.Text}");
-                sb.AppendLine($"Antenna Temp: {txtAntT.Text}");
-                sb.AppendLine($"Battery Temp: {txtBatT.Text}");
-                sb.AppendLine($"BPB Temp    : {txtBpbt.Text}");
-                sb.AppendLine();
-                sb.AppendLine("--- CW-2 Telemetry ---");
-                sb.AppendLine($"3V3 Current : {txtI3v3.Text}");
-                sb.AppendLine($"Sol Current : {txtSolI.Text}");
-                sb.AppendLine($"Bat Current : {txtBatI.Text}");
-                sb.AppendLine($"Flag1       : {txtFlag1.Text}");
-                sb.AppendLine($"Flag2       : {txtFlag2.Text}");
-                sb.AppendLine();
-                sb.AppendLine("--- Raw Log Content ---");
-                sb.AppendLine(rTBoxCwLog.Text);
+                var beacons = new List<CwBeaconRecord>();
+                var rawLines = new List<string>();
+                int? lastRssi = null;
+                DateTime now = DateTime.UtcNow;
+                string prevTxt = "";
 
-                File.WriteAllText(filePath, sb.ToString());
+                foreach (string raw in rTBoxCwLog.Lines)
+                {
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+                    string line = raw.Trim();
+                    rawLines.Add(line);
 
-                DialogResult dr = MessageBox.Show($"CW Telemetry exported successfully to:\n{filePath}\n\nOpen file?",
-                                                  "Export Successful", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                    Match mRssi = Regex.Match(line, "\"rssi\"\\s*:\\s*(-?\\d+)");
+                    if (!mRssi.Success) mRssi = Regex.Match(line, @"RSSI\s+(-?\d+)");
+                    if (mRssi.Success && int.TryParse(mRssi.Groups[1].Value, out int rv)) lastRssi = rv;
+
+                    string decodedTxt = null;
+                    if (line.Contains("\"CWRX\""))
+                    {
+                        Match m = Regex.Match(line, "\"text\"\\s*:\\s*\"([^\"]*)\"");
+                        if (m.Success) decodedTxt = m.Groups[1].Value.Trim();
+                    }
+                    else if (line.Contains("[CW DECODED]"))
+                    {
+                        decodedTxt = line.Substring(line.IndexOf("[CW DECODED]") + "[CW DECODED]".Length).Trim();
+                    }
+                    else if (line.Contains("[CW TLM-1]") || line.Contains("[CW TLM-2]"))
+                    {
+                        decodedTxt = line;
+                    }
+                    else if (!line.StartsWith("{") && !line.StartsWith("[CW]") &&
+                             (line.Contains("9NS2S2") || line.Contains("NEPAL") || Regex.IsMatch(line, @"\d+(\.\d+)?[VvCcAa]\b")))
+                    {
+                        decodedTxt = line;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(decodedTxt) && !string.Equals(decodedTxt, prevTxt, StringComparison.OrdinalIgnoreCase))
+                    {
+                        prevTxt = decodedTxt;
+                        beacons.Add(GsExcelLogger.ParseCwTextToRecord(decodedTxt, now, now, null, lastRssi, beacons.Count + 1));
+                    }
+                }
+
+                // Fallback: if cards have current values but log had no matching full line
+                if (beacons.Count == 0 && !string.IsNullOrWhiteSpace(lblLastText.Text) && lblLastText.Text != "—")
+                {
+                    beacons.Add(GsExcelLogger.ParseCwTextToRecord(lblLastText.Text, now, now, null, lastRssi, 1));
+                }
+
+                GsExcelLogger.WriteCwBeaconExcel(filePath, beacons, rawLines);
+
+                DialogResult dr = MessageBox.Show(
+                    $"CW Beacon Telemetry ({beacons.Count} record(s)) saved to Excel:\n{filePath}\n\nOpen Excel file now?",
+                    "CW Excel Export Successful",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Information);
                 if (dr == DialogResult.Yes)
                 {
                     Process.Start(new ProcessStartInfo { FileName = filePath, UseShellExecute = true });
@@ -490,7 +518,7 @@ namespace OpenBirdsOperation
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Export failed: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show($"Excel export failed: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
     }

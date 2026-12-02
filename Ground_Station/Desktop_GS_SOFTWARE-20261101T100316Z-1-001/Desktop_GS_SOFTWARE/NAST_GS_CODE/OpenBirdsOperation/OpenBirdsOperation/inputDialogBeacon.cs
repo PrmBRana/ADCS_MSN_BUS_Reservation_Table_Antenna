@@ -339,18 +339,7 @@ namespace OpenBirdsOperation
                 // Set the license context to NonCommercial or Commercial based on your use case
                 ExcelPackage.LicenseContext = OfficeOpenXml.LicenseContext.NonCommercial;  // or LicenseContext.Commercial for commercial use
 
-                savingBeaconRootPath = "../Storage/BEACON_DETAIL";
-                Properties.Settings.Default.savePathBeacon = savingBeaconRootPath;
-                Properties.Settings.Default.Save();
-
-                BeaconRootPath = Properties.Settings.Default.savePathBeacon;
-
-                savingBeaconRootPath = BeaconRootPath;
-
-                if (!Directory.Exists(savingBeaconRootPath))
-                {
-                    Directory.CreateDirectory(savingBeaconRootPath);
-                }
+                savingBeaconRootPath = operationMain.ResolveStorageDir("BEACON_DETAIL");
 
                 string rawRxData = result;
 

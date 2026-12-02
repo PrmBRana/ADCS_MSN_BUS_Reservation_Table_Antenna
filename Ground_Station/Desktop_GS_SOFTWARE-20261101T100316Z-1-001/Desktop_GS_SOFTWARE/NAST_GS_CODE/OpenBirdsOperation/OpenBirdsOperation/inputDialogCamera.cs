@@ -444,38 +444,14 @@ namespace OpenBirdsOperation
         {
             try
             {
-                savingCAMRootPath = "../Storage/CAM_DETAILS";
-                Properties.Settings.Default.savePathCAM = savingCAMRootPath;
-                Properties.Settings.Default.Save();
-
-                CAMRootPAth = Properties.Settings.Default.savePathCAM;
-
-                savingCAMRootPath = CAMRootPAth;
-
-                if (!Directory.Exists(savingCAMRootPath))
-                {
-                    Directory.CreateDirectory(savingCAMRootPath);
-                }
+                savingCAMRootPath = operationMain.ResolveStorageDir("CAM_DETAILS");
 
                 DateTime dt = DateTime.UtcNow;
                 string time = dt.ToString("yyyyMMdd_HHmmss");
-                string folderPath = savingCAMRootPath;
-                string fileName;
-                string absolutePath;
-
-                if (!Directory.Exists(folderPath))
-                {
-                    Directory.CreateDirectory(folderPath);
-                }
-
-                // image store
-
-                // Write the image byte array to a PNG     fileName = time + "_ADCS_raw.txt";
-
-                fileName = time + "_cam_image.png";
-                absolutePath = System.IO.Path.Combine(folderPath, fileName);
+                string ext = (imageBytes != null && imageBytes.Length >= 2 && imageBytes[0] == 0xFF && imageBytes[1] == 0xD8) ? ".jpg" : ".png";
+                string fileName = time + "_cam_image" + ext;
+                string absolutePath = System.IO.Path.Combine(savingCAMRootPath, fileName);
                 File.WriteAllBytes(absolutePath, imageBytes);
-                this.Close();
 
                 MessageBox.Show(
                     $"Image Stored in {absolutePath}",
@@ -497,50 +473,114 @@ namespace OpenBirdsOperation
             }
         }
 
+        private static List<CameraChunkRecord> ParseCameraChunkRecords(string rawText)
+        {
+            var list = new List<CameraChunkRecord>();
+            if (string.IsNullOrWhiteSpace(rawText)) return list;
+
+            DateTime now = DateTime.UtcNow;
+            var lines = rawText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            int prevPkt = 0;
+
+            foreach (var line in lines)
+            {
+                if (line.IndexOf("\"CAMERA\"", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    line.IndexOf("\"hex\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    Match mHex = Regex.Match(line, "\"hex\"\\s*:\\s*\"([0-9a-fA-F]+)\"");
+                    if (!mHex.Success) continue;
+                    string hx = mHex.Groups[1].Value;
+                    if (hx.Length < 2 || hx.Length % 2 != 0) continue;
+
+                    byte[] cBytes = new byte[hx.Length / 2];
+                    for (int b = 0; b < cBytes.Length; b++)
+                        cBytes[b] = Convert.ToByte(hx.Substring(b * 2, 2), 16);
+                    if (IsAllZeroOrAllFf(cBytes)) continue;
+
+                    Match mPkt = Regex.Match(line, "\"pkt\"\\s*:\\s*(\\d+)");
+                    Match mTot = Regex.Match(line, "\"total\"\\s*:\\s*(\\d+)");
+                    Match mOff = Regex.Match(line, "\"offset\"\\s*:\\s*(\\d+)");
+                    Match mLen = Regex.Match(line, "\"len\"\\s*:\\s*(\\d+)");
+
+                    int pkt = mPkt.Success ? int.Parse(mPkt.Groups[1].Value) : (list.Count + 1);
+                    int tot = mTot.Success ? int.Parse(mTot.Groups[1].Value) : 0;
+                    uint off = mOff.Success ? uint.Parse(mOff.Groups[1].Value) : (uint)((pkt > 0 ? pkt - 1 : 0) * 128);
+                    int dlen = mLen.Success ? int.Parse(mLen.Groups[1].Value) : cBytes.Length;
+
+                    int lostBefore = (prevPkt > 0 && pkt > prevPkt + 1) ? (pkt - prevPkt - 1) : (prevPkt == 0 && pkt > 1 ? pkt - 1 : 0);
+                    string lossStat = lostBefore > 0 ? $"LOST {lostBefore} PKT(S)" : (pkt == prevPkt ? "DUPLICATE" : "OK");
+                    prevPkt = pkt;
+
+                    bool soi = false, eoi = false;
+                    for (int k = 0; k < cBytes.Length - 1; k++)
+                    {
+                        if (cBytes[k] == 0xFF && cBytes[k + 1] == 0xD8) soi = true;
+                        if (cBytes[k] == 0xFF && cBytes[k + 1] == 0xD9) eoi = true;
+                    }
+
+                    list.Add(new CameraChunkRecord
+                    {
+                        Index = list.Count + 1,
+                        TimestampUtc = now,
+                        ElapsedSec = list.Count,
+                        PktNum = pkt,
+                        TotalPkts = tot,
+                        Offset = off,
+                        DataLen = dlen,
+                        HasSoi = soi,
+                        HasEoi = eoi,
+                        LostBefore = lostBefore,
+                        LossStatus = lossStat,
+                        RawHex = GsExcelLogger.BytesToSpacedHex(cBytes, 0, cBytes.Length),
+                        RawBytes = cBytes
+                    });
+                }
+            }
+            return list;
+        }
+
         private void btn_verify_image_data_Click(object sender, EventArgs e)
         {
             try
             {
-                string rawCAMSRx = rTBox_cam_raw_data.Text;
-                rawCAMSRx = rawCAMSRx.Replace(" ", "").Replace("\r", "").Replace("\t", "").Replace("\n", "");
-
-                rawCAMSRx = rawCAMSRx.ToUpper();
-
-                string sequenceToExclude = "404040404040E0729C64A692406103F0";
-
-                string result;
-
-                // Loop to handle all occurrences of sequenceToExclude
-                result = RemoveAndSeparateSequences(rawCAMSRx, sequenceToExclude);
-
-                Console.WriteLine(result);
-
-                savingCAMRootPath = "../Storage/CAM_DETAILS";
-                Properties.Settings.Default.savePathCAM = savingCAMRootPath;
-                Properties.Settings.Default.Save();
-
-                CAMRootPAth = Properties.Settings.Default.savePathCAM;
-
+                string rawText = rTBox_cam_raw_data.Text;
+                savingCAMRootPath = operationMain.ResolveStorageDir("CAM_DETAILS");
                 DateTime dt = DateTime.UtcNow;
                 string time = dt.ToString("yyyyMMdd_HHmmss");
+                string absolutePath = System.IO.Path.Combine(savingCAMRootPath, time + "_CAM_Data_Verification.xlsx");
 
-                savingCAMRootPath = CAMRootPAth;
-
-                if (!Directory.Exists(savingCAMRootPath))
+                // 1. Modern JSON / live camera chunk format with packet-loss tracking
+                var liveChunks = ParseCameraChunkRecords(rawText);
+                if (liveChunks.Count > 0)
                 {
-                    Directory.CreateDirectory(savingCAMRootPath);
+                    int cf, te;
+                    byte[] img = ReassembleCameraChunksFromText(rawText, out cf, out te);
+                    var loss = GsExcelLogger.ComputeIndexedLossStats("CAMERA", liveChunks.Select(c => c.PktNum), liveChunks.Select(c => c.TotalPkts));
+                    GsExcelLogger.WriteCameraExcel(absolutePath, liveChunks, loss, img);
+                    btn_get_image_data.Enabled = true;
+
+                    DialogResult dr = MessageBox.Show(
+                        $"Camera Data saved to Excel:\n{absolutePath}\n\n" +
+                        $"Chunks Received: {loss.ReceivedTotal} (Unique: {loss.UniqueReceived}/{loss.ExpectedTotal})\n" +
+                        $"Packet Loss    : {loss.MissingCount} ({loss.LossPercent:F2}%)\n" +
+                        $"Missing Chunks : {loss.MissingList}\n\n" +
+                        "Click 'OK' to open Excel file.",
+                        "Camera Excel Export Complete",
+                        MessageBoxButtons.OKCancel,
+                        MessageBoxIcon.Information);
+                    if (dr == DialogResult.OK)
+                    {
+                        try { Process.Start(new ProcessStartInfo { FileName = absolutePath, UseShellExecute = true }); } catch { }
+                    }
+                    return;
                 }
 
-                string rawRxData = result;
+                // 2. Legacy AX.25 hex format fallback
+                string rawCAMSRx = rawText.Replace(" ", "").Replace("\r", "").Replace("\t", "").Replace("\n", "").ToUpper();
+                string sequenceToExclude = "404040404040E0729C64A692406103F0";
+                string result = RemoveAndSeparateSequences(rawCAMSRx, sequenceToExclude);
 
-                string folderPath = savingCAMRootPath;
-                string fileName;
-                string absolutePath;
-
-                fileName = time + "_CAM_Data_Verification.xlsx";
-                absolutePath = System.IO.Path.Combine(folderPath, fileName);
                 saveToExcel(result, absolutePath);
-                rTBox_cam_raw_data.Text = "";
                 btn_get_image_data.Enabled = true;
             }
             catch (Exception ex)
@@ -827,24 +867,9 @@ namespace OpenBirdsOperation
 
                 Console.WriteLine(result);
 
-                savingCAMRootPath = "../Storage/CAM_DETAILS/CAM_LOGS";
-                Properties.Settings.Default.savePathCAMLOG = savingCAMRootPath;
-                Properties.Settings.Default.Save();
-
-                CAMRootPAth = Properties.Settings.Default.savePathCAMLOG;
-
+                savingCAMRootPath = operationMain.ResolveStorageDir("CAM_DETAILS/CAM_LOGS");
                 DateTime dt = DateTime.UtcNow;
                 string time = dt.ToString("yyyyMMdd_HHmmss");
-
-                savingCAMRootPath = CAMRootPAth;
-
-                if (!Directory.Exists(savingCAMRootPath))
-                {
-                    Directory.CreateDirectory(savingCAMRootPath);
-                }
-
-                string rawRxData = result;
-
                 string folderPath = savingCAMRootPath;
                 string fileName;
                 string absolutePath;

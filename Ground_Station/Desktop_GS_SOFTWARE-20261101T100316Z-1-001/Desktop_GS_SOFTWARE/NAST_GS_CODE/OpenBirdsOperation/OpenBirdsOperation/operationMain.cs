@@ -64,6 +64,12 @@ namespace OpenBirdsOperation
         private readonly HashSet<int> dlReceivedPkts = new HashSet<int>();
         private string cwAccumMain = "";
 
+        public readonly GsExcelLogger sessionExcelLogger = new GsExcelLogger();
+        private System.Windows.Forms.Timer autoSaveExcelTimer;
+        private volatile bool autoSaveDirty = false;
+        private volatile bool autoSaveInProgress = false;
+        private string autoSaveSessionFolder = null;
+
         private SerialPort TncPort = new SerialPort();
         private SerialPort RadioPort = new SerialPort();
         private SerialPort RotatorPort = new SerialPort();
@@ -597,6 +603,11 @@ namespace OpenBirdsOperation
             serialPollTimer.Tick += SerialPollTimer_Tick;
             serialPollTimer.Enabled = true;
 
+            autoSaveExcelTimer = new System.Windows.Forms.Timer();
+            autoSaveExcelTimer.Interval = 3000;  // Debounced auto-save every 3s when new packets arrive
+            autoSaveExcelTimer.Tick += AutoSaveExcelTimer_Tick;
+            autoSaveExcelTimer.Enabled = true;
+
             try
             {
                 azHomeValue = Properties.Settings.Default.azHome;
@@ -825,6 +836,7 @@ namespace OpenBirdsOperation
                             payloadBytes[hi] = Convert.ToByte(hexTokens[hi], 16);
                         }
                         plutoSdrLink.TransmitPayload(payloadBytes, cleanHex);
+                        sessionExcelLogger.RecordLinkEvent("CMD_TX", cleanHex + (string.IsNullOrWhiteSpace(Sending_coments) ? "" : " | " + Sending_coments));
                         if (cleanHex.StartsWith("53 01 1D D1 F5"))
                         {
                             RecordPingSent();
@@ -876,6 +888,7 @@ namespace OpenBirdsOperation
                         }
 
                         TncPort.WriteLine(uplinkCommand);
+                        sessionExcelLogger.RecordLinkEvent("CMD_TX", cleanHex + (string.IsNullOrWhiteSpace(Sending_coments) ? "" : " | " + Sending_coments));
                         if (cleanHex.StartsWith("53 01 1D D1 F5"))
                         {
                             RecordPingSent();
@@ -1193,6 +1206,16 @@ namespace OpenBirdsOperation
                     if (TncPortComboBox.Text == PlutoSdrLink.DisplayPortName)
                     {
                         plutoSdrLink = new PlutoSdrLink("127.0.0.1", 8001, 8002);
+                        sessionExcelLogger.SetPlutoDirectMode(true);
+                        plutoSdrLink.OnAx25FrameDecoded += (frameRec) =>
+                        {
+                            try
+                            {
+                                sessionExcelLogger.RecordPlutoAx25Frame(frameRec);
+                                MarkExcelDirtyAndRefreshCounter();
+                            }
+                            catch { }
+                        };
                         plutoSdrLink.OnTextReceived += (msg) =>
                         {
                             try
@@ -1214,6 +1237,8 @@ namespace OpenBirdsOperation
                         CwRadioButton.Enabled = true;  // Digipeater
                         return;
                     }
+
+                    sessionExcelLogger.SetPlutoDirectMode(false);
 
                     int baud = 115200;
                     string baudStr = TncBaudComboBox.SelectedItem != null ? TncBaudComboBox.SelectedItem.ToString() : TncBaudComboBox.Text;
@@ -1339,11 +1364,22 @@ namespace OpenBirdsOperation
 
         private void MainForm_FormClosing(object sender, FormClosingEventArgs e)
         {
-            //            Properties.Settings.Default.Save();
-            TncPort.Close();
-            RadioPort.Close();
-            RotatorPort.Close();
-            trackingTimer.Stop();
+            try
+            {
+                if (autoSaveExcelTimer != null) autoSaveExcelTimer.Stop();
+                if (chkAutoSaveExcel != null && chkAutoSaveExcel.Checked && sessionExcelLogger.HasAnyData() && autoSaveDirty)
+                {
+                    string folder = GetOrCreateAutoSaveSessionFolder();
+                    sessionExcelLogger.ExportAllToFolder(folder, RxDataTextBox != null ? RxDataTextBox.Text : null);
+                }
+            }
+            catch { }
+            try { plutoSdrLink?.Disconnect(); } catch { }
+            try { if (TncPort.IsOpen) TncPort.Close(); } catch { }
+            try { if (RadioPort.IsOpen) RadioPort.Close(); } catch { }
+            try { if (RotatorPort.IsOpen) RotatorPort.Close(); } catch { }
+            try { trackingTimer?.Stop(); } catch { }
+            try { serialPollTimer?.Stop(); } catch { }
         }
 
         private void CwRadioButton_CheckedChanged(object sender, EventArgs e)
@@ -1631,6 +1667,170 @@ namespace OpenBirdsOperation
             }
         }
 
+        private string GetSafeSavingRootPath()
+        {
+            try
+            {
+                string cfg = null;
+                try { cfg = Properties.Settings.Default.savingPath; } catch { }
+                if (!string.IsNullOrWhiteSpace(cfg) && !cfg.StartsWith(".."))
+                {
+                    string p = cfg.Replace('\\', Path.DirectorySeparatorChar);
+                    if (!Directory.Exists(p)) Directory.CreateDirectory(p);
+                    return p;
+                }
+            }
+            catch { }
+            return ResolveStorageDir("LOG_DETAILS");
+        }
+
+        private string GetOrCreateAutoSaveSessionFolder()
+        {
+            if (string.IsNullOrEmpty(autoSaveSessionFolder))
+            {
+                string baseDir = ResolveStorageDir("EXCEL_EXPORTS");
+                autoSaveSessionFolder = Path.Combine(baseDir, "GS_Session_" + dtAppStart.ToString("yyyyMMdd_HHmmss"));
+            }
+            if (!Directory.Exists(autoSaveSessionFolder))
+            {
+                Directory.CreateDirectory(autoSaveSessionFolder);
+            }
+            return autoSaveSessionFolder;
+        }
+
+        private void MarkExcelDirtyAndRefreshCounter()
+        {
+            autoSaveDirty = true;
+            if (this.IsDisposed || !this.IsHandleCreated) return;
+            if (this.InvokeRequired)
+            {
+                try { this.BeginInvoke(new MethodInvoker(RefreshRxCounterLabel)); } catch { }
+            }
+            else
+            {
+                RefreshRxCounterLabel();
+            }
+        }
+
+        private void RefreshRxCounterLabel()
+        {
+            try
+            {
+                sessionExcelLogger.GetCounts(out int axOk, out int axFail, out int cwCnt, out int hkCnt, out int camCnt, out int adcsCnt, out int epdmCnt, out int lostTot);
+                int totalAx = axOk + axFail;
+                if (totalAx > 0 || cwCnt > 0)
+                {
+                    receivedPacketsLabel.Text = $"AX.25: {axOk} (Fail:{axFail}) | CW: {cwCnt} | Lost: {lostTot}";
+                }
+                else
+                {
+                    receivedPacketsLabel.Text = $"AX.25: 0 | CW: 0 | Lines: {receivedPacketNumber}";
+                }
+                if (SaveReceiveDataButton != null && (totalAx > 0 || cwCnt > 0 || receivedPacketNumber > 0))
+                {
+                    SaveReceiveDataButton.Enabled = true;
+                }
+            }
+            catch { }
+        }
+
+        private void AutoSaveExcelTimer_Tick(object sender, EventArgs e)
+        {
+            if (chkAutoSaveExcel == null || !chkAutoSaveExcel.Checked) return;
+            if (!autoSaveDirty || autoSaveInProgress || !sessionExcelLogger.HasAnyData()) return;
+
+            autoSaveDirty = false;
+            autoSaveInProgress = true;
+            string folder = GetOrCreateAutoSaveSessionFolder();
+            string consoleText = "";
+            try { consoleText = RxDataTextBox != null ? RxDataTextBox.Text : ""; } catch { }
+
+            Task.Run(() =>
+            {
+                try
+                {
+                    sessionExcelLogger.ExportAllToFolder(folder, consoleText);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[AUTO-EXCEL] Error: " + ex.Message);
+                }
+                finally
+                {
+                    autoSaveInProgress = false;
+                }
+            });
+        }
+
+        private void btnSaveAllExcel_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                string defaultBase = ResolveStorageDir("EXCEL_EXPORTS");
+                string chosenParent = defaultBase;
+
+                using (var fbd = new FolderBrowserDialog())
+                {
+                    fbd.Description = "Select folder where ONE session folder with ALL separate Excel (.xlsx) files will be saved";
+                    fbd.SelectedPath = defaultBase;
+                    fbd.ShowNewFolderButton = true;
+                    if (fbd.ShowDialog(this) != DialogResult.OK)
+                    {
+                        return;
+                    }
+                    if (!string.IsNullOrWhiteSpace(fbd.SelectedPath))
+                    {
+                        chosenParent = fbd.SelectedPath;
+                    }
+                }
+
+                string folderName = "GS_Excel_" + DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
+                string exportDir = Path.Combine(chosenParent, folderName);
+                string rawConsole = RxDataTextBox != null ? RxDataTextBox.Text : "";
+
+                ExportFolderResult res = sessionExcelLogger.ExportAllToFolder(exportDir, rawConsole);
+
+                var sb = new StringBuilder();
+                sb.AppendLine("All received data saved into ONE folder as separate Excel (.xlsx) files:");
+                sb.AppendLine();
+                sb.AppendLine(res.FolderPath);
+                sb.AppendLine();
+                sb.AppendLine("Summary:");
+                sb.AppendLine($"  • Raw G3RUH AX.25 Frames : {res.RawAx25Count} (CRC Fail: {res.RawAx25CrcFailCount})");
+                sb.AppendLine($"  • CW Beacons             : {res.CwCount}");
+                sb.AppendLine($"  • HK Telemetry Packets   : {res.HkCount}");
+                sb.AppendLine($"  • Camera Chunks          : {res.CameraChunkCount}");
+                sb.AppendLine($"  • ADCS Packets / Samples : {res.AdcsPacketCount} / {res.AdcsSampleCount}");
+                sb.AppendLine($"  • EPDM Packets / Samples : {res.EpdmPacketCount} / {res.EpdmSampleCount}");
+                sb.AppendLine($"  • Total Detected Loss    : {res.TotalDetectedLoss}");
+                sb.AppendLine();
+                sb.AppendLine("Files created:");
+                foreach (var f in res.CreatedFiles)
+                {
+                    sb.AppendLine("  - " + Path.GetFileName(f));
+                }
+                sb.AppendLine();
+                sb.AppendLine("Open folder now?");
+
+                DialogResult dr = MessageBox.Show(sb.ToString(), "Excel Export Complete", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (dr == DialogResult.Yes)
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo { FileName = res.FolderPath, UseShellExecute = true });
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine("Could not open export folder: " + ex.Message);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Error saving Excel files:\n{ex.Message}", "Excel Export Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
         private delegate void AddRxDataDelegate(string data);
         private void AddRxData(string data)
         {
@@ -1638,84 +1838,78 @@ namespace OpenBirdsOperation
             this.RxDataTextBox.Focus();
             this.RxDataTextBox.AppendText(data);
             receivedPacketNumber += (data.Split('\n').Length - 1);
-            receivedPacketsLabel.Text = "Received packet(s) : " + receivedPacketNumber;
+            RefreshRxCounterLabel();
         }
 
 
         private void ClearRxDataButton_Click(object sender, EventArgs e)
         {
             receivedPacketNumber = 0;
-            receivedPacketsLabel.Text = "Received packet(s) : " + receivedPacketNumber;
             RxDataTextBox.Text = "";
+            RefreshRxCounterLabel();
         }
         private void SaveReceiveDataButton_Click(object sender, EventArgs e)
         {
-
-            savingRootPath = Properties.Settings.Default.savingPath;
-
-            string rawRxData = RxDataTextBox.Text;
-
-            DateTime dt = DateTime.UtcNow;
-            string time = dt.ToString("yyyyMMdd_HHmmss");
-            string folderPath = System.IO.Path.Combine(savingRootPath, dtAppStart.ToString("yyyyMMdd"));
-            string fileName;
-            string absolutePath;
-
-            if (!Directory.Exists(folderPath))
+            try
             {
-                Directory.CreateDirectory(folderPath);
-            }
+                savingRootPath = GetSafeSavingRootPath();
+                string rawRxData = RxDataTextBox.Text;
 
-            fileName = time + "_LOG_raw.txt";
-            absolutePath = System.IO.Path.Combine(folderPath, fileName);
-            StreamWriter sw = new StreamWriter(absolutePath, false, Encoding.ASCII);
-            sw.Write(rawRxData);
-            sw.Close();
+                DateTime dt = DateTime.UtcNow;
+                string time = dt.ToString("yyyyMMdd_HHmmss");
+                string folderPath = System.IO.Path.Combine(savingRootPath, time + "_GS_Session");
 
-            string[] rxDataRemovedComments = rawRxData.Split('#');
-            string[] rxDataComments = new string[rxDataRemovedComments.Length];
-            for (int i = 0; i < rxDataRemovedComments.Length; i++)
-            {
-                rxDataComments[i] = rxDataRemovedComments[i].Split('\n')[0];
-                if (rxDataRemovedComments[i].Length > rxDataComments[i].Length)     //something contents are exist
+                if (!Directory.Exists(folderPath))
                 {
-                    rxDataRemovedComments[i] = rxDataRemovedComments[i].Substring(rxDataComments[i].Length + 1);
+                    Directory.CreateDirectory(folderPath);
                 }
-                else
-                {
-                    rxDataRemovedComments[i] = "";
-                }
-                //                System.Diagnostics.Trace.WriteLine("comment" + i + ":" + rxDataComments[i]);
-                //                System.Diagnostics.Trace.WriteLine("content" + i + ":" + rxDataRemovedComments[i]);
-                //                System.Diagnostics.Trace.WriteLine("");
-            }
-            //2021/06/13 remove the function for compiling the packets and detecting the missing packets.
-            ClearRxDataButton_Click(sender, e);
 
-            DialogResult dialog_result = MessageBox.Show($"File stored to : {absolutePath}\n Click 'OK' to preview LOGS",
-                       "Check the downloaded data",
-                       MessageBoxButtons.OK,
-                       MessageBoxIcon.Information);
+                string fileName = time + "_LOG_raw.txt";
+                string absolutePath = System.IO.Path.Combine(folderPath, fileName);
+                File.WriteAllText(absolutePath, rawRxData, Encoding.UTF8);
 
-            if (dialog_result == DialogResult.OK)
-            {
-                try
+                ExportFolderResult res = sessionExcelLogger.ExportAllToFolder(folderPath, rawRxData);
+
+                ClearRxDataButton_Click(sender, e);
+                sessionExcelLogger.ResetSession();
+                autoSaveSessionFolder = null;
+                autoSaveDirty = false;
+                RefreshRxCounterLabel();
+
+                DialogResult dialog_result = MessageBox.Show(
+                    $"Saved ALL separate Excel files + raw log to ONE folder:\n{folderPath}\n\n" +
+                    $"AX.25: {res.RawAx25Count} (CRC Fail: {res.RawAx25CrcFailCount}) | CW: {res.CwCount} | HK: {res.HkCount} | " +
+                    $"CAM: {res.CameraChunkCount} | ADCS: {res.AdcsSampleCount} | EPDM: {res.EpdmSampleCount}\n" +
+                    $"Total Detected Packet Loss: {res.TotalDetectedLoss}\n\n" +
+                    "Click 'OK' to open the folder.",
+                    "Session Saved & Cleared",
+                    MessageBoxButtons.OKCancel,
+                    MessageBoxIcon.Information);
+
+                if (dialog_result == DialogResult.OK)
                 {
-                    Process.Start(new ProcessStartInfo
+                    try
                     {
-                        FileName = absolutePath,
-                        UseShellExecute = true
-                    });
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = folderPath,
+                            UseShellExecute = true
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show($"Error opening folder: \n {ex.Message}",
+                            "Folder Error!",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning
+                        );
+                        Console.WriteLine($"Error opening folder: {ex.Message}");
+                    }
                 }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"Error opening file: \n {ex.Message}",
-                        "File Error!",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Warning
-                    );
-                    Console.WriteLine($"Error opening file: {ex.Message}");
-                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Error saving session data:\n{ex.Message}", "Save Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -2437,6 +2631,7 @@ namespace OpenBirdsOperation
         private void RecordPingSent()
         {
             pingSentCount++;
+            sessionExcelLogger.RecordLinkEvent("PING_TX", $"Ping #{pingSentCount} sent (53 01 1D D1 F5 ...)");
             UpdatePongHeader("WAITING", Color.FromArgb(180, 83, 9));
         }
 
@@ -2506,6 +2701,19 @@ namespace OpenBirdsOperation
         {
             if (string.IsNullOrWhiteSpace(rawLine)) return;
             string line = rawLine.Trim();
+
+            try
+            {
+                sessionExcelLogger.ProcessIncomingLine(line);
+                if (line.Contains("\"CWRX\"") || line.Contains("[CW DECODED]") ||
+                    line.Contains("[CW TLM-") || line.Contains("\"type\":\"HK\"") ||
+                    line.Contains("\"type\":\"CAMERA\"") || line.Contains("[FLASH-HEX]") ||
+                    line.Contains("DECODE FAILED"))
+                {
+                    MarkExcelDirtyAndRefreshCounter();
+                }
+            }
+            catch { }
 
             bool isTxEcho = line.StartsWith(">>>", StringComparison.Ordinal) ||
                             line.IndexOf("[PLUTO TX]", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -2638,6 +2846,19 @@ namespace OpenBirdsOperation
                     if (inputDialogADCS != null && !inputDialogADCS.IsDisposed)
                     {
                         inputDialogADCS.AppendLiveAdcsLine(line);
+                    }
+                }
+            }
+            else if (isFlashHexLine && (lastFlashAddr >= 0x04800000UL && lastFlashAddr < 0x06800000UL))
+            {
+                // CAM_RGB / CAM_NIR flash download — do not pollute HK history
+                if (!IsNullOrBlankPayloadHex(line))
+                {
+                    camHistoryLines.Add(line);
+                    if (camHistoryLines.Count > 1000) camHistoryLines.RemoveAt(0);
+                    if (inputDialogCamera != null && !inputDialogCamera.IsDisposed)
+                    {
+                        inputDialogCamera.AppendLiveCameraLine(line);
                     }
                 }
             }
@@ -2835,6 +3056,13 @@ namespace OpenBirdsOperation
 
                 if (TncPortConnected)
                 {
+                    if (plutoSdrConnected && plutoSdrLink != null)
+                    {
+                        plutoSdrLink.Disconnect();
+                        plutoSdrLink.Connect();
+                        return;
+                    }
+
                     TncPort.Close();
                     TncPortConnected = false;
                     TransmitButton.Enabled = false;

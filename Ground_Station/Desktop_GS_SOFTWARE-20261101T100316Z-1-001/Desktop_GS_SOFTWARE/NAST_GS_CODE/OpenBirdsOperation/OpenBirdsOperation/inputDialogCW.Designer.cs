@@ -450,7 +450,7 @@ namespace OpenBirdsOperation
             this.btnExport.Name = "btnExport";
             this.btnExport.Size = new System.Drawing.Size(120, 35);
             this.btnExport.TabIndex = 6;
-            this.btnExport.Text = "Export to File";
+            this.btnExport.Text = "Save Excel";
             this.btnExport.UseVisualStyleBackColor = true;
             this.btnExport.Click += new System.EventHandler(this.btnExport_Click);
             // 

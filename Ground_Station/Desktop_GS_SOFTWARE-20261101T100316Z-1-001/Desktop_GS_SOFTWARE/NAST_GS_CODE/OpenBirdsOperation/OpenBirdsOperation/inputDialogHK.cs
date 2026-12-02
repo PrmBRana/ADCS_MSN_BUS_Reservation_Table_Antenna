@@ -251,11 +251,7 @@ namespace OpenBirdsOperation
                     return;
                 }
 
-                savingHKRootPath = "../Storage/HK_DETAILS";
-                if (!Directory.Exists(savingHKRootPath))
-                {
-                    Directory.CreateDirectory(savingHKRootPath);
-                }
+                savingHKRootPath = operationMain.ResolveStorageDir("HK_DETAILS");
 
                 DateTime dt = DateTime.UtcNow;
                 string time = dt.ToString("yyyyMMdd_HHmmss");
@@ -462,129 +458,65 @@ namespace OpenBirdsOperation
         {
             ExcelPackage.LicenseContext = OfficeOpenXml.LicenseContext.NonCommercial;
 
-            using (var package = new ExcelPackage(new FileInfo(absolutePath)))
+            var records = new List<HkTelemetryRecord>();
+            DateTime now = DateTime.UtcNow;
+            uint? prevSeq = null;
+            for (int i = 0; i < packets.Count; i++)
             {
-                var ws = package.Workbook.Worksheets.Add("Extracted_Data");
-                var wsRaw = package.Workbook.Worksheets.Add("HK_Backend");
-
-                // Headers
-                string[] headers = new string[] {
-                    "SN", "Timestamp UTC", "Seq #", "Pkt Time (ms)", "Total Sent",
-                    "Bat Voltage (V)", "Solar Voltage (V)", "Bus Voltage (V)",
-                    "SP5 (V)", "SP4 (V)", "SP3 (V)", "SP1 (V)", "SP2 (V)",
-                    "Antenna Temp (°C)", "Battery Temp (°C)", "BPB Temp (°C)",
-                    "Unreg Current (A)", "3V3 Current (A)", "5V Current (A)", "Battery Current (A)",
-                    "SP1 Current (A)", "Bus Current (A)", "Flag1", "Flag2",
-                    "Gyro X (c-dps)", "Gyro Y (c-dps)", "Gyro Z (c-dps)",
-                    "Mag X (uT)", "Mag Y (uT)", "Mag Z (uT)",
-                    "Footer1 (AA55)", "Footer2 (BB66)", "EndFooter (AACC)", "CRC-16",
-                    "Raw Hex"
-                };
-
-                for (int col = 0; col < headers.Length; col++)
+                var p = packets[i];
+                uint? expected = prevSeq.HasValue ? (uint?)(prevSeq.Value + 1) : null;
+                int lostBefore = 0;
+                string lossStatus = "OK";
+                if (prevSeq.HasValue)
                 {
-                    ws.Cells[1, col + 1].Value = headers[col];
-                    ws.Cells[1, col + 1].Style.Font.Bold = true;
-                    ws.Cells[1, col + 1].Style.Fill.PatternType = ExcelFillStyle.Solid;
-                    ws.Cells[1, col + 1].Style.Fill.BackgroundColor.SetColor(System.Drawing.Color.LightSteelBlue);
-                    ws.Cells[1, col + 1].Style.HorizontalAlignment = ExcelHorizontalAlignment.Center;
-                }
-
-                // Raw sheet headers
-                wsRaw.Cells[1, 1].Value = "SN";
-                wsRaw.Cells[1, 2].Value = "Seq #";
-                wsRaw.Cells[1, 3].Value = "Raw Data (128 Bytes)";
-                wsRaw.Row(1).Style.Font.Bold = true;
-
-                int row = 2;
-                foreach (var p in packets)
-                {
-                    ws.Cells[row, 1].Value = row - 1;
-                    ws.Cells[row, 2].Value = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss");
-                    ws.Cells[row, 3].Value = p.Seq;
-                    ws.Cells[row, 4].Value = p.TimestampMs;
-                    ws.Cells[row, 5].Value = p.TotalSent;
-
-                    // Voltages
-                    ws.Cells[row, 6].Value = p.BatV;
-                    ws.Cells[row, 7].Value = p.SolV;
-                    ws.Cells[row, 8].Value = p.BusV;
-                    ws.Cells[row, 9].Value = p.SP5V;
-                    ws.Cells[row, 10].Value = p.SP4V;
-                    ws.Cells[row, 11].Value = p.SP3V;
-                    ws.Cells[row, 12].Value = p.SP1V;
-                    ws.Cells[row, 13].Value = p.SP2V;
-
-                    // Temps
-                    ws.Cells[row, 14].Value = p.AntT;
-                    ws.Cells[row, 15].Value = p.BatT;
-                    ws.Cells[row, 16].Value = p.BPBT;
-
-                    // Currents
-                    ws.Cells[row, 17].Value = p.UnregI;
-                    ws.Cells[row, 18].Value = p.I3V3;
-                    ws.Cells[row, 19].Value = p.I5V;
-                    ws.Cells[row, 20].Value = p.BatI;
-                    ws.Cells[row, 21].Value = p.SP1I;
-                    ws.Cells[row, 22].Value = p.BusI;
-
-                    // Flags
-                    ws.Cells[row, 23].Value = p.Flag1;
-                    ws.Cells[row, 24].Value = p.Flag2;
-
-                    // IMU
-                    ws.Cells[row, 25].Value = p.GyroX;
-                    ws.Cells[row, 26].Value = p.GyroY;
-                    ws.Cells[row, 27].Value = p.GyroZ;
-                    ws.Cells[row, 28].Value = p.MagX;
-                    ws.Cells[row, 29].Value = p.MagY;
-                    ws.Cells[row, 30].Value = p.MagZ;
-
-                    // Footers
-                    ws.Cells[row, 31].Value = p.Footer1Ok ? "OK (0xAA55)" : $"MISMATCH (0x{p.Footer1:X4})";
-                    ws.Cells[row, 32].Value = p.Footer2Ok ? "OK (0xBB66)" : $"MISMATCH (0x{p.Footer2:X4})";
-                    ws.Cells[row, 33].Value = p.EndFooterOk ? "OK (0xAACC)" : $"MISMATCH (0x{p.EndFooter:X4})";
-                    ws.Cells[row, 34].Value = $"0x{p.CRC16:X4}";
-
-                    // Raw
-                    ws.Cells[row, 35].Value = p.RawHex;
-
-                    // Raw Sheet
-                    wsRaw.Cells[row, 1].Value = row - 1;
-                    wsRaw.Cells[row, 2].Value = p.Seq;
-                    wsRaw.Cells[row, 3].Value = p.RawHex;
-
-                    row++;
-                }
-
-                ws.Cells[ws.Dimension.Address].AutoFitColumns();
-                wsRaw.Cells[wsRaw.Dimension.Address].AutoFitColumns();
-                insert_border_to_excel(ws);
-                insert_border_to_excel(wsRaw);
-
-                package.Save();
-
-                DialogResult dr = MessageBox.Show(
-                    $"Housekeeping Telemetry saved successfully to:\n{absolutePath}\n\nClick 'OK' to open Excel preview.",
-                    "Save Complete",
-                    MessageBoxButtons.OKCancel,
-                    MessageBoxIcon.Information
-                );
-
-                if (dr == DialogResult.OK)
-                {
-                    try
+                    if (p.Seq == prevSeq.Value) lossStatus = "DUPLICATE";
+                    else if (p.Seq > prevSeq.Value + 1 && (p.Seq - prevSeq.Value - 1) < 100000)
                     {
-                        Process.Start(new ProcessStartInfo
-                        {
-                            FileName = absolutePath,
-                            UseShellExecute = true
-                        });
+                        lostBefore = (int)(p.Seq - prevSeq.Value - 1);
+                        lossStatus = $"LOST {lostBefore} PKT(S)";
                     }
-                    catch (Exception ex)
+                    else if (p.Seq < prevSeq.Value) lossStatus = "OUT_OF_ORDER";
+                }
+                prevSeq = p.Seq;
+                records.Add(new HkTelemetryRecord
+                {
+                    Index = i + 1,
+                    TimestampUtc = now,
+                    ElapsedSec = i,
+                    Packet = p,
+                    ExpectedSeq = expected,
+                    LostBefore = lostBefore,
+                    LossStatus = lossStatus
+                });
+            }
+
+            var lossStats = GsExcelLogger.ComputeHkLossStats(records);
+            GsExcelLogger.WriteHkExcel(absolutePath, records, lossStats);
+
+            DialogResult dr = MessageBox.Show(
+                $"Housekeeping Telemetry saved successfully to:\n{absolutePath}\n\n" +
+                $"Packets Received: {lossStats.ReceivedTotal} (Unique Seq: {lossStats.UniqueReceived})\n" +
+                $"Lost Packets: {lossStats.MissingCount} ({lossStats.LossPercent:F2}%)\n" +
+                $"Missing Seq #: {lossStats.MissingList}\n\n" +
+                "Click 'OK' to open Excel preview.",
+                "Save Complete",
+                MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Information
+            );
+
+            if (dr == DialogResult.OK)
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo
                     {
-                        MessageBox.Show($"Could not open file automatically: {ex.Message}");
-                    }
+                        FileName = absolutePath,
+                        UseShellExecute = true
+                    });
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show($"Could not open file automatically: {ex.Message}");
                 }
             }
         }

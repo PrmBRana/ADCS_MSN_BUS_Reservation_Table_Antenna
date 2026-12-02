@@ -44,6 +44,8 @@ namespace OpenBirdsOperation
             this.RadioMode = new System.Windows.Forms.GroupBox();
             this.FmdRadioButton = new System.Windows.Forms.RadioButton();
             this.SaveReceiveDataButton = new System.Windows.Forms.Button();
+            this.btnSaveAllExcel = new System.Windows.Forms.Button();
+            this.chkAutoSaveExcel = new System.Windows.Forms.CheckBox();
             this.pictureBox1 = new System.Windows.Forms.PictureBox();
             this.TncBaudComboBox = new System.Windows.Forms.ComboBox();
             this.RadioBaudComboBox = new System.Windows.Forms.ComboBox();
@@ -343,15 +345,47 @@ namespace OpenBirdsOperation
             // 
             this.SaveReceiveDataButton.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Right)));
             this.SaveReceiveDataButton.Cursor = System.Windows.Forms.Cursors.Default;
-            this.SaveReceiveDataButton.Font = new System.Drawing.Font("MS UI Gothic", 20F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
-            this.SaveReceiveDataButton.Location = new System.Drawing.Point(514, 500);
+            this.SaveReceiveDataButton.Font = new System.Drawing.Font("MS UI Gothic", 13F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
+            this.SaveReceiveDataButton.Location = new System.Drawing.Point(552, 500);
             this.SaveReceiveDataButton.Margin = new System.Windows.Forms.Padding(2);
             this.SaveReceiveDataButton.Name = "SaveReceiveDataButton";
-            this.SaveReceiveDataButton.Size = new System.Drawing.Size(228, 48);
+            this.SaveReceiveDataButton.Size = new System.Drawing.Size(190, 48);
             this.SaveReceiveDataButton.TabIndex = 15;
-            this.SaveReceiveDataButton.Text = "Save and Clear";
+            this.SaveReceiveDataButton.Text = "Save All & Clear";
             this.SaveReceiveDataButton.UseVisualStyleBackColor = true;
             this.SaveReceiveDataButton.Click += new System.EventHandler(this.SaveReceiveDataButton_Click);
+            // 
+            // btnSaveAllExcel
+            // 
+            this.btnSaveAllExcel.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Right)));
+            this.btnSaveAllExcel.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(21)))), ((int)(((byte)(128)))), ((int)(((byte)(61)))));
+            this.btnSaveAllExcel.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnSaveAllExcel.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
+            this.btnSaveAllExcel.Font = new System.Drawing.Font("MS UI Gothic", 12F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
+            this.btnSaveAllExcel.ForeColor = System.Drawing.Color.White;
+            this.btnSaveAllExcel.Location = new System.Drawing.Point(364, 500);
+            this.btnSaveAllExcel.Margin = new System.Windows.Forms.Padding(2);
+            this.btnSaveAllExcel.Name = "btnSaveAllExcel";
+            this.btnSaveAllExcel.Size = new System.Drawing.Size(182, 48);
+            this.btnSaveAllExcel.TabIndex = 55;
+            this.btnSaveAllExcel.Text = "Save All Excel";
+            this.btnSaveAllExcel.UseVisualStyleBackColor = false;
+            this.btnSaveAllExcel.Click += new System.EventHandler(this.btnSaveAllExcel_Click);
+            // 
+            // chkAutoSaveExcel
+            // 
+            this.chkAutoSaveExcel.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left)));
+            this.chkAutoSaveExcel.AutoSize = true;
+            this.chkAutoSaveExcel.Checked = true;
+            this.chkAutoSaveExcel.CheckState = System.Windows.Forms.CheckState.Checked;
+            this.chkAutoSaveExcel.Font = new System.Drawing.Font("Microsoft Sans Serif", 8.5F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.chkAutoSaveExcel.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(21)))), ((int)(((byte)(128)))), ((int)(((byte)(61)))));
+            this.chkAutoSaveExcel.Location = new System.Drawing.Point(13, 531);
+            this.chkAutoSaveExcel.Name = "chkAutoSaveExcel";
+            this.chkAutoSaveExcel.Size = new System.Drawing.Size(210, 18);
+            this.chkAutoSaveExcel.TabIndex = 56;
+            this.chkAutoSaveExcel.Text = "Auto-Save Excel Folder on RX";
+            this.chkAutoSaveExcel.UseVisualStyleBackColor = true;
             // 
             // pictureBox1
             // 
@@ -615,13 +649,13 @@ namespace OpenBirdsOperation
             // 
             this.receivedPacketsLabel.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left)));
             this.receivedPacketsLabel.AutoSize = true;
-            this.receivedPacketsLabel.Font = new System.Drawing.Font("MS UI Gothic", 18F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
-            this.receivedPacketsLabel.Location = new System.Drawing.Point(19, 514);
+            this.receivedPacketsLabel.Font = new System.Drawing.Font("MS UI Gothic", 11.5F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
+            this.receivedPacketsLabel.Location = new System.Drawing.Point(11, 504);
             this.receivedPacketsLabel.Margin = new System.Windows.Forms.Padding(2, 0, 2, 0);
             this.receivedPacketsLabel.Name = "receivedPacketsLabel";
-            this.receivedPacketsLabel.Size = new System.Drawing.Size(230, 24);
+            this.receivedPacketsLabel.Size = new System.Drawing.Size(250, 16);
             this.receivedPacketsLabel.TabIndex = 41;
-            this.receivedPacketsLabel.Text = "Received packet(s) : 0";
+            this.receivedPacketsLabel.Text = "AX.25: 0 | CW: 0 | Lost: 0";
             // 
             // mainTabControl
             // 
@@ -659,6 +693,8 @@ namespace OpenBirdsOperation
             this.tabPage1.Controls.Add(this.buttonPulus5kHz);
             this.tabPage1.Controls.Add(this.ReceiveLabel);
             this.tabPage1.Controls.Add(this.SaveReceiveDataButton);
+            this.tabPage1.Controls.Add(this.btnSaveAllExcel);
+            this.tabPage1.Controls.Add(this.chkAutoSaveExcel);
             this.tabPage1.Controls.Add(this.buttonMinus500Hz);
             this.tabPage1.Controls.Add(this.buttonMinus1kHz);
             this.tabPage1.Controls.Add(this.panelCwLive);
@@ -796,11 +832,11 @@ namespace OpenBirdsOperation
             // 
             this.btn_clear.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Right)));
             this.btn_clear.Cursor = System.Windows.Forms.Cursors.Default;
-            this.btn_clear.Font = new System.Drawing.Font("MS UI Gothic", 20F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
-            this.btn_clear.Location = new System.Drawing.Point(338, 500);
+            this.btn_clear.Font = new System.Drawing.Font("MS UI Gothic", 14F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
+            this.btn_clear.Location = new System.Drawing.Point(280, 500);
             this.btn_clear.Margin = new System.Windows.Forms.Padding(2);
             this.btn_clear.Name = "btn_clear";
-            this.btn_clear.Size = new System.Drawing.Size(90, 48);
+            this.btn_clear.Size = new System.Drawing.Size(78, 48);
             this.btn_clear.TabIndex = 44;
             this.btn_clear.Text = "Clear";
             this.btn_clear.UseVisualStyleBackColor = true;
@@ -1758,6 +1794,8 @@ namespace OpenBirdsOperation
         private System.Windows.Forms.GroupBox RadioMode;
         private System.Windows.Forms.RadioButton FmdRadioButton;
         private System.Windows.Forms.Button SaveReceiveDataButton;
+        private System.Windows.Forms.Button btnSaveAllExcel;
+        private System.Windows.Forms.CheckBox chkAutoSaveExcel;
         private System.Windows.Forms.PictureBox pictureBox1;
         private System.Windows.Forms.ComboBox TncBaudComboBox;
         private System.Windows.Forms.ComboBox RadioBaudComboBox;

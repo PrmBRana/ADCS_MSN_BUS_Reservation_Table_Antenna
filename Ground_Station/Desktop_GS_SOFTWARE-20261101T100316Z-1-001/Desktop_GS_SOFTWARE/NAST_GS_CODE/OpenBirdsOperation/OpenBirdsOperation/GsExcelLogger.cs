@@ -1,0 +1,2311 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using OfficeOpenXml;
+using OfficeOpenXml.Style;
+
+namespace OpenBirdsOperation
+{
+    public class RawAx25FrameRecord
+    {
+        public int FrameIndex { get; set; }
+        public DateTime TimestampUtc { get; set; }
+        public double ElapsedSec { get; set; }
+        public string SourceLink { get; set; }
+        public string DestCall { get; set; }
+        public int DestSsid { get; set; }
+        public string SrcCall { get; set; }
+        public int SrcSsid { get; set; }
+        public byte Control { get; set; }
+        public byte Pid { get; set; }
+        public ushort FcsRx { get; set; }
+        public ushort FcsCalc { get; set; }
+        public bool CrcOk { get; set; }
+        public int? RssiDbm { get; set; }
+        public int? SnrDb { get; set; }
+        public string Category { get; set; }
+        public string StreamName { get; set; }
+        public int? PktNum { get; set; }
+        public int? TotalPkts { get; set; }
+        public ulong? FlashAddr { get; set; }
+        public int SeqGapLost { get; set; }
+        public int FullFrameLen { get; set; }
+        public int PayloadLen { get; set; }
+        public string FullAx25Hex { get; set; }
+        public string PayloadHex { get; set; }
+        public string PayloadText { get; set; }
+        public byte[] PayloadBytes { get; set; }
+    }
+
+    public class CwBeaconRecord
+    {
+        public int Index { get; set; }
+        public DateTime TimestampUtc { get; set; }
+        public double ElapsedSec { get; set; }
+        public double? IntervalSec { get; set; }
+        public int? RssiDbm { get; set; }
+        public string CwType { get; set; }
+        public bool CallsignOk { get; set; }
+        public bool CompleteOk { get; set; }
+        public double? BatV { get; set; }
+        public double? SolV { get; set; }
+        public double? AntT { get; set; }
+        public double? BatT { get; set; }
+        public double? BpbT { get; set; }
+        public double? I3V3 { get; set; }
+        public double? SolI { get; set; }
+        public double? BatI { get; set; }
+        public int? Flag1 { get; set; }
+        public int? Flag2 { get; set; }
+        public string RawText { get; set; }
+    }
+
+    public class HkTelemetryRecord
+    {
+        public int Index { get; set; }
+        public DateTime TimestampUtc { get; set; }
+        public double ElapsedSec { get; set; }
+        public int? RssiDbm { get; set; }
+        public HKDecodedPacket Packet { get; set; }
+        public uint? ExpectedSeq { get; set; }
+        public int LostBefore { get; set; }
+        public string LossStatus { get; set; }
+    }
+
+    public class CameraChunkRecord
+    {
+        public int Index { get; set; }
+        public DateTime TimestampUtc { get; set; }
+        public double ElapsedSec { get; set; }
+        public int? RssiDbm { get; set; }
+        public int PktNum { get; set; }
+        public int TotalPkts { get; set; }
+        public uint Offset { get; set; }
+        public int DataLen { get; set; }
+        public byte Status { get; set; }
+        public bool HasSoi { get; set; }
+        public bool HasEoi { get; set; }
+        public int LostBefore { get; set; }
+        public string LossStatus { get; set; }
+        public string RawHex { get; set; }
+        public byte[] RawBytes { get; set; }
+    }
+
+    public class FlashChunkRecord
+    {
+        public int Index { get; set; }
+        public DateTime TimestampUtc { get; set; }
+        public double ElapsedSec { get; set; }
+        public int? RssiDbm { get; set; }
+        public string Mission { get; set; }
+        public int PktNum { get; set; }
+        public int TotalPkts { get; set; }
+        public ulong FlashAddr { get; set; }
+        public int DataLen { get; set; }
+        public byte Status { get; set; }
+        public int LostBefore { get; set; }
+        public string LossStatus { get; set; }
+        public string RawHex { get; set; }
+        public byte[] RawBytes { get; set; }
+    }
+
+    public class AdcsSampleRecord
+    {
+        public int SampleIndex { get; set; }
+        public DateTime TimestampUtc { get; set; }
+        public double ElapsedSec { get; set; }
+        public ushort Seq { get; set; }
+        public int SeqGapLost { get; set; }
+        public double GyroX { get; set; }
+        public double GyroY { get; set; }
+        public double GyroZ { get; set; }
+        public double GyroTemp { get; set; }
+        public double MagX { get; set; }
+        public double MagY { get; set; }
+        public double MagZ { get; set; }
+        public double MagB { get; set; }
+        public string RawHex { get; set; }
+    }
+
+    public class EpdmSampleRecord
+    {
+        public int FrameNum { get; set; }
+        public DateTime TimestampUtc { get; set; }
+        public double ElapsedSec { get; set; }
+        public double S1X { get; set; }
+        public double S1Y { get; set; }
+        public double S1Z { get; set; }
+        public double S1B { get; set; }
+        public double S2X { get; set; }
+        public double S2Y { get; set; }
+        public double S2Z { get; set; }
+        public double S2B { get; set; }
+        public double S3X { get; set; }
+        public double S3Y { get; set; }
+        public double S3Z { get; set; }
+        public double S3B { get; set; }
+        public double S4X { get; set; }
+        public double S4Y { get; set; }
+        public double S4Z { get; set; }
+        public double S4B { get; set; }
+        public string RawHex { get; set; }
+    }
+
+    public class LinkEventRecord
+    {
+        public int Index { get; set; }
+        public DateTime TimestampUtc { get; set; }
+        public double ElapsedSec { get; set; }
+        public string EventType { get; set; }
+        public int? RssiDbm { get; set; }
+        public string Details { get; set; }
+    }
+
+    public class PacketLossStats
+    {
+        public string StreamName { get; set; }
+        public int ReceivedTotal { get; set; }
+        public int UniqueReceived { get; set; }
+        public int Duplicates { get; set; }
+        public int ExpectedTotal { get; set; }
+        public int MissingCount { get; set; }
+        public double LossPercent { get; set; }
+        public string MissingList { get; set; }
+    }
+
+    public class ExportFolderResult
+    {
+        public string FolderPath { get; set; }
+        public List<string> CreatedFiles { get; set; } = new List<string>();
+        public int RawAx25Count { get; set; }
+        public int RawAx25CrcFailCount { get; set; }
+        public int CwCount { get; set; }
+        public int HkCount { get; set; }
+        public int CameraChunkCount { get; set; }
+        public int AdcsPacketCount { get; set; }
+        public int AdcsSampleCount { get; set; }
+        public int EpdmPacketCount { get; set; }
+        public int EpdmSampleCount { get; set; }
+        public int TotalDetectedLoss { get; set; }
+    }
+
+    /// <summary>
+    /// Centralized telemetry session store, packet-loss analyzer, and multi-file Excel exporter.
+    /// Records every received CW beacon, HK telemetry packet, Camera chunk, ADCS/EPDM packet & sample,
+    /// and FULL G3RUH/NRZ-I/HDLC/AX.25 decoded frame (CRC-OK and CRC-FAIL), and exports separate
+    /// analysis- and graph-ready Excel (.xlsx) workbooks into a single session folder.
+    /// </summary>
+    public class GsExcelLogger
+    {
+        private readonly object _sync = new object();
+        public DateTime SessionStartUtc { get; private set; } = DateTime.UtcNow;
+
+        private readonly List<RawAx25FrameRecord> _rawAx25 = new List<RawAx25FrameRecord>();
+        private readonly List<CwBeaconRecord> _cwBeacons = new List<CwBeaconRecord>();
+        private readonly List<string> _cwRawLog = new List<string>();
+        private readonly List<HkTelemetryRecord> _hkRecords = new List<HkTelemetryRecord>();
+        private readonly List<CameraChunkRecord> _camChunks = new List<CameraChunkRecord>();
+        private readonly List<FlashChunkRecord> _adcsPackets = new List<FlashChunkRecord>();
+        private readonly List<AdcsSampleRecord> _adcsSamples = new List<AdcsSampleRecord>();
+        private readonly List<FlashChunkRecord> _epdmPackets = new List<FlashChunkRecord>();
+        private readonly List<EpdmSampleRecord> _epdmSamples = new List<EpdmSampleRecord>();
+        private readonly List<FlashChunkRecord> _otherFlashPackets = new List<FlashChunkRecord>();
+        private readonly List<LinkEventRecord> _linkEvents = new List<LinkEventRecord>();
+
+        // Incremental binary stream decoders for ADCS & EPDM (independent of whether dialog is open)
+        private readonly StringBuilder _adcsHexStream = new StringBuilder();
+        private bool _adcsHdrFound = false;
+        private ushort? _lastAdcsSeq = null;
+
+        private readonly StringBuilder _epdmHexStream = new StringBuilder();
+        private bool _epdmHdrFound = false;
+
+        // Per-stream packet tracking
+        private readonly Dictionary<string, int> _lastStreamPkt = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private uint? _lastHkSeq = null;
+        private DateTime? _lastCwUtc = null;
+
+        // STM32WL55 UART parser context
+        private int? _uartLastRssi = null;
+        private int? _uartLastSnr = null;
+        private string _uartLastSrc = "9NS2S2";
+        private string _uartLastDest = "GROUND";
+        private FlashChunkRecord _pendingUartFlash = null;
+        private int? _lastCwRssi = null;
+        private string _lastCwText = "";
+        private DateTime _lastCwTextUtc = DateTime.MinValue;
+
+        // Dedup window when PlutoSdrLink fires both structured OnAx25FrameDecoded and text log
+        private bool _plutoDirectMode = false;
+
+        public void SetPlutoDirectMode(bool enabled)
+        {
+            lock (_sync)
+            {
+                _plutoDirectMode = enabled;
+            }
+        }
+
+        public void ResetSession()
+        {
+            lock (_sync)
+            {
+                SessionStartUtc = DateTime.UtcNow;
+                _rawAx25.Clear();
+                _cwBeacons.Clear();
+                _cwRawLog.Clear();
+                _hkRecords.Clear();
+                _camChunks.Clear();
+                _adcsPackets.Clear();
+                _adcsSamples.Clear();
+                _epdmPackets.Clear();
+                _epdmSamples.Clear();
+                _otherFlashPackets.Clear();
+                _linkEvents.Clear();
+                _adcsHexStream.Clear();
+                _adcsHdrFound = false;
+                _lastAdcsSeq = null;
+                _epdmHexStream.Clear();
+                _epdmHdrFound = false;
+                _lastStreamPkt.Clear();
+                _lastHkSeq = null;
+                _lastCwUtc = null;
+                _uartLastRssi = null;
+                _uartLastSnr = null;
+                _pendingUartFlash = null;
+                _lastCwRssi = null;
+                _lastCwText = "";
+                _lastCwTextUtc = DateTime.MinValue;
+            }
+        }
+
+        public void GetCounts(out int ax25Ok, out int ax25Fail, out int cwCount, out int hkCount, out int camCount, out int adcsPkts, out int epdmPkts, out int lostTotal)
+        {
+            lock (_sync)
+            {
+                ax25Ok = _rawAx25.Count(r => r.CrcOk);
+                ax25Fail = _rawAx25.Count(r => !r.CrcOk);
+                cwCount = _cwBeacons.Count;
+                hkCount = _hkRecords.Count;
+                camCount = _camChunks.Count;
+                adcsPkts = _adcsPackets.Count;
+                epdmPkts = _epdmPackets.Count;
+                lostTotal = ComputeTotalLossLocked();
+            }
+        }
+
+        public bool HasAnyData()
+        {
+            lock (_sync)
+            {
+                return _rawAx25.Count > 0 || _cwBeacons.Count > 0 || _hkRecords.Count > 0 ||
+                       _camChunks.Count > 0 || _adcsPackets.Count > 0 || _adcsSamples.Count > 0 ||
+                       _epdmPackets.Count > 0 || _epdmSamples.Count > 0 || _otherFlashPackets.Count > 0 ||
+                       _linkEvents.Count > 0;
+            }
+        }
+
+        public void RecordLinkEvent(string eventType, string details, int? rssiDbm = null)
+        {
+            lock (_sync)
+            {
+                DateTime now = DateTime.UtcNow;
+                _linkEvents.Add(new LinkEventRecord
+                {
+                    Index = _linkEvents.Count + 1,
+                    TimestampUtc = now,
+                    ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
+                    EventType = eventType ?? "EVENT",
+                    RssiDbm = rssiDbm,
+                    Details = details ?? ""
+                });
+            }
+        }
+
+        /// <summary>
+        /// Record a complete G3RUH/NRZ-I/HDLC/AX.25 decoded frame directly from PlutoSdrLink
+        /// (both CRC-OK and CRC-FAIL frames are captured for full packet-loss diagnostics).
+        /// </summary>
+        public void RecordPlutoAx25Frame(RawAx25FrameRecord rec)
+        {
+            if (rec == null) return;
+            lock (_sync)
+            {
+                DateTime now = rec.TimestampUtc == default(DateTime) ? DateTime.UtcNow : rec.TimestampUtc;
+                rec.TimestampUtc = now;
+                rec.ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3);
+                rec.FrameIndex = _rawAx25.Count + 1;
+
+                if (!rec.CrcOk)
+                {
+                    rec.Category = "CRC_ERROR";
+                    rec.StreamName = "CRC_ERROR";
+                    _rawAx25.Add(rec);
+                    _linkEvents.Add(new LinkEventRecord
+                    {
+                        Index = _linkEvents.Count + 1,
+                        TimestampUtc = now,
+                        ElapsedSec = rec.ElapsedSec,
+                        EventType = "CRC_FAIL",
+                        RssiDbm = rec.RssiDbm,
+                        Details = $"AX.25 CRC mismatch len={rec.FullFrameLen}B rx=0x{rec.FcsRx:X4} calc=0x{rec.FcsCalc:X4}"
+                    });
+                    return;
+                }
+
+                ClassifyAndDispatchPayloadLocked(rec);
+                _rawAx25.Add(rec);
+            }
+        }
+
+        private void ClassifyAndDispatchPayloadLocked(RawAx25FrameRecord rec)
+        {
+            byte[] pl = rec.PayloadBytes ?? new byte[0];
+            int plen = pl.Length;
+            rec.PayloadLen = plen;
+            if (string.IsNullOrEmpty(rec.PayloadHex) && plen > 0)
+            {
+                rec.PayloadHex = BytesToSpacedHex(pl, 0, plen);
+            }
+
+            if (plen >= 3 && pl[0] == 0xAC)
+            {
+                string status = pl[1] == 0x01 ? "ACK COMPLETED (0xAC 0x01)" : "ACK ACCEPTED (0xAC 0x00)";
+                rec.Category = "ACK";
+                rec.StreamName = "ACK";
+                rec.PayloadText = $"{status} Mission=0x{pl[2]:X2}";
+                AddLinkEventLocked(rec.TimestampUtc, "ACK", rec.PayloadText, rec.RssiDbm);
+                return;
+            }
+
+            if (plen >= 3 && pl[0] == 0xEE)
+            {
+                if (pl[1] != 0x00 && pl[1] != 0x01)
+                {
+                    rec.Category = "NACK";
+                    rec.StreamName = "NACK";
+                    rec.PayloadText = $"NACK (0xEE) err=0x{pl[1]:X2} mission=0x{pl[2]:X2}";
+                    AddLinkEventLocked(rec.TimestampUtc, "NACK", rec.PayloadText, rec.RssiDbm);
+                }
+                else
+                {
+                    rec.Category = "ACK";
+                    rec.StreamName = "ACK";
+                    rec.PayloadText = $"ACK COMPLETED (0xEE 0x{pl[1]:X2}) mission=0x{pl[2]:X2}";
+                    AddLinkEventLocked(rec.TimestampUtc, "ACK", rec.PayloadText, rec.RssiDbm);
+                }
+                return;
+            }
+
+            if (plen >= 3 && pl[0] == 0xFF)
+            {
+                rec.Category = "NACK";
+                rec.StreamName = "NACK";
+                rec.PayloadText = $"NACK (0xFF) err=0x{pl[1]:X2}";
+                AddLinkEventLocked(rec.TimestampUtc, "NACK", rec.PayloadText, rec.RssiDbm);
+                return;
+            }
+
+            // 128-byte Housekeeping packet
+            if (plen == 128 && ((pl[32] == 0x55 && pl[33] == 0xAA) || (pl[32] == 0xAA && pl[33] == 0x55)))
+            {
+                var hkPkt = inputDialogHK.DecodeSingleHKPayload(pl);
+                if (hkPkt != null)
+                {
+                    rec.Category = "HK";
+                    rec.StreamName = "HK";
+                    rec.PktNum = unchecked((int)hkPkt.Seq);
+                    int lost = RecordHkPacketLocked(hkPkt, rec.TimestampUtc, rec.RssiDbm);
+                    rec.SeqGapLost = lost;
+                    rec.PayloadText = $"HK Seq=#{hkPkt.Seq} Bat={hkPkt.BatV:F2}V Sol={hkPkt.SolV:F2}V Bus={hkPkt.BusV:F2}V BatT={hkPkt.BatT:F1}C";
+                    return;
+                }
+            }
+
+            // Camera (CA FE / FE CA) or Flash (DA DB / DB DA / F0 FD / FD F0) chunk
+            if (plen >= 14 && IsChunkMagic(pl[0], pl[1], out bool isCam))
+            {
+                const int hdrLen = 14;
+                int pktIdx = pl[2] | (pl[3] << 8);
+                int total = pl[4] | (pl[5] << 8);
+                uint offset = (uint)(pl[6] | (pl[7] << 8) | (pl[8] << 16) | (pl[9] << 24));
+                int dataLen = pl[10] | (pl[11] << 8);
+                byte status = pl[12];
+                int maxData = plen - hdrLen;
+                if (dataLen <= 0 || dataLen > maxData) dataLen = maxData;
+
+                byte[] chunkData = new byte[dataLen];
+                if (dataLen > 0) Buffer.BlockCopy(pl, hdrLen, chunkData, 0, dataLen);
+
+                int pktNum1 = pktIdx + 1;
+                rec.PktNum = pktNum1;
+                rec.TotalPkts = total;
+                rec.FlashAddr = offset;
+
+                if (isCam)
+                {
+                    rec.Category = "CAMERA";
+                    rec.StreamName = "CAMERA";
+                    int lost = RecordCameraChunkLocked(pktNum1, total, offset, dataLen, status, chunkData, rec.TimestampUtc, rec.RssiDbm);
+                    rec.SeqGapLost = lost;
+                    rec.PayloadText = $"CAMERA Pkt {pktNum1}/{total} off=0x{offset:X4} len={dataLen} status={status}";
+                }
+                else
+                {
+                    string mission = DetermineFlashMission(offset, chunkData);
+                    rec.Category = mission;
+                    rec.StreamName = mission;
+                    int lost = RecordFlashChunkLocked(mission, pktNum1, total, offset, dataLen, status, chunkData, rec.TimestampUtc, rec.RssiDbm);
+                    rec.SeqGapLost = lost;
+                    rec.PayloadText = $"{mission} Pkt {pktNum1}/{total} addr=0x{offset:X8} len={dataLen} status={status}";
+                }
+                return;
+            }
+
+            // ASCII / PONG / Beacon / Raw
+            string ascii = BytesToPrintableAscii(pl, 0, plen);
+            rec.PayloadText = ascii;
+            if (ascii.IndexOf("ALIVE", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                ascii.IndexOf("PONG", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                rec.Category = "PONG";
+                rec.StreamName = "PONG";
+                AddLinkEventLocked(rec.TimestampUtc, "PONG_RX", ascii.Trim(), rec.RssiDbm);
+            }
+            else if (plen >= 1 && (pl[0] == 0xB1 || pl[0] == 0xB2))
+            {
+                rec.Category = "BEACON";
+                rec.StreamName = pl[0] == 0xB1 ? "BEACON_T1" : "BEACON_T2";
+            }
+            else if (IsMostlyPrintable(pl))
+            {
+                rec.Category = "ASCII";
+                rec.StreamName = "ASCII";
+            }
+            else
+            {
+                rec.Category = "RAW";
+                rec.StreamName = "RAW";
+            }
+        }
+
+        private void AddLinkEventLocked(DateTime ts, string eventType, string details, int? rssi)
+        {
+            _linkEvents.Add(new LinkEventRecord
+            {
+                Index = _linkEvents.Count + 1,
+                TimestampUtc = ts,
+                ElapsedSec = Math.Round((ts - SessionStartUtc).TotalSeconds, 3),
+                EventType = eventType,
+                RssiDbm = rssi,
+                Details = details ?? ""
+            });
+        }
+
+        /// <summary>
+        /// Feed an incoming serial/text line (from STM32WL55 UART or PlutoSdrLink CW/text stream).
+        /// Always captures CW beacons; for AX.25/HK/CAM/FLASH packets, captures them when not already
+        /// captured directly via PlutoSdrLink.OnAx25FrameDecoded.
+        /// </summary>
+        public void ProcessIncomingLine(string rawLine)
+        {
+            if (string.IsNullOrWhiteSpace(rawLine)) return;
+            string line = rawLine.Trim();
+            DateTime now = DateTime.UtcNow;
+
+            lock (_sync)
+            {
+                // Always track RSSI from CW heartbeats/carriers & capture CW beacons
+                if (line.Contains("\"CWSIG\"") || line.Contains("\"CWCAR\"") ||
+                    line.Contains("[CW] Carrier detected") || line.Contains("[CW] Tuning carrier"))
+                {
+                    Match mRssi = Regex.Match(line, "\"rssi\"\\s*:\\s*(-?\\d+)");
+                    if (!mRssi.Success) mRssi = Regex.Match(line, @"RSSI\s+(-?\d+)");
+                    if (mRssi.Success && int.TryParse(mRssi.Groups[1].Value, out int r))
+                    {
+                        _lastCwRssi = r;
+                    }
+                    if (line.Contains("\"CWCAR\"") || line.Contains("[CW] Tuning carrier"))
+                    {
+                        _cwRawLog.Add($"[{now:yyyy-MM-dd HH:mm:ss}] {line}");
+                    }
+                    return;
+                }
+
+                if (line.Contains("\"CWRX\""))
+                {
+                    _cwRawLog.Add($"[{now:yyyy-MM-dd HH:mm:ss}] {line}");
+                    Match m = Regex.Match(line, "\"text\"\\s*:\\s*\"([^\"]*)\"");
+                    if (m.Success)
+                    {
+                        string txt = m.Groups[1].Value.Trim();
+                        RecordCwBeaconLocked(txt, now, _lastCwRssi, null);
+                    }
+                    return;
+                }
+
+                if (line.Contains("[CW DECODED]"))
+                {
+                    _cwRawLog.Add($"[{now:yyyy-MM-dd HH:mm:ss}] {line}");
+                    string txt = line.Substring(line.IndexOf("[CW DECODED]") + "[CW DECODED]".Length).Trim();
+                    RecordCwBeaconLocked(txt, now, _lastCwRssi, null);
+                    return;
+                }
+
+                if (line.Contains("[CW TLM-1]"))
+                {
+                    _cwRawLog.Add($"[{now:yyyy-MM-dd HH:mm:ss}] {line}");
+                    RecordCwTlm1LineLocked(line, now);
+                    return;
+                }
+
+                if (line.Contains("[CW TLM-2]"))
+                {
+                    _cwRawLog.Add($"[{now:yyyy-MM-dd HH:mm:ss}] {line}");
+                    RecordCwTlm2LineLocked(line, now);
+                    return;
+                }
+
+                // Skip AX.25 text-line parsing when PlutoSdrLink already feeds exact binary AX.25 frames
+                if (_plutoDirectMode) return;
+
+                // ---- STM32WL55 Ground Station UART protocol parsing ----
+                if (line.StartsWith("[GS RX] Packet #", StringComparison.OrdinalIgnoreCase))
+                {
+                    Match mRssi = Regex.Match(line, @"RSSI=(-?\d+)");
+                    Match mSnr = Regex.Match(line, @"SNR=(-?\d+)");
+                    if (mRssi.Success && int.TryParse(mRssi.Groups[1].Value, out int rv)) _uartLastRssi = rv;
+                    if (mSnr.Success && int.TryParse(mSnr.Groups[1].Value, out int sv)) _uartLastSnr = sv;
+                    return;
+                }
+
+                if (line.IndexOf("DECODE FAILED", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    var failRec = new RawAx25FrameRecord
+                    {
+                        FrameIndex = _rawAx25.Count + 1,
+                        TimestampUtc = now,
+                        ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
+                        SourceLink = "STM32WL55_UART",
+                        DestCall = _uartLastDest,
+                        SrcCall = _uartLastSrc,
+                        CrcOk = false,
+                        RssiDbm = _uartLastRssi,
+                        SnrDb = _uartLastSnr,
+                        Category = "CRC_ERROR",
+                        StreamName = "CRC_ERROR",
+                        PayloadText = line
+                    };
+                    _rawAx25.Add(failRec);
+                    AddLinkEventLocked(now, "CRC_FAIL", line, _uartLastRssi);
+                    return;
+                }
+
+                if (line.StartsWith("[GS RX] FROM:", StringComparison.OrdinalIgnoreCase))
+                {
+                    Match mFt = Regex.Match(line, @"FROM:\s*(\S+)\s+TO:\s*(\S+)");
+                    if (mFt.Success)
+                    {
+                        _uartLastSrc = mFt.Groups[1].Value.Trim();
+                        _uartLastDest = mFt.Groups[2].Value.Trim();
+                    }
+                    return;
+                }
+
+                // HK JSON from STM32WL55 UART
+                if (line.IndexOf("\"type\":\"HK\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    Match mHex = Regex.Match(line, "\"hex\"\\s*:\\s*\"([0-9a-fA-F]+)\"");
+                    Match mRssi = Regex.Match(line, "\"rssi\"\\s*:\\s*(-?\\d+)");
+                    int? rssi = mRssi.Success && int.TryParse(mRssi.Groups[1].Value, out int rv) ? (int?)rv : _uartLastRssi;
+                    if (mHex.Success && mHex.Groups[1].Value.Length >= 256)
+                    {
+                        byte[] payload = HexToBytes(mHex.Groups[1].Value.Substring(0, 256));
+                        if (!IsAllZeroOrAllFf(payload))
+                        {
+                            RecordReconstructedUartFrameLocked(payload, now, rssi, _uartLastSnr);
+                        }
+                    }
+                    return;
+                }
+
+                // CAMERA JSON from STM32WL55 UART
+                if (line.IndexOf("\"type\":\"CAMERA\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    Match mPkt = Regex.Match(line, "\"pkt\"\\s*:\\s*(\\d+)");
+                    Match mTot = Regex.Match(line, "\"total\"\\s*:\\s*(\\d+)");
+                    Match mOff = Regex.Match(line, "\"offset\"\\s*:\\s*(\\d+)");
+                    Match mLen = Regex.Match(line, "\"len\"\\s*:\\s*(\\d+)");
+                    Match mHex = Regex.Match(line, "\"hex\"\\s*:\\s*\"([0-9a-fA-F]+)\"");
+                    if (mHex.Success)
+                    {
+                        byte[] data = HexToBytes(mHex.Groups[1].Value);
+                        if (!IsAllZeroOrAllFf(data))
+                        {
+                            int pkt = mPkt.Success ? int.Parse(mPkt.Groups[1].Value) : (_camChunks.Count + 1);
+                            int tot = mTot.Success ? int.Parse(mTot.Groups[1].Value) : 0;
+                            uint off = mOff.Success ? uint.Parse(mOff.Groups[1].Value) : (uint)((pkt - 1) * 128);
+                            int dlen = mLen.Success ? int.Parse(mLen.Groups[1].Value) : data.Length;
+                            byte[] fullPayload = BuildChunkPayload(0xCA, 0xFE, (ushort)(pkt > 0 ? pkt - 1 : 0), (ushort)tot, off, (ushort)dlen, 0, data);
+                            RecordReconstructedUartFrameLocked(fullPayload, now, _uartLastRssi, _uartLastSnr);
+                        }
+                    }
+                    return;
+                }
+
+                // FLASH JSON header from STM32WL55 UART (followed immediately by [FLASH-HEX] line)
+                if (line.IndexOf("\"type\":\"FLASH\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    Match mPkt = Regex.Match(line, "\"pkt\"\\s*:\\s*(\\d+)");
+                    Match mTot = Regex.Match(line, "\"total\"\\s*:\\s*(\\d+)");
+                    Match mAddr = Regex.Match(line, "\"addr\"\\s*:\\s*(\\d+)");
+                    Match mLen = Regex.Match(line, "\"len\"\\s*:\\s*(\\d+)");
+                    Match mStat = Regex.Match(line, "\"status\"\\s*:\\s*(\\d+)");
+                    _pendingUartFlash = new FlashChunkRecord
+                    {
+                        TimestampUtc = now,
+                        RssiDbm = _uartLastRssi,
+                        PktNum = mPkt.Success ? int.Parse(mPkt.Groups[1].Value) : 0,
+                        TotalPkts = mTot.Success ? int.Parse(mTot.Groups[1].Value) : 0,
+                        FlashAddr = mAddr.Success ? ulong.Parse(mAddr.Groups[1].Value) : 0,
+                        DataLen = mLen.Success ? int.Parse(mLen.Groups[1].Value) : 0,
+                        Status = mStat.Success ? (byte)int.Parse(mStat.Groups[1].Value) : (byte)0
+                    };
+                    return;
+                }
+
+                if (line.IndexOf("[FLASH-HEX]", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    int idx = line.IndexOf("[FLASH-HEX]", StringComparison.OrdinalIgnoreCase) + "[FLASH-HEX]".Length;
+                    string hexOnly = Regex.Replace(line.Substring(idx), @"[^0-9a-fA-F]", "");
+                    if (hexOnly.Length >= 4 && hexOnly.Length % 2 == 0)
+                    {
+                        byte[] data = HexToBytes(hexOnly);
+                        if (!IsAllZeroOrAllFf(data))
+                        {
+                            int pkt = _pendingUartFlash != null ? _pendingUartFlash.PktNum : 1;
+                            int tot = _pendingUartFlash != null ? _pendingUartFlash.TotalPkts : 0;
+                            uint addr = _pendingUartFlash != null ? (uint)_pendingUartFlash.FlashAddr : 0;
+                            byte stat = _pendingUartFlash != null ? _pendingUartFlash.Status : (byte)0;
+                            byte[] fullPayload = BuildChunkPayload(0xDA, 0xDB, (ushort)(pkt > 0 ? pkt - 1 : 0), (ushort)tot, addr, (ushort)data.Length, stat, data);
+                            RecordReconstructedUartFrameLocked(fullPayload, now, _uartLastRssi, _uartLastSnr);
+                        }
+                    }
+                    _pendingUartFlash = null;
+                    return;
+                }
+
+                // ACK / NACK / PONG from STM32WL55 UART
+                if (line.IndexOf("\"type\":\"ACK\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    Match mMsg = Regex.Match(line, "\"msg\"\\s*:\\s*\"([^\"]+)\"");
+                    string msg = mMsg.Success ? mMsg.Groups[1].Value : line;
+                    RecordUartTextFrameLocked("ACK", "ACK", msg, now);
+                    return;
+                }
+                if (line.IndexOf("\"type\":\"NACK\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    Match mMsg = Regex.Match(line, "\"msg\"\\s*:\\s*\"([^\"]+)\"");
+                    string msg = mMsg.Success ? mMsg.Groups[1].Value : line;
+                    RecordUartTextFrameLocked("NACK", "NACK", msg, now);
+                    return;
+                }
+                if (line.StartsWith("[GS RX] ASCII response:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string msg = line.Substring("[GS RX] ASCII response:".Length).Trim().Trim('"');
+                    string cat = (msg.IndexOf("ALIVE", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                  msg.IndexOf("PONG", StringComparison.OrdinalIgnoreCase) >= 0) ? "PONG" : "ASCII";
+                    RecordUartTextFrameLocked(cat, cat, msg, now);
+                    return;
+                }
+            }
+        }
+
+        private void RecordReconstructedUartFrameLocked(byte[] payload, DateTime ts, int? rssi, int? snr)
+        {
+            byte[] bodyWithFcs = PlutoSdrLink.BuildAx25UiFrame(_uartLastDest ?? "GROUND", 0, _uartLastSrc ?? "9NS2S2", 1, payload);
+            byte[] fullWithFlags = new byte[bodyWithFcs.Length + 2];
+            fullWithFlags[0] = 0x7E;
+            Buffer.BlockCopy(bodyWithFcs, 0, fullWithFlags, 1, bodyWithFcs.Length);
+            fullWithFlags[fullWithFlags.Length - 1] = 0x7E;
+            ushort fcs = (ushort)(bodyWithFcs[bodyWithFcs.Length - 2] | (bodyWithFcs[bodyWithFcs.Length - 1] << 8));
+
+            var rec = new RawAx25FrameRecord
+            {
+                FrameIndex = _rawAx25.Count + 1,
+                TimestampUtc = ts,
+                ElapsedSec = Math.Round((ts - SessionStartUtc).TotalSeconds, 3),
+                SourceLink = "STM32WL55_UART",
+                DestCall = _uartLastDest ?? "GROUND",
+                DestSsid = 0,
+                SrcCall = _uartLastSrc ?? "9NS2S2",
+                SrcSsid = 1,
+                Control = 0x03,
+                Pid = 0xF0,
+                FcsRx = fcs,
+                FcsCalc = fcs,
+                CrcOk = true,
+                RssiDbm = rssi,
+                SnrDb = snr,
+                FullFrameLen = fullWithFlags.Length,
+                PayloadLen = payload.Length,
+                FullAx25Hex = BytesToSpacedHex(fullWithFlags, 0, fullWithFlags.Length),
+                PayloadHex = BytesToSpacedHex(payload, 0, payload.Length),
+                PayloadBytes = payload
+            };
+            ClassifyAndDispatchPayloadLocked(rec);
+            _rawAx25.Add(rec);
+        }
+
+        private void RecordUartTextFrameLocked(string cat, string stream, string msg, DateTime ts)
+        {
+            byte[] payload = Encoding.ASCII.GetBytes(msg ?? "");
+            byte[] bodyWithFcs = PlutoSdrLink.BuildAx25UiFrame(_uartLastDest ?? "GROUND", 0, _uartLastSrc ?? "9NS2S2", 1, payload);
+            byte[] fullWithFlags = new byte[bodyWithFcs.Length + 2];
+            fullWithFlags[0] = 0x7E;
+            Buffer.BlockCopy(bodyWithFcs, 0, fullWithFlags, 1, bodyWithFcs.Length);
+            fullWithFlags[fullWithFlags.Length - 1] = 0x7E;
+            ushort fcs = (ushort)(bodyWithFcs[bodyWithFcs.Length - 2] | (bodyWithFcs[bodyWithFcs.Length - 1] << 8));
+
+            var rec = new RawAx25FrameRecord
+            {
+                FrameIndex = _rawAx25.Count + 1,
+                TimestampUtc = ts,
+                ElapsedSec = Math.Round((ts - SessionStartUtc).TotalSeconds, 3),
+                SourceLink = "STM32WL55_UART",
+                DestCall = _uartLastDest ?? "GROUND",
+                DestSsid = 0,
+                SrcCall = _uartLastSrc ?? "9NS2S2",
+                SrcSsid = 1,
+                Control = 0x03,
+                Pid = 0xF0,
+                FcsRx = fcs,
+                FcsCalc = fcs,
+                CrcOk = true,
+                RssiDbm = _uartLastRssi,
+                SnrDb = _uartLastSnr,
+                Category = cat,
+                StreamName = stream,
+                FullFrameLen = fullWithFlags.Length,
+                PayloadLen = payload.Length,
+                FullAx25Hex = BytesToSpacedHex(fullWithFlags, 0, fullWithFlags.Length),
+                PayloadHex = BytesToSpacedHex(payload, 0, payload.Length),
+                PayloadText = msg,
+                PayloadBytes = payload
+            };
+            _rawAx25.Add(rec);
+            AddLinkEventLocked(ts, cat == "PONG" ? "PONG_RX" : cat, msg, _uartLastRssi);
+        }
+
+        private static byte[] BuildChunkPayload(byte m0, byte m1, ushort pktIdx, ushort total, uint offset, ushort dataLen, byte status, byte[] data)
+        {
+            byte[] p = new byte[14 + data.Length];
+            p[0] = m0; p[1] = m1;
+            p[2] = (byte)(pktIdx & 0xFF); p[3] = (byte)((pktIdx >> 8) & 0xFF);
+            p[4] = (byte)(total & 0xFF); p[5] = (byte)((total >> 8) & 0xFF);
+            p[6] = (byte)(offset & 0xFF); p[7] = (byte)((offset >> 8) & 0xFF);
+            p[8] = (byte)((offset >> 16) & 0xFF); p[9] = (byte)((offset >> 24) & 0xFF);
+            p[10] = (byte)(dataLen & 0xFF); p[11] = (byte)((dataLen >> 8) & 0xFF);
+            p[12] = status; p[13] = 0;
+            Buffer.BlockCopy(data, 0, p, 14, data.Length);
+            return p;
+        }
+
+        private void RecordCwBeaconLocked(string txt, DateTime now, int? rssi, string forcedType)
+        {
+            if (string.IsNullOrWhiteSpace(txt)) return;
+            // Debounce identical CWRX + [CW DECODED] lines emitted back-to-back within 1.5 s
+            if (string.Equals(txt, _lastCwText, StringComparison.OrdinalIgnoreCase) &&
+                (now - _lastCwTextUtc).TotalMilliseconds < 1500.0)
+            {
+                return;
+            }
+            _lastCwText = txt;
+            _lastCwTextUtc = now;
+
+            var rec = ParseCwTextToRecord(txt, now, SessionStartUtc, _lastCwUtc, rssi, _cwBeacons.Count + 1);
+            if (!string.IsNullOrEmpty(forcedType)) rec.CwType = forcedType;
+            _lastCwUtc = now;
+            _cwBeacons.Add(rec);
+        }
+
+        private void RecordCwTlm1LineLocked(string line, DateTime now)
+        {
+            // Enrich last CW beacon if within 2 seconds, else create a new record
+            CwBeaconRecord target = (_cwBeacons.Count > 0 && (now - _cwBeacons[_cwBeacons.Count - 1].TimestampUtc).TotalSeconds < 2.5)
+                ? _cwBeacons[_cwBeacons.Count - 1]
+                : null;
+            if (target == null)
+            {
+                target = new CwBeaconRecord
+                {
+                    Index = _cwBeacons.Count + 1,
+                    TimestampUtc = now,
+                    ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
+                    IntervalSec = _lastCwUtc.HasValue ? (double?)Math.Round((now - _lastCwUtc.Value).TotalSeconds, 2) : null,
+                    RssiDbm = _lastCwRssi,
+                    CwType = "CW-1 (V/T)",
+                    CallsignOk = true,
+                    CompleteOk = true,
+                    RawText = line
+                };
+                _lastCwUtc = now;
+                _cwBeacons.Add(target);
+            }
+            target.CwType = "CW-1 (V/T)";
+            Match m;
+            if ((m = Regex.Match(line, @"BatV=([\d\.\-]+)V")).Success && TryParseDoubleInv(m.Groups[1].Value, out double v1)) target.BatV = v1;
+            if ((m = Regex.Match(line, @"SolV=([\d\.\-]+)V")).Success && TryParseDoubleInv(m.Groups[1].Value, out double v2)) target.SolV = v2;
+            if ((m = Regex.Match(line, @"AntT=([\d\.\-]+)C")).Success && TryParseDoubleInv(m.Groups[1].Value, out double t1)) target.AntT = t1;
+            if ((m = Regex.Match(line, @"BatT=([\d\.\-]+)C")).Success && TryParseDoubleInv(m.Groups[1].Value, out double t2)) target.BatT = t2;
+            if ((m = Regex.Match(line, @"BPBT=([\d\.\-]+)C")).Success && TryParseDoubleInv(m.Groups[1].Value, out double t3)) target.BpbT = t3;
+        }
+
+        private void RecordCwTlm2LineLocked(string line, DateTime now)
+        {
+            CwBeaconRecord target = (_cwBeacons.Count > 0 && (now - _cwBeacons[_cwBeacons.Count - 1].TimestampUtc).TotalSeconds < 2.5)
+                ? _cwBeacons[_cwBeacons.Count - 1]
+                : null;
+            if (target == null)
+            {
+                target = new CwBeaconRecord
+                {
+                    Index = _cwBeacons.Count + 1,
+                    TimestampUtc = now,
+                    ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
+                    IntervalSec = _lastCwUtc.HasValue ? (double?)Math.Round((now - _lastCwUtc.Value).TotalSeconds, 2) : null,
+                    RssiDbm = _lastCwRssi,
+                    CwType = "CW-2 (I/Flags)",
+                    CallsignOk = true,
+                    CompleteOk = true,
+                    RawText = line
+                };
+                _lastCwUtc = now;
+                _cwBeacons.Add(target);
+            }
+            target.CwType = "CW-2 (I/Flags)";
+            Match m;
+            if ((m = Regex.Match(line, @"3V3I=([\d\.\-]+)A")).Success && TryParseDoubleInv(m.Groups[1].Value, out double i1)) target.I3V3 = i1;
+            if ((m = Regex.Match(line, @"SolI=([\d\.\-]+)A")).Success && TryParseDoubleInv(m.Groups[1].Value, out double i2)) target.SolI = i2;
+            if ((m = Regex.Match(line, @"BatI=([\d\.\-]+)A")).Success && TryParseDoubleInv(m.Groups[1].Value, out double i3)) target.BatI = i3;
+            if ((m = Regex.Match(line, @"F1=([\d\-]+)")).Success && int.TryParse(m.Groups[1].Value, out int f1)) target.Flag1 = f1;
+            if ((m = Regex.Match(line, @"F2=([\d\-]+)")).Success && int.TryParse(m.Groups[1].Value, out int f2)) target.Flag2 = f2;
+        }
+
+        public static CwBeaconRecord ParseCwTextToRecord(string txt, DateTime ts, DateTime sessionStart, DateTime? prevCwTs, int? rssi, int index)
+        {
+            var rec = new CwBeaconRecord
+            {
+                Index = index,
+                TimestampUtc = ts,
+                ElapsedSec = Math.Round((ts - sessionStart).TotalSeconds, 3),
+                IntervalSec = prevCwTs.HasValue ? (double?)Math.Round((ts - prevCwTs.Value).TotalSeconds, 2) : null,
+                RssiDbm = rssi,
+                CallsignOk = txt.IndexOf("9NS2S2", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             txt.IndexOf("NEPAL", StringComparison.OrdinalIgnoreCase) >= 0,
+                CompleteOk = inputDialogCW.IsCwBeaconComplete(txt),
+                RawText = txt,
+                CwType = "CW-RAW"
+            };
+
+            string[] tokens = txt.Split(new[] { ' ', '\t', ',', '|' }, StringSplitOptions.RemoveEmptyEntries);
+            var voltages = new List<double>();
+            var temps = new List<double>();
+            var currents = new List<double>();
+            var numbers = new List<int>();
+
+            foreach (var tok in tokens)
+            {
+                Match mv = Regex.Match(tok, @"^([\d\.\-]+)[Vv]$");
+                if (mv.Success && TryParseDoubleInv(mv.Groups[1].Value, out double dv)) { voltages.Add(dv); continue; }
+
+                Match mt = Regex.Match(tok, @"^([\d\.\-]+)[Cc]$");
+                if (mt.Success && TryParseDoubleInv(mt.Groups[1].Value, out double dt)) { temps.Add(dt); continue; }
+
+                Match ma = Regex.Match(tok, @"^([\d\.\-]+)[Aa]$");
+                if (ma.Success && TryParseDoubleInv(ma.Groups[1].Value, out double da)) { currents.Add(da); continue; }
+
+                if (int.TryParse(tok, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ni))
+                {
+                    numbers.Add(ni);
+                }
+            }
+
+            if (voltages.Count >= 1) rec.BatV = voltages[0];
+            if (voltages.Count >= 2) rec.SolV = voltages[1];
+            if (temps.Count >= 1) rec.AntT = temps[0];
+            if (temps.Count >= 2) rec.BatT = temps[1];
+            if (temps.Count >= 3) rec.BpbT = temps[2];
+
+            if (currents.Count >= 1) rec.I3V3 = currents[0];
+            if (currents.Count >= 2) rec.SolI = currents[1];
+            if (currents.Count >= 3) rec.BatI = currents[2];
+            if (currents.Count >= 2 && numbers.Count >= 1) rec.Flag1 = numbers[0];
+            if (currents.Count >= 2 && numbers.Count >= 2) rec.Flag2 = numbers[1];
+
+            if (voltages.Count >= 1 || temps.Count >= 1) rec.CwType = "CW-1 (V/T)";
+            else if (currents.Count >= 1) rec.CwType = "CW-2 (I/Flags)";
+
+            return rec;
+        }
+
+        private int RecordHkPacketLocked(HKDecodedPacket pkt, DateTime now, int? rssi)
+        {
+            uint? expected = null;
+            int lostBefore = 0;
+            string lossStatus = "OK";
+
+            if (_lastHkSeq.HasValue)
+            {
+                expected = _lastHkSeq.Value + 1;
+                if (pkt.Seq == _lastHkSeq.Value)
+                {
+                    lossStatus = "DUPLICATE";
+                }
+                else if (pkt.Seq > expected.Value && (pkt.Seq - expected.Value) < 100000)
+                {
+                    lostBefore = (int)(pkt.Seq - expected.Value);
+                    lossStatus = $"LOST {lostBefore} PKT(S)";
+                }
+                else if (pkt.Seq < _lastHkSeq.Value)
+                {
+                    lossStatus = "OUT_OF_ORDER / RESET";
+                }
+            }
+            _lastHkSeq = pkt.Seq;
+
+            _hkRecords.Add(new HkTelemetryRecord
+            {
+                Index = _hkRecords.Count + 1,
+                TimestampUtc = now,
+                ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
+                RssiDbm = rssi,
+                Packet = pkt,
+                ExpectedSeq = expected,
+                LostBefore = lostBefore,
+                LossStatus = lossStatus
+            });
+            return lostBefore;
+        }
+
+        private int RecordCameraChunkLocked(int pktNum, int total, uint offset, int dataLen, byte status, byte[] data, DateTime now, int? rssi)
+        {
+            int lostBefore = ComputeStreamGapLocked("CAMERA", pktNum, out string lossStatus);
+            bool hasSoi = false, hasEoi = false;
+            for (int i = 0; i < data.Length - 1; i++)
+            {
+                if (data[i] == 0xFF && data[i + 1] == 0xD8) hasSoi = true;
+                if (data[i] == 0xFF && data[i + 1] == 0xD9) hasEoi = true;
+            }
+
+            _camChunks.Add(new CameraChunkRecord
+            {
+                Index = _camChunks.Count + 1,
+                TimestampUtc = now,
+                ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
+                RssiDbm = rssi,
+                PktNum = pktNum,
+                TotalPkts = total,
+                Offset = offset,
+                DataLen = dataLen,
+                Status = status,
+                HasSoi = hasSoi,
+                HasEoi = hasEoi,
+                LostBefore = lostBefore,
+                LossStatus = lossStatus,
+                RawHex = BytesToSpacedHex(data, 0, data.Length),
+                RawBytes = data
+            });
+            return lostBefore;
+        }
+
+        private int RecordFlashChunkLocked(string mission, int pktNum, int total, ulong flashAddr, int dataLen, byte status, byte[] data, DateTime now, int? rssi)
+        {
+            int lostBefore = ComputeStreamGapLocked(mission, pktNum, out string lossStatus);
+            string hexCompact = BitConverter.ToString(data).Replace("-", "");
+
+            var rec = new FlashChunkRecord
+            {
+                Index = (mission == "ADCS" ? _adcsPackets.Count : mission == "EPDM" ? _epdmPackets.Count : _otherFlashPackets.Count) + 1,
+                TimestampUtc = now,
+                ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
+                RssiDbm = rssi,
+                Mission = mission,
+                PktNum = pktNum,
+                TotalPkts = total,
+                FlashAddr = flashAddr,
+                DataLen = dataLen,
+                Status = status,
+                LostBefore = lostBefore,
+                LossStatus = lossStatus,
+                RawHex = BytesToSpacedHex(data, 0, data.Length),
+                RawBytes = data
+            };
+
+            if (mission == "ADCS")
+            {
+                _adcsPackets.Add(rec);
+                if (pktNum == 1)
+                {
+                    _adcsHexStream.Clear();
+                    _adcsHdrFound = false;
+                }
+                _adcsHexStream.Append(hexCompact);
+                DecodeAdcsStreamLocked(now);
+            }
+            else if (mission == "EPDM")
+            {
+                _epdmPackets.Add(rec);
+                if (pktNum == 1)
+                {
+                    _epdmHexStream.Clear();
+                    _epdmHdrFound = false;
+                }
+                _epdmHexStream.Append(hexCompact);
+                DecodeEpdmStreamLocked(now);
+            }
+            else if (mission == "HK_1" || mission == "HK_2")
+            {
+                _otherFlashPackets.Add(rec);
+                if (data.Length >= 128)
+                {
+                    var hk = inputDialogHK.DecodeSingleHKPayload(data);
+                    if (hk != null) RecordHkPacketLocked(hk, now, rssi);
+                }
+            }
+            else
+            {
+                _otherFlashPackets.Add(rec);
+            }
+
+            return lostBefore;
+        }
+
+        private void DecodeAdcsStreamLocked(DateTime now)
+        {
+            while (true)
+            {
+                string buf = _adcsHexStream.ToString();
+                if (!_adcsHdrFound)
+                {
+                    int hdrIdx = buf.IndexOf("41444353", StringComparison.Ordinal);
+                    if (hdrIdx < 0)
+                    {
+                        if (_adcsHexStream.Length > 6) _adcsHexStream.Remove(0, _adcsHexStream.Length - 6);
+                        break;
+                    }
+                    _adcsHexStream.Remove(0, hdrIdx + 8);
+                    _adcsHdrFound = true;
+                    continue;
+                }
+                if (buf.Length >= 4 && buf.StartsWith("FFD9", StringComparison.Ordinal))
+                {
+                    _adcsHexStream.Remove(0, 4);
+                    _adcsHdrFound = false;
+                    continue;
+                }
+                if (buf.Length < 32) break;
+
+                string sh = buf.Substring(0, 32);
+                _adcsHexStream.Remove(0, 32);
+
+                ushort seq = Convert.ToUInt16(sh.Substring(0, 4), 16);
+                int gap = 0;
+                if (_lastAdcsSeq.HasValue && seq > _lastAdcsSeq.Value + 1 && (seq - _lastAdcsSeq.Value) < 10000)
+                {
+                    gap = seq - _lastAdcsSeq.Value - 1;
+                }
+                _lastAdcsSeq = seq;
+
+                double gx = ReadInt16BE(sh, 4) / 100.0;
+                double gy = ReadInt16BE(sh, 8) / 100.0;
+                double gz = ReadInt16BE(sh, 12) / 100.0;
+                double gt = ReadInt16BE(sh, 16) / 100.0;
+                double mx = ReadInt16BE(sh, 20) / 100.0;
+                double my = ReadInt16BE(sh, 24) / 100.0;
+                double mz = ReadInt16BE(sh, 28) / 100.0;
+
+                _adcsSamples.Add(new AdcsSampleRecord
+                {
+                    SampleIndex = _adcsSamples.Count + 1,
+                    TimestampUtc = now,
+                    ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
+                    Seq = seq,
+                    SeqGapLost = gap,
+                    GyroX = gx,
+                    GyroY = gy,
+                    GyroZ = gz,
+                    GyroTemp = gt,
+                    MagX = mx,
+                    MagY = my,
+                    MagZ = mz,
+                    MagB = Math.Round(Math.Sqrt(mx * mx + my * my + mz * mz), 4),
+                    RawHex = FormatSpacedHex(sh)
+                });
+            }
+        }
+
+        private void DecodeEpdmStreamLocked(DateTime now)
+        {
+            while (true)
+            {
+                string buf = _epdmHexStream.ToString();
+                if (!_epdmHdrFound)
+                {
+                    int hdrIdx = buf.IndexOf("4550444D", StringComparison.Ordinal);
+                    if (hdrIdx < 0)
+                    {
+                        if (_epdmHexStream.Length > 6) _epdmHexStream.Remove(0, _epdmHexStream.Length - 6);
+                        break;
+                    }
+                    _epdmHexStream.Remove(0, hdrIdx + 8);
+                    _epdmHdrFound = true;
+                    continue;
+                }
+                if (buf.Length >= 4 && buf.StartsWith("FFD9", StringComparison.Ordinal))
+                {
+                    _epdmHexStream.Remove(0, 4);
+                    _epdmHdrFound = false;
+                    continue;
+                }
+                if (buf.Length < 96) break;
+
+                string payload = buf.Substring(0, 96);
+                _epdmHexStream.Remove(0, 96);
+
+                double s1x = ReadInt32BE(payload, 0) / 100.0, s1y = ReadInt32BE(payload, 8) / 100.0, s1z = ReadInt32BE(payload, 16) / 100.0;
+                double s2x = ReadInt32BE(payload, 24) / 100.0, s2y = ReadInt32BE(payload, 32) / 100.0, s2z = ReadInt32BE(payload, 40) / 100.0;
+                double s3x = ReadInt32BE(payload, 48) / 100.0, s3y = ReadInt32BE(payload, 56) / 100.0, s3z = ReadInt32BE(payload, 64) / 100.0;
+                double s4x = ReadInt32BE(payload, 72) / 100.0, s4y = ReadInt32BE(payload, 80) / 100.0, s4z = ReadInt32BE(payload, 88) / 100.0;
+
+                _epdmSamples.Add(new EpdmSampleRecord
+                {
+                    FrameNum = _epdmSamples.Count + 1,
+                    TimestampUtc = now,
+                    ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
+                    S1X = s1x, S1Y = s1y, S1Z = s1z, S1B = Math.Round(Math.Sqrt(s1x * s1x + s1y * s1y + s1z * s1z), 4),
+                    S2X = s2x, S2Y = s2y, S2Z = s2z, S2B = Math.Round(Math.Sqrt(s2x * s2x + s2y * s2y + s2z * s2z), 4),
+                    S3X = s3x, S3Y = s3y, S3Z = s3z, S3B = Math.Round(Math.Sqrt(s3x * s3x + s3y * s3y + s3z * s3z), 4),
+                    S4X = s4x, S4Y = s4y, S4Z = s4z, S4B = Math.Round(Math.Sqrt(s4x * s4x + s4y * s4y + s4z * s4z), 4),
+                    RawHex = FormatSpacedHex(payload)
+                });
+            }
+        }
+
+        private int ComputeStreamGapLocked(string streamKey, int pktNum, out string status)
+        {
+            status = "OK";
+            int lost = 0;
+            if (pktNum <= 0) return 0;
+
+            if (_lastStreamPkt.TryGetValue(streamKey, out int prev))
+            {
+                if (pktNum == prev)
+                {
+                    status = "DUPLICATE";
+                }
+                else if (pktNum > prev + 1)
+                {
+                    lost = pktNum - prev - 1;
+                    status = $"LOST {lost} PKT(S)";
+                }
+                else if (pktNum < prev && pktNum == 1)
+                {
+                    status = "NEW_TRANSFER";
+                }
+                else if (pktNum < prev)
+                {
+                    status = "OUT_OF_ORDER";
+                }
+            }
+            else if (pktNum > 1)
+            {
+                lost = pktNum - 1;
+                status = $"MISSED START ({lost} PKT(S))";
+            }
+
+            _lastStreamPkt[streamKey] = pktNum;
+            return lost;
+        }
+
+        private int ComputeTotalLossLocked()
+        {
+            int total = 0;
+            total += ComputeHkLossStats(_hkRecords).MissingCount;
+            total += ComputeIndexedLossStats("CAMERA", _camChunks.Select(c => c.PktNum), _camChunks.Select(c => c.TotalPkts)).MissingCount;
+            total += ComputeIndexedLossStats("ADCS", _adcsPackets.Select(p => p.PktNum), _adcsPackets.Select(p => p.TotalPkts)).MissingCount;
+            total += ComputeIndexedLossStats("EPDM", _epdmPackets.Select(p => p.PktNum), _epdmPackets.Select(p => p.TotalPkts)).MissingCount;
+            total += _rawAx25.Count(r => !r.CrcOk);
+            return total;
+        }
+
+        // ====================================================================
+        // PACKET LOSS CALCULATION HELPERS
+        // ====================================================================
+
+        public static PacketLossStats ComputeIndexedLossStats(string streamName, IEnumerable<int> pktNums, IEnumerable<int> totals)
+        {
+            var nums = pktNums.Where(n => n > 0).ToList();
+            var tots = totals.Where(t => t > 0).ToList();
+            var stats = new PacketLossStats { StreamName = streamName, ReceivedTotal = nums.Count };
+
+            if (nums.Count == 0)
+            {
+                stats.MissingList = "None";
+                return stats;
+            }
+
+            var unique = new HashSet<int>(nums);
+            stats.UniqueReceived = unique.Count;
+            stats.Duplicates = nums.Count - unique.Count;
+
+            int expected = tots.Count > 0 ? tots.Max() : unique.Max();
+            if (unique.Max() > expected) expected = unique.Max();
+            stats.ExpectedTotal = expected;
+
+            var missing = new List<int>();
+            for (int i = 1; i <= expected; i++)
+            {
+                if (!unique.Contains(i)) missing.Add(i);
+            }
+
+            stats.MissingCount = missing.Count;
+            stats.LossPercent = expected > 0 ? Math.Round(100.0 * missing.Count / expected, 2) : 0.0;
+            stats.MissingList = FormatMissingRanges(missing);
+            return stats;
+        }
+
+        public static PacketLossStats ComputeHkLossStats(IEnumerable<HkTelemetryRecord> records)
+        {
+            var list = records != null ? records.Where(r => r.Packet != null).ToList() : new List<HkTelemetryRecord>();
+            var stats = new PacketLossStats { StreamName = "HK_Telemetry", ReceivedTotal = list.Count };
+            if (list.Count == 0)
+            {
+                stats.MissingList = "None";
+                return stats;
+            }
+
+            var seqs = list.Select(r => r.Packet.Seq).ToList();
+            var unique = new HashSet<uint>(seqs);
+            stats.UniqueReceived = unique.Count;
+            stats.Duplicates = seqs.Count - unique.Count;
+
+            uint minSeq = unique.Min();
+            uint maxSeq = unique.Max();
+            long span = (long)maxSeq - (long)minSeq + 1L;
+            if (span <= 0 || span > 100000)
+            {
+                // Sequence wrapped or reset across sessions — sum local gap counters
+                int localLost = list.Sum(r => r.LostBefore);
+                stats.ExpectedTotal = unique.Count + localLost;
+                stats.MissingCount = localLost;
+                stats.LossPercent = stats.ExpectedTotal > 0 ? Math.Round(100.0 * localLost / stats.ExpectedTotal, 2) : 0.0;
+                stats.MissingList = localLost > 0 ? $"{localLost} gap(s) across reset" : "None";
+                return stats;
+            }
+
+            var missing = new List<int>();
+            for (uint s = minSeq; s <= maxSeq; s++)
+            {
+                if (!unique.Contains(s)) missing.Add(unchecked((int)s));
+            }
+            stats.ExpectedTotal = (int)span;
+            stats.MissingCount = missing.Count;
+            stats.LossPercent = span > 0 ? Math.Round(100.0 * missing.Count / span, 2) : 0.0;
+            stats.MissingList = FormatMissingRanges(missing);
+            return stats;
+        }
+
+        public static PacketLossStats ComputeAdcsSampleLossStats(IEnumerable<AdcsSampleRecord> samples)
+        {
+            var list = samples != null ? samples.ToList() : new List<AdcsSampleRecord>();
+            var stats = new PacketLossStats { StreamName = "ADCS_Samples", ReceivedTotal = list.Count };
+            if (list.Count == 0)
+            {
+                stats.MissingList = "None";
+                return stats;
+            }
+
+            var unique = new HashSet<int>(list.Select(s => (int)s.Seq));
+            stats.UniqueReceived = unique.Count;
+            stats.Duplicates = list.Count - unique.Count;
+            int minS = unique.Min();
+            int maxS = unique.Max();
+            int span = maxS - minS + 1;
+            if (span <= 0 || span > 50000)
+            {
+                int gapSum = list.Sum(s => s.SeqGapLost);
+                stats.ExpectedTotal = unique.Count + gapSum;
+                stats.MissingCount = gapSum;
+                stats.LossPercent = stats.ExpectedTotal > 0 ? Math.Round(100.0 * gapSum / stats.ExpectedTotal, 2) : 0.0;
+                stats.MissingList = gapSum > 0 ? $"{gapSum} seq gap(s)" : "None";
+                return stats;
+            }
+
+            var missing = new List<int>();
+            for (int i = minS; i <= maxS; i++)
+            {
+                if (!unique.Contains(i)) missing.Add(i);
+            }
+            stats.ExpectedTotal = span;
+            stats.MissingCount = missing.Count;
+            stats.LossPercent = span > 0 ? Math.Round(100.0 * missing.Count / span, 2) : 0.0;
+            stats.MissingList = FormatMissingRanges(missing);
+            return stats;
+        }
+
+        private static string FormatMissingRanges(List<int> missing)
+        {
+            if (missing == null || missing.Count == 0) return "None";
+            missing.Sort();
+            var parts = new List<string>();
+            int start = missing[0];
+            int prev = missing[0];
+            for (int i = 1; i < missing.Count; i++)
+            {
+                if (missing[i] == prev + 1)
+                {
+                    prev = missing[i];
+                }
+                else
+                {
+                    parts.Add(start == prev ? $"#{start}" : $"#{start}-#{prev}");
+                    start = prev = missing[i];
+                }
+                if (parts.Count >= 40)
+                {
+                    parts.Add($"... (+{missing.Count - i} more)");
+                    return string.Join(", ", parts);
+                }
+            }
+            parts.Add(start == prev ? $"#{start}" : $"#{start}-#{prev}");
+            return string.Join(", ", parts);
+        }
+
+        // ====================================================================
+        // UNIFIED ONE-FOLDER SEPARATE-EXCEL EXPORT
+        // ====================================================================
+
+        /// <summary>
+        /// Exports ALL received telemetry into ONE folder as separate Excel (.xlsx) workbooks:
+        ///   - 01_Session_Packet_Loss_Summary.xlsx
+        ///   - 02_Raw_AX25_G3RUH_Decoded.xlsx
+        ///   - 03_CW_Beacon_Data.xlsx
+        ///   - 04_HK_Telemetry_Data.xlsx
+        ///   - 05_Camera_Data.xlsx (+ 05_Camera_Image.jpg if JPEG reassembled)
+        ///   - 06_ADCS_Data.xlsx
+        ///   - 07_EPDM_Data.xlsx
+        ///   - 08_Other_Flash_Data.xlsx (only if other flash partitions received)
+        ///   - 09_Raw_Terminal_Log.txt  (if rawConsoleText provided)
+        /// </summary>
+        public ExportFolderResult ExportAllToFolder(string targetFolder, string rawConsoleText = null)
+        {
+            ExcelPackage.LicenseContext = OfficeOpenXml.LicenseContext.NonCommercial;
+            if (!Directory.Exists(targetFolder))
+            {
+                Directory.CreateDirectory(targetFolder);
+            }
+
+            List<RawAx25FrameRecord> rawAx25Snap;
+            List<CwBeaconRecord> cwSnap;
+            List<string> cwRawSnap;
+            List<HkTelemetryRecord> hkSnap;
+            List<CameraChunkRecord> camSnap;
+            List<FlashChunkRecord> adcsPktSnap;
+            List<AdcsSampleRecord> adcsSampleSnap;
+            List<FlashChunkRecord> epdmPktSnap;
+            List<EpdmSampleRecord> epdmSampleSnap;
+            List<FlashChunkRecord> otherFlashSnap;
+            List<LinkEventRecord> linkSnap;
+            DateTime sessionStart;
+
+            lock (_sync)
+            {
+                sessionStart = SessionStartUtc;
+                rawAx25Snap = new List<RawAx25FrameRecord>(_rawAx25);
+                cwSnap = new List<CwBeaconRecord>(_cwBeacons);
+                cwRawSnap = new List<string>(_cwRawLog);
+                hkSnap = new List<HkTelemetryRecord>(_hkRecords);
+                camSnap = new List<CameraChunkRecord>(_camChunks);
+                adcsPktSnap = new List<FlashChunkRecord>(_adcsPackets);
+                adcsSampleSnap = new List<AdcsSampleRecord>(_adcsSamples);
+                epdmPktSnap = new List<FlashChunkRecord>(_epdmPackets);
+                epdmSampleSnap = new List<EpdmSampleRecord>(_epdmSamples);
+                otherFlashSnap = new List<FlashChunkRecord>(_otherFlashPackets);
+                linkSnap = new List<LinkEventRecord>(_linkEvents);
+            }
+
+            var result = new ExportFolderResult
+            {
+                FolderPath = targetFolder,
+                RawAx25Count = rawAx25Snap.Count,
+                RawAx25CrcFailCount = rawAx25Snap.Count(r => !r.CrcOk),
+                CwCount = cwSnap.Count,
+                HkCount = hkSnap.Count,
+                CameraChunkCount = camSnap.Count,
+                AdcsPacketCount = adcsPktSnap.Count,
+                AdcsSampleCount = adcsSampleSnap.Count,
+                EpdmPacketCount = epdmPktSnap.Count,
+                EpdmSampleCount = epdmSampleSnap.Count
+            };
+
+            var hkLoss = ComputeHkLossStats(hkSnap);
+            var camLoss = ComputeIndexedLossStats("CAMERA", camSnap.Select(c => c.PktNum), camSnap.Select(c => c.TotalPkts));
+            var adcsLoss = ComputeIndexedLossStats("ADCS_Flash_Packets", adcsPktSnap.Select(p => p.PktNum), adcsPktSnap.Select(p => p.TotalPkts));
+            var adcsSampleLoss = ComputeAdcsSampleLossStats(adcsSampleSnap);
+            var epdmLoss = ComputeIndexedLossStats("EPDM_Flash_Packets", epdmPktSnap.Select(p => p.PktNum), epdmPktSnap.Select(p => p.TotalPkts));
+
+            result.TotalDetectedLoss = hkLoss.MissingCount + camLoss.MissingCount + adcsLoss.MissingCount +
+                                       epdmLoss.MissingCount + result.RawAx25CrcFailCount;
+
+            string pSummary = Path.Combine(targetFolder, "01_Session_Packet_Loss_Summary.xlsx");
+            WriteSessionSummaryExcel(pSummary, sessionStart, rawAx25Snap, cwSnap, hkLoss, camLoss, adcsLoss, adcsSampleLoss, epdmLoss, epdmSampleSnap.Count, linkSnap);
+            result.CreatedFiles.Add(pSummary);
+
+            string pAx25 = Path.Combine(targetFolder, "02_Raw_AX25_G3RUH_Decoded.xlsx");
+            WriteRawAx25Excel(pAx25, rawAx25Snap, hkLoss, camLoss, adcsLoss, epdmLoss);
+            result.CreatedFiles.Add(pAx25);
+
+            string pCw = Path.Combine(targetFolder, "03_CW_Beacon_Data.xlsx");
+            WriteCwBeaconExcel(pCw, cwSnap, cwRawSnap);
+            result.CreatedFiles.Add(pCw);
+
+            string pHk = Path.Combine(targetFolder, "04_HK_Telemetry_Data.xlsx");
+            WriteHkExcel(pHk, hkSnap, hkLoss);
+            result.CreatedFiles.Add(pHk);
+
+            string pCam = Path.Combine(targetFolder, "05_Camera_Data.xlsx");
+            byte[] camImgBytes = ReassembleCameraBytes(camSnap);
+            WriteCameraExcel(pCam, camSnap, camLoss, camImgBytes);
+            result.CreatedFiles.Add(pCam);
+
+            if (camImgBytes != null && camImgBytes.Length >= 4)
+            {
+                string ext = (camImgBytes[0] == 0xFF && camImgBytes[1] == 0xD8) ? ".jpg" : ".bin";
+                string pImg = Path.Combine(targetFolder, "05_Camera_Image" + ext);
+                File.WriteAllBytes(pImg, camImgBytes);
+                result.CreatedFiles.Add(pImg);
+            }
+
+            string pAdcs = Path.Combine(targetFolder, "06_ADCS_Data.xlsx");
+            WriteAdcsExcel(pAdcs, adcsSampleSnap, adcsPktSnap, adcsLoss, adcsSampleLoss);
+            result.CreatedFiles.Add(pAdcs);
+
+            string pEpdm = Path.Combine(targetFolder, "07_EPDM_Data.xlsx");
+            WriteEpdmExcel(pEpdm, epdmSampleSnap, epdmPktSnap, epdmLoss);
+            result.CreatedFiles.Add(pEpdm);
+
+            if (otherFlashSnap.Count > 0)
+            {
+                string pOther = Path.Combine(targetFolder, "08_Other_Flash_Data.xlsx");
+                WriteOtherFlashExcel(pOther, otherFlashSnap);
+                result.CreatedFiles.Add(pOther);
+            }
+
+            if (!string.IsNullOrWhiteSpace(rawConsoleText))
+            {
+                string pLog = Path.Combine(targetFolder, "09_Raw_Terminal_Log.txt");
+                File.WriteAllText(pLog, rawConsoleText, Encoding.UTF8);
+                result.CreatedFiles.Add(pLog);
+            }
+
+            return result;
+        }
+
+        // ====================================================================
+        // INDIVIDUAL EXCEL WORKBOOK WRITERS (also reusable by parser dialogs!)
+        // ====================================================================
+
+        private static void SavePackageSafe(ExcelPackage pkg, string path)
+        {
+            string tmp = path + ".tmp";
+            if (File.Exists(tmp)) File.Delete(tmp);
+            pkg.SaveAs(new FileInfo(tmp));
+            if (File.Exists(path)) File.Delete(path);
+            File.Move(tmp, path);
+        }
+
+        public static void StyleHeaderRow(ExcelWorksheet ws, int colCount, Color bgColor)
+        {
+            for (int c = 1; c <= colCount; c++)
+            {
+                var cell = ws.Cells[1, c];
+                cell.Style.Font.Bold = true;
+                cell.Style.Font.Color.SetColor(Color.White);
+                cell.Style.Fill.PatternType = ExcelFillStyle.Solid;
+                cell.Style.Fill.BackgroundColor.SetColor(bgColor);
+                cell.Style.HorizontalAlignment = ExcelHorizontalAlignment.Center;
+                cell.Style.VerticalAlignment = ExcelVerticalAlignment.Center;
+            }
+            ws.View.FreezePanes(2, 1);
+        }
+
+        public static void ApplyBordersAndAutoFit(ExcelWorksheet ws, int maxColWidth = 60)
+        {
+            if (ws.Dimension == null) return;
+            var range = ws.Cells[1, 1, ws.Dimension.End.Row, ws.Dimension.End.Column];
+            range.Style.Border.Top.Style = ExcelBorderStyle.Thin;
+            range.Style.Border.Left.Style = ExcelBorderStyle.Thin;
+            range.Style.Border.Right.Style = ExcelBorderStyle.Thin;
+            range.Style.Border.Bottom.Style = ExcelBorderStyle.Thin;
+            range.Style.Border.Top.Color.SetColor(Color.FromArgb(203, 213, 225));
+            range.Style.Border.Left.Color.SetColor(Color.FromArgb(203, 213, 225));
+            range.Style.Border.Right.Color.SetColor(Color.FromArgb(203, 213, 225));
+            range.Style.Border.Bottom.Color.SetColor(Color.FromArgb(203, 213, 225));
+            ws.Cells[ws.Dimension.Address].AutoFitColumns(10, maxColWidth);
+        }
+
+        private static void WriteLossStatsTable(ExcelWorksheet ws, int startRow, IEnumerable<PacketLossStats> rows)
+        {
+            string[] hdrs = { "Stream", "Total Received", "Unique Received", "Duplicates", "Expected Total", "Missing / Lost", "Packet Loss (%)", "Missing Packet / Seq Numbers" };
+            for (int c = 0; c < hdrs.Length; c++)
+            {
+                ws.Cells[startRow, c + 1].Value = hdrs[c];
+                ws.Cells[startRow, c + 1].Style.Font.Bold = true;
+                ws.Cells[startRow, c + 1].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                ws.Cells[startRow, c + 1].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(30, 58, 138));
+                ws.Cells[startRow, c + 1].Style.Font.Color.SetColor(Color.White);
+            }
+            int r = startRow + 1;
+            foreach (var st in rows)
+            {
+                ws.Cells[r, 1].Value = st.StreamName;
+                ws.Cells[r, 2].Value = st.ReceivedTotal;
+                ws.Cells[r, 3].Value = st.UniqueReceived;
+                ws.Cells[r, 4].Value = st.Duplicates;
+                ws.Cells[r, 5].Value = st.ExpectedTotal;
+                ws.Cells[r, 6].Value = st.MissingCount;
+                ws.Cells[r, 7].Value = st.LossPercent;
+                ws.Cells[r, 7].Style.Numberformat.Format = "0.00";
+                ws.Cells[r, 8].Value = st.MissingList ?? "None";
+                if (st.MissingCount > 0)
+                {
+                    ws.Cells[r, 6, r, 7].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                    ws.Cells[r, 6, r, 7].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
+                    ws.Cells[r, 6, r, 7].Style.Font.Bold = true;
+                }
+                r++;
+            }
+        }
+
+        private static void WriteSessionSummaryExcel(
+            string path, DateTime sessionStart,
+            List<RawAx25FrameRecord> ax25, List<CwBeaconRecord> cw,
+            PacketLossStats hkLoss, PacketLossStats camLoss,
+            PacketLossStats adcsLoss, PacketLossStats adcsSampleLoss,
+            PacketLossStats epdmLoss, int epdmSampleCount,
+            List<LinkEventRecord> links)
+        {
+            using (var pkg = new ExcelPackage())
+            {
+                var ws = pkg.Workbook.Worksheets.Add("Packet_Loss_Summary");
+                ws.Cells[1, 1].Value = "S2S-2 / NEPSAT Ground Station — Session & Packet Loss Report";
+                ws.Cells[1, 1, 1, 8].Merge = true;
+                ws.Cells[1, 1].Style.Font.Bold = true;
+                ws.Cells[1, 1].Style.Font.Size = 13;
+                ws.Cells[1, 1].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                ws.Cells[1, 1].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(15, 23, 42));
+                ws.Cells[1, 1].Style.Font.Color.SetColor(Color.White);
+
+                ws.Cells[2, 1].Value = "Session Start (UTC)";
+                ws.Cells[2, 2].Value = sessionStart.ToString("yyyy-MM-dd HH:mm:ss");
+                ws.Cells[2, 3].Value = "Export Time (UTC)";
+                ws.Cells[2, 4].Value = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss");
+
+                int axOk = ax25.Count(f => f.CrcOk);
+                int axFail = ax25.Count(f => !f.CrcOk);
+                var ax25Loss = new PacketLossStats
+                {
+                    StreamName = "Raw_AX25_G3RUH (CRC)",
+                    ReceivedTotal = ax25.Count,
+                    UniqueReceived = axOk,
+                    Duplicates = 0,
+                    ExpectedTotal = ax25.Count,
+                    MissingCount = axFail,
+                    LossPercent = ax25.Count > 0 ? Math.Round(100.0 * axFail / ax25.Count, 2) : 0.0,
+                    MissingList = axFail > 0 ? $"{axFail} CRC-failed frame(s)" : "None"
+                };
+
+                var cwLoss = new PacketLossStats
+                {
+                    StreamName = "CW_Beacons",
+                    ReceivedTotal = cw.Count,
+                    UniqueReceived = cw.Count(c => c.CompleteOk),
+                    Duplicates = 0,
+                    ExpectedTotal = cw.Count,
+                    MissingCount = cw.Count(c => !c.CompleteOk),
+                    LossPercent = cw.Count > 0 ? Math.Round(100.0 * cw.Count(c => !c.CompleteOk) / cw.Count, 2) : 0.0,
+                    MissingList = cw.Count(c => !c.CompleteOk) > 0 ? $"{cw.Count(c => !c.CompleteOk)} incomplete CW line(s)" : "None"
+                };
+
+                var epdmSampleRow = new PacketLossStats
+                {
+                    StreamName = "EPDM_Decoded_Samples",
+                    ReceivedTotal = epdmSampleCount,
+                    UniqueReceived = epdmSampleCount,
+                    Duplicates = 0,
+                    ExpectedTotal = epdmSampleCount,
+                    MissingCount = 0,
+                    LossPercent = 0.0,
+                    MissingList = "See EPDM_Flash_Packets above"
+                };
+
+                WriteLossStatsTable(ws, 4, new[] { ax25Loss, cwLoss, hkLoss, camLoss, adcsLoss, adcsSampleLoss, epdmLoss, epdmSampleRow });
+                ApplyBordersAndAutoFit(ws);
+
+                var wsLink = pkg.Workbook.Worksheets.Add("Link_Events_Ping_ACK");
+                string[] lHdrs = { "SN", "Timestamp (UTC)", "Elapsed (s)", "Event Type", "RSSI (dBm)", "Details" };
+                for (int c = 0; c < lHdrs.Length; c++) wsLink.Cells[1, c + 1].Value = lHdrs[c];
+                StyleHeaderRow(wsLink, lHdrs.Length, Color.FromArgb(30, 58, 138));
+                int lr = 2;
+                foreach (var ev in links)
+                {
+                    wsLink.Cells[lr, 1].Value = ev.Index;
+                    wsLink.Cells[lr, 2].Value = ev.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                    wsLink.Cells[lr, 3].Value = ev.ElapsedSec;
+                    wsLink.Cells[lr, 4].Value = ev.EventType;
+                    if (ev.RssiDbm.HasValue) wsLink.Cells[lr, 5].Value = ev.RssiDbm.Value;
+                    wsLink.Cells[lr, 6].Value = ev.Details;
+                    lr++;
+                }
+                ApplyBordersAndAutoFit(wsLink);
+
+                SavePackageSafe(pkg, path);
+            }
+        }
+
+        public static void WriteRawAx25Excel(
+            string path,
+            List<RawAx25FrameRecord> frames,
+            PacketLossStats hkLoss, PacketLossStats camLoss,
+            PacketLossStats adcsLoss, PacketLossStats epdmLoss)
+        {
+            using (var pkg = new ExcelPackage())
+            {
+                var ws = pkg.Workbook.Worksheets.Add("AX25_Full_Decoded");
+                string[] hdrs = {
+                    "Frame #", "Timestamp (UTC)", "Elapsed (s)", "Source Link",
+                    "Dest Callsign", "Dest SSID", "Src Callsign", "Src SSID",
+                    "Control", "PID", "FCS Rx", "FCS Calc", "CRC Status",
+                    "RSSI (dBm)", "SNR (dB)", "Category", "Stream",
+                    "Pkt / Seq #", "Total Expected", "Flash Addr (Hex)", "Seq Gap / Lost",
+                    "AX.25 Frame Len (B)", "Payload Len (B)",
+                    "Full Decoded G3RUH AX.25 Frame (Hex: 7E..7E)",
+                    "Payload Only (Hex)", "Payload ASCII / Summary"
+                };
+                for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
+                StyleHeaderRow(ws, hdrs.Length, Color.FromArgb(15, 23, 42));
+
+                int r = 2;
+                foreach (var f in frames)
+                {
+                    ws.Cells[r, 1].Value = f.FrameIndex;
+                    ws.Cells[r, 2].Value = f.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                    ws.Cells[r, 3].Value = f.ElapsedSec;
+                    ws.Cells[r, 4].Value = f.SourceLink ?? "";
+                    ws.Cells[r, 5].Value = f.DestCall ?? "";
+                    ws.Cells[r, 6].Value = f.DestSsid;
+                    ws.Cells[r, 7].Value = f.SrcCall ?? "";
+                    ws.Cells[r, 8].Value = f.SrcSsid;
+                    ws.Cells[r, 9].Value = $"0x{f.Control:X2}";
+                    ws.Cells[r, 10].Value = $"0x{f.Pid:X2}";
+                    ws.Cells[r, 11].Value = $"0x{f.FcsRx:X4}";
+                    ws.Cells[r, 12].Value = $"0x{f.FcsCalc:X4}";
+                    ws.Cells[r, 13].Value = f.CrcOk ? "OK" : "CRC_FAIL";
+                    if (!f.CrcOk)
+                    {
+                        ws.Cells[r, 13].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                        ws.Cells[r, 13].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 202, 202));
+                        ws.Cells[r, 13].Style.Font.Bold = true;
+                    }
+                    if (f.RssiDbm.HasValue) ws.Cells[r, 14].Value = f.RssiDbm.Value;
+                    if (f.SnrDb.HasValue) ws.Cells[r, 15].Value = f.SnrDb.Value;
+                    ws.Cells[r, 16].Value = f.Category ?? "";
+                    ws.Cells[r, 17].Value = f.StreamName ?? "";
+                    if (f.PktNum.HasValue) ws.Cells[r, 18].Value = f.PktNum.Value;
+                    if (f.TotalPkts.HasValue) ws.Cells[r, 19].Value = f.TotalPkts.Value;
+                    if (f.FlashAddr.HasValue) ws.Cells[r, 20].Value = $"0x{f.FlashAddr.Value:X8}";
+                    ws.Cells[r, 21].Value = f.SeqGapLost;
+                    if (f.SeqGapLost > 0)
+                    {
+                        ws.Cells[r, 21].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                        ws.Cells[r, 21].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 240, 138));
+                        ws.Cells[r, 21].Style.Font.Bold = true;
+                    }
+                    ws.Cells[r, 22].Value = f.FullFrameLen;
+                    ws.Cells[r, 23].Value = f.PayloadLen;
+                    ws.Cells[r, 24].Value = f.FullAx25Hex ?? "";
+                    ws.Cells[r, 25].Value = f.PayloadHex ?? "";
+                    ws.Cells[r, 26].Value = f.PayloadText ?? "";
+                    r++;
+                }
+                ApplyBordersAndAutoFit(ws, 85);
+
+                // Sheet 2: Packet Loss & Category Stats
+                var wsStat = pkg.Workbook.Worksheets.Add("Packet_Loss_Stats");
+                int okCnt = frames.Count(f => f.CrcOk);
+                int failCnt = frames.Count(f => !f.CrcOk);
+                var crcStat = new PacketLossStats
+                {
+                    StreamName = "All_G3RUH_AX25_Frames",
+                    ReceivedTotal = frames.Count,
+                    UniqueReceived = okCnt,
+                    Duplicates = 0,
+                    ExpectedTotal = frames.Count,
+                    MissingCount = failCnt,
+                    LossPercent = frames.Count > 0 ? Math.Round(100.0 * failCnt / frames.Count, 2) : 0.0,
+                    MissingList = failCnt > 0 ? $"{failCnt} CRC mismatch frame(s)" : "None"
+                };
+                WriteLossStatsTable(wsStat, 1, new[] { crcStat, hkLoss, camLoss, adcsLoss, epdmLoss });
+                ApplyBordersAndAutoFit(wsStat);
+
+                SavePackageSafe(pkg, path);
+            }
+        }
+
+        public static void WriteCwBeaconExcel(string path, List<CwBeaconRecord> beacons, List<string> rawLogs)
+        {
+            using (var pkg = new ExcelPackage())
+            {
+                var ws = pkg.Workbook.Worksheets.Add("CW_Beacon_Telemetry");
+                string[] hdrs = {
+                    "SN", "Timestamp (UTC)", "Elapsed (s)", "Interval (s)", "CW Type",
+                    "Callsign OK", "Complete OK", "RSSI (dBm)",
+                    "Bat Voltage (V)", "Solar Voltage (V)",
+                    "Antenna Temp (C)", "Battery Temp (C)", "BPB Temp (C)",
+                    "3V3 Current (A)", "Solar Current (A)", "Battery Current (A)",
+                    "Flag1", "Flag2", "Decoded CW Beacon Text"
+                };
+                for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
+                StyleHeaderRow(ws, hdrs.Length, Color.FromArgb(21, 128, 61));
+
+                int r = 2;
+                foreach (var b in beacons)
+                {
+                    ws.Cells[r, 1].Value = b.Index;
+                    ws.Cells[r, 2].Value = b.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss");
+                    ws.Cells[r, 3].Value = b.ElapsedSec;
+                    if (b.IntervalSec.HasValue) ws.Cells[r, 4].Value = b.IntervalSec.Value;
+                    ws.Cells[r, 5].Value = b.CwType ?? "";
+                    ws.Cells[r, 6].Value = b.CallsignOk ? "YES" : "NO";
+                    ws.Cells[r, 7].Value = b.CompleteOk ? "YES" : "PARTIAL";
+                    if (b.RssiDbm.HasValue) ws.Cells[r, 8].Value = b.RssiDbm.Value;
+                    if (b.BatV.HasValue) ws.Cells[r, 9].Value = b.BatV.Value;
+                    if (b.SolV.HasValue) ws.Cells[r, 10].Value = b.SolV.Value;
+                    if (b.AntT.HasValue) ws.Cells[r, 11].Value = b.AntT.Value;
+                    if (b.BatT.HasValue) ws.Cells[r, 12].Value = b.BatT.Value;
+                    if (b.BpbT.HasValue) ws.Cells[r, 13].Value = b.BpbT.Value;
+                    if (b.I3V3.HasValue) ws.Cells[r, 14].Value = b.I3V3.Value;
+                    if (b.SolI.HasValue) ws.Cells[r, 15].Value = b.SolI.Value;
+                    if (b.BatI.HasValue) ws.Cells[r, 16].Value = b.BatI.Value;
+                    if (b.Flag1.HasValue) ws.Cells[r, 17].Value = b.Flag1.Value;
+                    if (b.Flag2.HasValue) ws.Cells[r, 18].Value = b.Flag2.Value;
+                    ws.Cells[r, 19].Value = b.RawText ?? "";
+                    r++;
+                }
+                ApplyBordersAndAutoFit(ws);
+
+                var wsRaw = pkg.Workbook.Worksheets.Add("CW_Raw_Log");
+                wsRaw.Cells[1, 1].Value = "SN";
+                wsRaw.Cells[1, 2].Value = "Raw CW Serial / Decoder Log";
+                StyleHeaderRow(wsRaw, 2, Color.FromArgb(51, 65, 85));
+                int rr = 2;
+                if (rawLogs != null)
+                {
+                    foreach (var line in rawLogs)
+                    {
+                        wsRaw.Cells[rr, 1].Value = rr - 1;
+                        wsRaw.Cells[rr, 2].Value = line;
+                        rr++;
+                    }
+                }
+                ApplyBordersAndAutoFit(wsRaw, 100);
+
+                SavePackageSafe(pkg, path);
+            }
+        }
+
+        public static void WriteHkExcel(string path, List<HkTelemetryRecord> records, PacketLossStats loss)
+        {
+            using (var pkg = new ExcelPackage())
+            {
+                var ws = pkg.Workbook.Worksheets.Add("HK_Decoded_Data");
+                string[] hdrs = {
+                    "SN", "Timestamp (UTC)", "Elapsed (s)", "Seq #", "Expected Seq", "Lost Before", "Packet Loss Status",
+                    "Pkt Time (ms)", "Total Sent", "RSSI (dBm)",
+                    "Bat Voltage (V)", "Solar Voltage (V)", "Bus Voltage (V)",
+                    "SP5 (V)", "SP4 (V)", "SP3 (V)", "SP1 (V)", "SP2 (V)",
+                    "Antenna Temp (C)", "Battery Temp (C)", "BPB Temp (C)",
+                    "Unreg Current (A)", "3V3 Current (A)", "5V Current (A)", "Battery Current (A)",
+                    "SP1 Current (A)", "SP2 Current (A)", "SP3 Current (A)", "SP4 Current (A)", "SP5 Current (A)", "Bus Current (A)",
+                    "Flag1", "Flag2",
+                    "Gyro X (c-dps)", "Gyro Y (c-dps)", "Gyro Z (c-dps)",
+                    "Mag X (uT)", "Mag Y (uT)", "Mag Z (uT)",
+                    "Footer1 (AA55)", "Footer2 (BB66)", "EndFooter (AACC)", "All Footers OK", "CRC-16", "Raw Hex (128B)"
+                };
+                for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
+                StyleHeaderRow(ws, hdrs.Length, Color.FromArgb(29, 78, 216));
+
+                var wsRaw = pkg.Workbook.Worksheets.Add("HK_Raw_128B");
+                wsRaw.Cells[1, 1].Value = "SN";
+                wsRaw.Cells[1, 2].Value = "Timestamp (UTC)";
+                wsRaw.Cells[1, 3].Value = "Seq #";
+                wsRaw.Cells[1, 4].Value = "Raw Data (128 Bytes Hex)";
+                StyleHeaderRow(wsRaw, 4, Color.FromArgb(51, 65, 85));
+
+                int r = 2;
+                foreach (var rec in records)
+                {
+                    var p = rec.Packet;
+                    if (p == null) continue;
+                    ws.Cells[r, 1].Value = r - 1;
+                    ws.Cells[r, 2].Value = rec.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                    ws.Cells[r, 3].Value = rec.ElapsedSec;
+                    ws.Cells[r, 4].Value = p.Seq;
+                    if (rec.ExpectedSeq.HasValue) ws.Cells[r, 5].Value = rec.ExpectedSeq.Value;
+                    ws.Cells[r, 6].Value = rec.LostBefore;
+                    ws.Cells[r, 7].Value = rec.LossStatus ?? "OK";
+                    if (rec.LostBefore > 0)
+                    {
+                        ws.Cells[r, 6, r, 7].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                        ws.Cells[r, 6, r, 7].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
+                    }
+                    ws.Cells[r, 8].Value = p.TimestampMs;
+                    ws.Cells[r, 9].Value = p.TotalSent;
+                    if (rec.RssiDbm.HasValue) ws.Cells[r, 10].Value = rec.RssiDbm.Value;
+
+                    ws.Cells[r, 11].Value = p.BatV;
+                    ws.Cells[r, 12].Value = p.SolV;
+                    ws.Cells[r, 13].Value = p.BusV;
+                    ws.Cells[r, 14].Value = p.SP5V;
+                    ws.Cells[r, 15].Value = p.SP4V;
+                    ws.Cells[r, 16].Value = p.SP3V;
+                    ws.Cells[r, 17].Value = p.SP1V;
+                    ws.Cells[r, 18].Value = p.SP2V;
+                    ws.Cells[r, 19].Value = p.AntT;
+                    ws.Cells[r, 20].Value = p.BatT;
+                    ws.Cells[r, 21].Value = p.BPBT;
+
+                    ws.Cells[r, 22].Value = p.UnregI;
+                    ws.Cells[r, 23].Value = p.I3V3;
+                    ws.Cells[r, 24].Value = p.I5V;
+                    ws.Cells[r, 25].Value = p.BatI;
+                    ws.Cells[r, 26].Value = p.SP1I;
+                    ws.Cells[r, 27].Value = p.SP2I;
+                    ws.Cells[r, 28].Value = p.SP3I;
+                    ws.Cells[r, 29].Value = p.SP4I;
+                    ws.Cells[r, 30].Value = p.SP5I;
+                    ws.Cells[r, 31].Value = p.BusI;
+
+                    ws.Cells[r, 32].Value = p.Flag1;
+                    ws.Cells[r, 33].Value = p.Flag2;
+
+                    ws.Cells[r, 34].Value = p.GyroX;
+                    ws.Cells[r, 35].Value = p.GyroY;
+                    ws.Cells[r, 36].Value = p.GyroZ;
+                    ws.Cells[r, 37].Value = p.MagX;
+                    ws.Cells[r, 38].Value = p.MagY;
+                    ws.Cells[r, 39].Value = p.MagZ;
+
+                    ws.Cells[r, 40].Value = p.Footer1Ok ? "OK (0xAA55)" : $"BAD (0x{p.Footer1:X4})";
+                    ws.Cells[r, 41].Value = p.Footer2Ok ? "OK (0xBB66)" : $"BAD (0x{p.Footer2:X4})";
+                    ws.Cells[r, 42].Value = p.EndFooterOk ? "OK (0xAACC)" : $"BAD (0x{p.EndFooter:X4})";
+                    ws.Cells[r, 43].Value = p.IsAllValid ? "YES" : "NO";
+                    ws.Cells[r, 44].Value = $"0x{p.CRC16:X4}";
+                    ws.Cells[r, 45].Value = p.RawHex;
+
+                    wsRaw.Cells[r, 1].Value = r - 1;
+                    wsRaw.Cells[r, 2].Value = rec.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                    wsRaw.Cells[r, 3].Value = p.Seq;
+                    wsRaw.Cells[r, 4].Value = p.RawHex;
+                    r++;
+                }
+
+                ApplyBordersAndAutoFit(ws);
+                ApplyBordersAndAutoFit(wsRaw, 90);
+
+                var wsLoss = pkg.Workbook.Worksheets.Add("Packet_Loss_Summary");
+                WriteLossStatsTable(wsLoss, 1, new[] { loss ?? ComputeHkLossStats(records) });
+                ApplyBordersAndAutoFit(wsLoss);
+
+                SavePackageSafe(pkg, path);
+            }
+        }
+
+        public static void WriteCameraExcel(string path, List<CameraChunkRecord> chunks, PacketLossStats loss, byte[] reassembledImage = null)
+        {
+            using (var pkg = new ExcelPackage())
+            {
+                var ws = pkg.Workbook.Worksheets.Add("Camera_Chunks");
+                string[] hdrs = {
+                    "SN", "Timestamp (UTC)", "Elapsed (s)", "Packet #", "Total Expected",
+                    "Lost Before", "Packet Loss Status", "Offset (Hex)", "Offset (Dec)",
+                    "Data Len (B)", "Status Byte", "JPEG SOI", "JPEG EOI", "RSSI (dBm)", "Raw Chunk Data (Hex)"
+                };
+                for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
+                StyleHeaderRow(ws, hdrs.Length, Color.FromArgb(13, 148, 136));
+
+                int r = 2;
+                foreach (var ch in chunks)
+                {
+                    ws.Cells[r, 1].Value = r - 1;
+                    ws.Cells[r, 2].Value = ch.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                    ws.Cells[r, 3].Value = ch.ElapsedSec;
+                    ws.Cells[r, 4].Value = ch.PktNum;
+                    ws.Cells[r, 5].Value = ch.TotalPkts;
+                    ws.Cells[r, 6].Value = ch.LostBefore;
+                    ws.Cells[r, 7].Value = ch.LossStatus ?? "OK";
+                    if (ch.LostBefore > 0)
+                    {
+                        ws.Cells[r, 6, r, 7].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                        ws.Cells[r, 6, r, 7].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
+                    }
+                    ws.Cells[r, 8].Value = $"0x{ch.Offset:X4}";
+                    ws.Cells[r, 9].Value = ch.Offset;
+                    ws.Cells[r, 10].Value = ch.DataLen;
+                    ws.Cells[r, 11].Value = ch.Status;
+                    ws.Cells[r, 12].Value = ch.HasSoi ? "YES (FFD8)" : "";
+                    ws.Cells[r, 13].Value = ch.HasEoi ? "YES (FFD9)" : "";
+                    if (ch.RssiDbm.HasValue) ws.Cells[r, 14].Value = ch.RssiDbm.Value;
+                    ws.Cells[r, 15].Value = ch.RawHex ?? "";
+                    r++;
+                }
+                ApplyBordersAndAutoFit(ws, 85);
+
+                var wsLoss = pkg.Workbook.Worksheets.Add("Packet_Loss_Summary");
+                var computed = loss ?? ComputeIndexedLossStats("CAMERA", chunks.Select(c => c.PktNum), chunks.Select(c => c.TotalPkts));
+                WriteLossStatsTable(wsLoss, 1, new[] { computed });
+
+                wsLoss.Cells[5, 1].Value = "Reassembled Image Bytes";
+                wsLoss.Cells[5, 2].Value = reassembledImage != null ? reassembledImage.Length : 0;
+                wsLoss.Cells[6, 1].Value = "JPEG SOI (FF D8) Found";
+                wsLoss.Cells[6, 2].Value = chunks.Any(c => c.HasSoi) ? "YES" : "NO";
+                wsLoss.Cells[7, 1].Value = "JPEG EOI (FF D9) Found";
+                wsLoss.Cells[7, 2].Value = chunks.Any(c => c.HasEoi) ? "YES" : "NO";
+                wsLoss.Cells[5, 1, 7, 1].Style.Font.Bold = true;
+                ApplyBordersAndAutoFit(wsLoss);
+
+                SavePackageSafe(pkg, path);
+            }
+        }
+
+        public static void WriteAdcsExcel(
+            string path,
+            List<AdcsSampleRecord> samples,
+            List<FlashChunkRecord> packets,
+            PacketLossStats pktLoss,
+            PacketLossStats sampleLoss)
+        {
+            using (var pkg = new ExcelPackage())
+            {
+                var ws = pkg.Workbook.Worksheets.Add("ADCS_Gyro_Mag_Samples");
+                string[] hdrs = {
+                    "SN", "Timestamp (UTC)", "Elapsed (s)", "Sample Seq #", "Seq Gap Lost",
+                    "Gyro_X (dps)", "Gyro_Y (dps)", "Gyro_Z (dps)", "Gyro_Temp (C)",
+                    "Mag_X (uT)", "Mag_Y (uT)", "Mag_Z (uT)", "Mag_|B| (uT)", "Raw Sample Hex (16B)"
+                };
+                for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
+                StyleHeaderRow(ws, hdrs.Length, Color.FromArgb(37, 99, 235));
+
+                int r = 2;
+                foreach (var s in samples)
+                {
+                    ws.Cells[r, 1].Value = r - 1;
+                    ws.Cells[r, 2].Value = s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                    ws.Cells[r, 3].Value = s.ElapsedSec;
+                    ws.Cells[r, 4].Value = s.Seq;
+                    ws.Cells[r, 5].Value = s.SeqGapLost;
+                    if (s.SeqGapLost > 0)
+                    {
+                        ws.Cells[r, 5].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                        ws.Cells[r, 5].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
+                    }
+                    ws.Cells[r, 6].Value = s.GyroX;
+                    ws.Cells[r, 7].Value = s.GyroY;
+                    ws.Cells[r, 8].Value = s.GyroZ;
+                    ws.Cells[r, 9].Value = s.GyroTemp;
+                    ws.Cells[r, 10].Value = s.MagX;
+                    ws.Cells[r, 11].Value = s.MagY;
+                    ws.Cells[r, 12].Value = s.MagZ;
+                    ws.Cells[r, 13].Value = s.MagB;
+                    ws.Cells[r, 14].Value = s.RawHex ?? "";
+                    r++;
+                }
+                ApplyBordersAndAutoFit(ws);
+
+                var wsPkt = pkg.Workbook.Worksheets.Add("ADCS_Flash_Packets");
+                WriteFlashPacketsSheet(wsPkt, packets);
+
+                var wsLoss = pkg.Workbook.Worksheets.Add("Packet_Loss_Summary");
+                WriteLossStatsTable(wsLoss, 1, new[] {
+                    pktLoss ?? ComputeIndexedLossStats("ADCS_Flash_Packets", packets.Select(p => p.PktNum), packets.Select(p => p.TotalPkts)),
+                    sampleLoss ?? ComputeAdcsSampleLossStats(samples)
+                });
+                ApplyBordersAndAutoFit(wsLoss);
+
+                SavePackageSafe(pkg, path);
+            }
+        }
+
+        public static void WriteEpdmExcel(
+            string path,
+            List<EpdmSampleRecord> samples,
+            List<FlashChunkRecord> packets,
+            PacketLossStats pktLoss)
+        {
+            using (var pkg = new ExcelPackage())
+            {
+                var ws = pkg.Workbook.Worksheets.Add("EPDM_Mag_Samples");
+                string[] hdrs = {
+                    "Frame #", "Timestamp (UTC)", "Elapsed (s)",
+                    "S1_X (uT)", "S1_Y (uT)", "S1_Z (uT)", "S1_|B| (uT)",
+                    "S2_X (uT)", "S2_Y (uT)", "S2_Z (uT)", "S2_|B| (uT)",
+                    "S3_X (uT)", "S3_Y (uT)", "S3_Z (uT)", "S3_|B| (uT)",
+                    "S4_X (uT)", "S4_Y (uT)", "S4_Z (uT)", "S4_|B| (uT)",
+                    "Raw Sample Hex (48B)"
+                };
+                for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
+                StyleHeaderRow(ws, hdrs.Length, Color.FromArgb(124, 58, 237));
+
+                int r = 2;
+                foreach (var s in samples)
+                {
+                    ws.Cells[r, 1].Value = r - 1;
+                    ws.Cells[r, 2].Value = s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                    ws.Cells[r, 3].Value = s.ElapsedSec;
+                    ws.Cells[r, 4].Value = s.S1X; ws.Cells[r, 5].Value = s.S1Y; ws.Cells[r, 6].Value = s.S1Z; ws.Cells[r, 7].Value = s.S1B;
+                    ws.Cells[r, 8].Value = s.S2X; ws.Cells[r, 9].Value = s.S2Y; ws.Cells[r, 10].Value = s.S2Z; ws.Cells[r, 11].Value = s.S2B;
+                    ws.Cells[r, 12].Value = s.S3X; ws.Cells[r, 13].Value = s.S3Y; ws.Cells[r, 14].Value = s.S3Z; ws.Cells[r, 15].Value = s.S3B;
+                    ws.Cells[r, 16].Value = s.S4X; ws.Cells[r, 17].Value = s.S4Y; ws.Cells[r, 18].Value = s.S4Z; ws.Cells[r, 19].Value = s.S4B;
+                    ws.Cells[r, 20].Value = s.RawHex ?? "";
+                    r++;
+                }
+                ApplyBordersAndAutoFit(ws);
+
+                var wsPkt = pkg.Workbook.Worksheets.Add("EPDM_Flash_Packets");
+                WriteFlashPacketsSheet(wsPkt, packets);
+
+                var wsLoss = pkg.Workbook.Worksheets.Add("Packet_Loss_Summary");
+                WriteLossStatsTable(wsLoss, 1, new[] {
+                    pktLoss ?? ComputeIndexedLossStats("EPDM_Flash_Packets", packets.Select(p => p.PktNum), packets.Select(p => p.TotalPkts))
+                });
+                ApplyBordersAndAutoFit(wsLoss);
+
+                SavePackageSafe(pkg, path);
+            }
+        }
+
+        private static void WriteOtherFlashExcel(string path, List<FlashChunkRecord> packets)
+        {
+            using (var pkg = new ExcelPackage())
+            {
+                var ws = pkg.Workbook.Worksheets.Add("Other_Flash_Packets");
+                WriteFlashPacketsSheet(ws, packets);
+                SavePackageSafe(pkg, path);
+            }
+        }
+
+        private static void WriteFlashPacketsSheet(ExcelWorksheet ws, List<FlashChunkRecord> packets)
+        {
+            string[] hdrs = {
+                "SN", "Timestamp (UTC)", "Elapsed (s)", "Mission",
+                "Packet #", "Total Expected", "Lost Before", "Packet Loss Status",
+                "Flash Addr (Hex)", "Data Len (B)", "Status Byte", "RSSI (dBm)", "Raw Packet Data (Hex)"
+            };
+            for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
+            StyleHeaderRow(ws, hdrs.Length, Color.FromArgb(51, 65, 85));
+
+            int r = 2;
+            foreach (var p in packets)
+            {
+                ws.Cells[r, 1].Value = r - 1;
+                ws.Cells[r, 2].Value = p.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                ws.Cells[r, 3].Value = p.ElapsedSec;
+                ws.Cells[r, 4].Value = p.Mission ?? "";
+                ws.Cells[r, 5].Value = p.PktNum;
+                ws.Cells[r, 6].Value = p.TotalPkts;
+                ws.Cells[r, 7].Value = p.LostBefore;
+                ws.Cells[r, 8].Value = p.LossStatus ?? "OK";
+                if (p.LostBefore > 0)
+                {
+                    ws.Cells[r, 7, r, 8].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                    ws.Cells[r, 7, r, 8].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
+                }
+                ws.Cells[r, 9].Value = $"0x{p.FlashAddr:X8}";
+                ws.Cells[r, 10].Value = p.DataLen;
+                ws.Cells[r, 11].Value = p.Status;
+                if (p.RssiDbm.HasValue) ws.Cells[r, 12].Value = p.RssiDbm.Value;
+                ws.Cells[r, 13].Value = p.RawHex ?? "";
+                r++;
+            }
+            ApplyBordersAndAutoFit(ws, 85);
+        }
+
+        private static byte[] ReassembleCameraBytes(List<CameraChunkRecord> chunks)
+        {
+            if (chunks == null || chunks.Count == 0) return null;
+            var dict = new Dictionary<int, byte[]>();
+            foreach (var c in chunks)
+            {
+                if (c.RawBytes == null || c.RawBytes.Length == 0 || IsAllZeroOrAllFf(c.RawBytes)) continue;
+                int idx = (c.Offset > 0 && c.Offset % 128 == 0) ? (int)(c.Offset / 128) : (c.PktNum > 0 ? c.PktNum - 1 : 0);
+                dict[idx] = c.RawBytes;
+            }
+            if (dict.Count == 0) return null;
+
+            int minIdx = dict.Keys.Min();
+            int maxIdx = dict.Keys.Max();
+            using (var ms = new MemoryStream())
+            {
+                for (int i = minIdx; i <= maxIdx; i++)
+                {
+                    if (dict.TryGetValue(i, out byte[] cd)) ms.Write(cd, 0, cd.Length);
+                    else ms.Write(new byte[128], 0, 128);
+                }
+                byte[] assembled = ms.ToArray();
+                int soi = -1, eoi = -1;
+                for (int k = 0; k < assembled.Length - 1; k++)
+                {
+                    if (assembled[k] == 0xFF && assembled[k + 1] == 0xD8 && soi == -1) soi = k;
+                    if (assembled[k] == 0xFF && assembled[k + 1] == 0xD9) eoi = k + 2;
+                }
+                if (soi != -1 && eoi != -1 && eoi > soi)
+                {
+                    byte[] trimmed = new byte[eoi - soi];
+                    Array.Copy(assembled, soi, trimmed, 0, eoi - soi);
+                    return trimmed;
+                }
+                return assembled;
+            }
+        }
+
+        // ====================================================================
+        // UTILITY HELPERS
+        // ====================================================================
+
+        private static bool IsChunkMagic(byte b0, byte b1, out bool isCam)
+        {
+            if ((b0 == 0xFE && b1 == 0xCA) || (b0 == 0xCA && b1 == 0xFE))
+            {
+                isCam = true;
+                return true;
+            }
+            isCam = false;
+            return (b0 == 0xDA && b1 == 0xDB) || (b0 == 0xDB && b1 == 0xDA) ||
+                   (b0 == 0xF0 && b1 == 0xFD) || (b0 == 0xFD && b1 == 0xF0);
+        }
+
+        private static string DetermineFlashMission(ulong addr, byte[] data)
+        {
+            if (addr >= 0x06800000UL && addr < 0x07000000UL) return "EPDM";
+            if (addr >= 0x04000000UL && addr < 0x04800000UL) return "ADCS";
+            if (addr >= 0x04800000UL && addr < 0x05800000UL) return "CAM_RGB";
+            if (addr >= 0x05800000UL && addr < 0x06800000UL) return "CAM_NIR";
+            if (addr >= 0x02000000UL && addr < 0x04000000UL) return "HK_2";
+            if (addr > 0 && addr < 0x02000000UL) return "HK_1";
+
+            // Magic-byte fallback when flash address is 0
+            if (data != null && data.Length >= 4)
+            {
+                string hex = BitConverter.ToString(data).Replace("-", "");
+                if (hex.Contains("4550444D")) return "EPDM";
+                if (hex.Contains("41444353")) return "ADCS";
+            }
+            if (addr == 0 && data != null && data.Length >= 128 &&
+                ((data[32] == 0x55 && data[33] == 0xAA) || (data[32] == 0xAA && data[33] == 0x55)))
+            {
+                return "HK_1";
+            }
+            return "FLASH";
+        }
+
+        private static short ReadInt16BE(string hex, int offset)
+        {
+            return unchecked((short)Convert.ToUInt16(hex.Substring(offset, 4), 16));
+        }
+
+        private static int ReadInt32BE(string hex, int offset)
+        {
+            return unchecked((int)Convert.ToUInt32(hex.Substring(offset, 8), 16));
+        }
+
+        private static bool TryParseDoubleInv(string s, out double val)
+        {
+            return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out val);
+        }
+
+        public static string BytesToSpacedHex(byte[] buf, int offset, int length)
+        {
+            if (buf == null || length <= 0) return "";
+            var sb = new StringBuilder(length * 3);
+            for (int i = 0; i < length; i++)
+            {
+                if (i > 0) sb.Append(' ');
+                sb.AppendFormat("{0:X2}", buf[offset + i]);
+            }
+            return sb.ToString();
+        }
+
+        public static string FormatSpacedHex(string compactHex)
+        {
+            if (string.IsNullOrEmpty(compactHex)) return "";
+            var sb = new StringBuilder(compactHex.Length + compactHex.Length / 2);
+            for (int i = 0; i < compactHex.Length; i += 2)
+            {
+                if (i > 0) sb.Append(' ');
+                sb.Append(compactHex.Substring(i, Math.Min(2, compactHex.Length - i)));
+            }
+            return sb.ToString();
+        }
+
+        private static byte[] HexToBytes(string hex)
+        {
+            hex = Regex.Replace(hex ?? "", @"[^0-9a-fA-F]", "");
+            int n = hex.Length / 2;
+            byte[] b = new byte[n];
+            for (int i = 0; i < n; i++) b[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+            return b;
+        }
+
+        private static bool IsAllZeroOrAllFf(byte[] buf)
+        {
+            if (buf == null || buf.Length == 0) return true;
+            bool z = true, f = true;
+            for (int i = 0; i < buf.Length; i++)
+            {
+                if (buf[i] != 0x00) z = false;
+                if (buf[i] != 0xFF) f = false;
+                if (!z && !f) return false;
+            }
+            return true;
+        }
+
+        private static string BytesToPrintableAscii(byte[] buf, int offset, int len)
+        {
+            var sb = new StringBuilder(len);
+            for (int i = 0; i < len; i++)
+            {
+                byte b = buf[offset + i];
+                sb.Append(b >= 32 && b <= 126 ? (char)b : '.');
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsMostlyPrintable(byte[] buf)
+        {
+            if (buf == null || buf.Length == 0) return false;
+            int printable = 0;
+            for (int i = 0; i < buf.Length; i++)
+            {
+                if ((buf[i] >= 32 && buf[i] <= 126) || buf[i] == 9 || buf[i] == 10 || buf[i] == 13)
+                    printable++;
+            }
+            return printable * 10 >= buf.Length * 8;
+        }
+    }
+}

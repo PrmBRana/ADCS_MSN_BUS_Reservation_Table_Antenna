@@ -51,18 +51,7 @@ namespace OpenBirdsOperation
 
                 Console.WriteLine(result);
 
-                savingLOGRootPath = "../Storage/MSN_LOG";
-                Properties.Settings.Default.savePathLOG = savingLOGRootPath;
-                Properties.Settings.Default.Save();
-
-                LOGRootPath = Properties.Settings.Default.savePathLOG;
-
-                savingLOGRootPath = LOGRootPath;
-
-                if (!Directory.Exists(savingLOGRootPath))
-                {
-                    Directory.CreateDirectory(savingLOGRootPath);
-                }
+                savingLOGRootPath = operationMain.ResolveStorageDir("MSN_LOG");
 
                 string rawRxData = result;
 

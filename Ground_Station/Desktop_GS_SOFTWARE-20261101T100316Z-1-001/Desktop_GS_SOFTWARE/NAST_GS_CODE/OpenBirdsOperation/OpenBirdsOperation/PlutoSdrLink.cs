@@ -48,6 +48,7 @@ namespace OpenBirdsOperation
         private readonly int xmlRpcPort;
 
         public event Action<string> OnTextReceived;
+        public event Action<RawAx25FrameRecord> OnAx25FrameDecoded;
 
         public bool IsConnected => running && txClient != null && txClient.Connected;
 
@@ -250,11 +251,20 @@ namespace OpenBirdsOperation
                         break;
                     }
 
-                    var frames = decNorm.FeedBytes(buf, n);
-                    foreach (byte[] ax25Body in frames)
+                    var frames = decNorm.FeedBytesDetailed(buf, n);
+                    foreach (DecodedAx25Frame df in frames)
                     {
+                        var rec = BuildRawAx25Record(df, lastRssiDb, "PlutoSDR");
+                        var frameHandler = OnAx25FrameDecoded;
+                        if (frameHandler != null && rec != null)
+                        {
+                            try { frameHandler(rec); } catch { }
+                        }
+
+                        if (!df.CrcOk) continue;
+
                         cwMuteUntilTicks = DateTime.UtcNow.Ticks + TimeSpan.TicksPerMillisecond * 1500;
-                        string msg = FormatRxFrame(ax25Body, lastRssiDb);
+                        string msg = FormatRxFrame(df.BodyWithoutFcs, lastRssiDb);
                         if (!string.IsNullOrEmpty(msg))
                         {
                             EmitText(msg);
@@ -675,9 +685,9 @@ namespace OpenBirdsOperation
             }
             else if (plen == 128 && ((pl[32] == 0x55 && pl[33] == 0xAA) || (pl[32] == 0xAA && pl[33] == 0x55)))
             {
-                bool f1ok = (pl[32] == 0x55 && pl[33] == 0xAA);
-                bool f2ok = (pl[70] == 0x66 && pl[71] == 0xBB);
-                bool enok = (pl[126] == 0xCC && pl[127] == 0xAA);
+                bool f1ok = (pl[32] == 0x55 && pl[33] == 0xAA) || (pl[32] == 0xAA && pl[33] == 0x55);
+                bool f2ok = (pl[70] == 0x66 && pl[71] == 0xBB) || (pl[70] == 0xBB && pl[71] == 0x66);
+                bool enok = (pl[126] == 0xAA && pl[127] == 0xCC) || (pl[126] == 0xCC && pl[127] == 0xAA);
                 uint seq = (uint)(pl[72] | (pl[73] << 8) | (pl[74] << 16) | (pl[75] << 24));
                 outSb.AppendLine(">>> [GS RX] HOUSEKEEPING TELEMETRY (128 BYTES) <<<");
                 outSb.AppendFormat(
@@ -749,7 +759,68 @@ namespace OpenBirdsOperation
             return outSb.ToString();
         }
 
-        private class G3ruhAx25Decoder
+        public class DecodedAx25Frame
+        {
+            public byte[] RawBodyWithFcs { get; set; }
+            public byte[] BodyWithoutFcs { get; set; }
+            public ushort RxFcs { get; set; }
+            public ushort CalcFcs { get; set; }
+            public bool CrcOk { get; set; }
+        }
+
+        public static RawAx25FrameRecord BuildRawAx25Record(DecodedAx25Frame df, int rssiDb, string sourceLink = "PlutoSDR")
+        {
+            if (df == null || df.RawBodyWithFcs == null || df.RawBodyWithFcs.Length < 18) return null;
+
+            byte[] rawWithFcs = df.RawBodyWithFcs;
+            byte[] fullWithFlags = new byte[rawWithFcs.Length + 2];
+            fullWithFlags[0] = 0x7E;
+            Buffer.BlockCopy(rawWithFcs, 0, fullWithFlags, 1, rawWithFcs.Length);
+            fullWithFlags[fullWithFlags.Length - 1] = 0x7E;
+
+            var destSb = new StringBuilder(6);
+            for (int i = 0; i < 6; i++)
+            {
+                char ch = (char)((rawWithFcs[i] >> 1) & 0x7F);
+                destSb.Append(ch >= 32 && ch <= 126 ? ch : '?');
+            }
+            int destSsid = (rawWithFcs[6] >> 1) & 0x0F;
+
+            var srcSb = new StringBuilder(6);
+            for (int i = 7; i < 13; i++)
+            {
+                char ch = (char)((rawWithFcs[i] >> 1) & 0x7F);
+                srcSb.Append(ch >= 32 && ch <= 126 ? ch : '?');
+            }
+            int srcSsid = (rawWithFcs[13] >> 1) & 0x0F;
+
+            int plen = Math.Max(0, rawWithFcs.Length - 18);
+            byte[] payload = new byte[plen];
+            if (plen > 0) Buffer.BlockCopy(rawWithFcs, 16, payload, 0, plen);
+
+            return new RawAx25FrameRecord
+            {
+                TimestampUtc = DateTime.UtcNow,
+                SourceLink = sourceLink,
+                DestCall = destSb.ToString().Trim(),
+                DestSsid = destSsid,
+                SrcCall = srcSb.ToString().Trim(),
+                SrcSsid = srcSsid,
+                Control = rawWithFcs[14],
+                Pid = rawWithFcs[15],
+                FcsRx = df.RxFcs,
+                FcsCalc = df.CalcFcs,
+                CrcOk = df.CrcOk,
+                RssiDbm = rssiDb,
+                FullFrameLen = fullWithFlags.Length,
+                PayloadLen = plen,
+                FullAx25Hex = GsExcelLogger.BytesToSpacedHex(fullWithFlags, 0, fullWithFlags.Length),
+                PayloadHex = GsExcelLogger.BytesToSpacedHex(payload, 0, plen),
+                PayloadBytes = payload
+            };
+        }
+
+        public class G3ruhAx25Decoder
         {
             private const uint SyncWordU32 = 0x930B51DEu;
             private readonly bool invert;
@@ -779,7 +850,18 @@ namespace OpenBirdsOperation
 
             public List<byte[]> FeedBytes(byte[] raw, int length)
             {
-                var frames = new List<byte[]>();
+                var detailed = FeedBytesDetailed(raw, length);
+                var okFrames = new List<byte[]>();
+                foreach (var df in detailed)
+                {
+                    if (df.CrcOk && df.BodyWithoutFcs != null) okFrames.Add(df.BodyWithoutFcs);
+                }
+                return okFrames;
+            }
+
+            public List<DecodedAx25Frame> FeedBytesDetailed(byte[] raw, int length)
+            {
+                var frames = new List<DecodedAx25Frame>();
                 for (int i = 0; i < length; i++)
                 {
                     byte b = raw[i];
@@ -821,11 +903,31 @@ namespace OpenBirdsOperation
                                     {
                                         byte[] body = new byte[candidate.Length - 2];
                                         Buffer.BlockCopy(candidate, 0, body, 0, body.Length);
-                                        frames.Add(body);
+                                        frames.Add(new DecodedAx25Frame
+                                        {
+                                            RawBodyWithFcs = candidate,
+                                            BodyWithoutFcs = body,
+                                            RxFcs = calc == rxFcsLe ? rxFcsLe : rxFcsBe,
+                                            CalcFcs = calc,
+                                            CrcOk = true
+                                        });
                                     }
-                                    else if (diagEmit != null && candidate[14] == 0x03 && candidate[15] == 0xF0)
+                                    else if (candidate[14] == 0x03 && candidate[15] == 0xF0)
                                     {
-                                        diagEmit($"[PLUTO RX-DIAG] AX.25 UI frame ({candidate.Length}B) CRC mismatch: rx=0x{rxFcsLe:X4} calc=0x{calc:X4}\r\n");
+                                        if (diagEmit != null)
+                                        {
+                                            diagEmit($"[PLUTO RX-DIAG] AX.25 UI frame ({candidate.Length}B) CRC mismatch: rx=0x{rxFcsLe:X4} calc=0x{calc:X4}\r\n");
+                                        }
+                                        byte[] body = new byte[candidate.Length - 2];
+                                        Buffer.BlockCopy(candidate, 0, body, 0, body.Length);
+                                        frames.Add(new DecodedAx25Frame
+                                        {
+                                            RawBodyWithFcs = candidate,
+                                            BodyWithoutFcs = body,
+                                            RxFcs = rxFcsLe,
+                                            CalcFcs = calc,
+                                            CrcOk = false
+                                        });
                                     }
                                 }
                                 inFrame = true;

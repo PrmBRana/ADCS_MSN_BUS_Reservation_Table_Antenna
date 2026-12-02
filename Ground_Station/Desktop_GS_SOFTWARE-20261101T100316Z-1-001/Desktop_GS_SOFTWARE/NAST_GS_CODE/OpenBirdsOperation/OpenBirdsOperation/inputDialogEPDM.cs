@@ -254,17 +254,7 @@ namespace OpenBirdsOperation
                 string rawEPDMSRx = string.Join("",
                     rTBox_epdm_raw_data.Lines.Select(l => ExtractCleanHex(l)));
 
-                savingEPDMRootPath = "../Storage/EPDM_DETAILS";
-                Properties.Settings.Default.savePathEPDM = savingEPDMRootPath;
-                Properties.Settings.Default.Save();
-
-                EPDMRootPath = Properties.Settings.Default.savePathEPDM;
-                savingEPDMRootPath = EPDMRootPath;
-
-                if (!Directory.Exists(savingEPDMRootPath))
-                {
-                    Directory.CreateDirectory(savingEPDMRootPath);
-                }
+                savingEPDMRootPath = operationMain.ResolveStorageDir("EPDM_DETAILS");
 
                 string time = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
                 string absolutePath = Path.Combine(savingEPDMRootPath, time + "_EPDM_Data_Verification.xlsx");
@@ -285,70 +275,51 @@ namespace OpenBirdsOperation
                 }
                 if (samplePayloads.Count > 0)
                 {
-                    ExcelPackage.LicenseContext = OfficeOpenXml.LicenseContext.NonCommercial;
+                    var sampleRecords = new System.Collections.Generic.List<EpdmSampleRecord>();
                     var summary = new System.Text.StringBuilder();
-                    using (var package = new ExcelPackage(new FileInfo(absolutePath)))
+                    DateTime now = DateTime.UtcNow;
+
+                    for (int fi = 0; fi < samplePayloads.Count; fi++)
                     {
-                        var ws = package.Workbook.Worksheets.Add("EPDM_Mag_Data");
-                        string[] headers = {
-                            "Frame #", "Header",
-                            "S1_X (uT)", "S1_Y (uT)", "S1_Z (uT)",
-                            "S2_X (uT)", "S2_Y (uT)", "S2_Z (uT)",
-                            "S3_X (uT)", "S3_Y (uT)", "S3_Z (uT)",
-                            "S4_X (uT)", "S4_Y (uT)", "S4_Z (uT)",
-                            "Footer", "Raw Hex"
+                        string payload = samplePayloads[fi];
+                        double s1x = ReadInt32BE(payload, 0) / 100.0, s1y = ReadInt32BE(payload, 8) / 100.0, s1z = ReadInt32BE(payload, 16) / 100.0;
+                        double s2x = ReadInt32BE(payload, 24) / 100.0, s2y = ReadInt32BE(payload, 32) / 100.0, s2z = ReadInt32BE(payload, 40) / 100.0;
+                        double s3x = ReadInt32BE(payload, 48) / 100.0, s3y = ReadInt32BE(payload, 56) / 100.0, s3z = ReadInt32BE(payload, 64) / 100.0;
+                        double s4x = ReadInt32BE(payload, 72) / 100.0, s4y = ReadInt32BE(payload, 80) / 100.0, s4z = ReadInt32BE(payload, 88) / 100.0;
+
+                        var sr = new EpdmSampleRecord
+                        {
+                            FrameNum = fi + 1,
+                            TimestampUtc = now,
+                            ElapsedSec = fi,
+                            S1X = s1x, S1Y = s1y, S1Z = s1z, S1B = Math.Round(Math.Sqrt(s1x * s1x + s1y * s1y + s1z * s1z), 4),
+                            S2X = s2x, S2Y = s2y, S2Z = s2z, S2B = Math.Round(Math.Sqrt(s2x * s2x + s2y * s2y + s2z * s2z), 4),
+                            S3X = s3x, S3Y = s3y, S3Z = s3z, S3B = Math.Round(Math.Sqrt(s3x * s3x + s3y * s3y + s3z * s3z), 4),
+                            S4X = s4x, S4Y = s4y, S4Z = s4z, S4B = Math.Round(Math.Sqrt(s4x * s4x + s4y * s4y + s4z * s4z), 4),
+                            RawHex = InsertSpacesAfterEveryTwoBytes(payload)
                         };
-                        for (int c = 0; c < headers.Length; c++)
+                        sampleRecords.Add(sr);
+
+                        if (fi < 3)
                         {
-                            ws.Cells[1, c + 1].Value = headers[c];
+                            summary.AppendLine($"Frame #{fi + 1}: S1 |B|={sr.S1B:F2}, S2 |B|={sr.S2B:F2}, S3 |B|={sr.S3B:F2}, S4 |B|={sr.S4B:F2} uT");
                         }
-                        ws.Row(1).Style.Font.Bold = true;
-
-                        int row = 2;
-                        int frameNum = 1;
-                        foreach (string payload in samplePayloads)
-                        {
-                            ws.Cells[row, 1].Value = frameNum;
-                            ws.Cells[row, 2].Value = "EPDM (4550444D)";
-
-                            if (frameNum <= 3)
-                            {
-                                summary.AppendLine($"Frame #{frameNum}:");
-                            }
-
-                            for (int s = 0; s < 4; s++)
-                            {
-                                int baseOff = s * 24;
-                                double x = ReadInt32BE(payload, baseOff) / 100.0;
-                                double y = ReadInt32BE(payload, baseOff + 8) / 100.0;
-                                double z = ReadInt32BE(payload, baseOff + 16) / 100.0;
-                                ws.Cells[row, 3 + s * 3].Value = x;
-                                ws.Cells[row, 4 + s * 3].Value = y;
-                                ws.Cells[row, 5 + s * 3].Value = z;
-
-                                if (frameNum <= 3)
-                                {
-                                    double mag = Math.Sqrt(x * x + y * y + z * z);
-                                    summary.AppendLine($"  S{s + 1}: X={x:F2} uT, Y={y:F2} uT, Z={z:F2} uT (|B|={mag:F2} uT)");
-                                }
-                            }
-
-                            ws.Cells[row, 15].Value = "FFD9";
-                            ws.Cells[row, 16].Value = InsertSpacesAfterEveryTwoBytes(payload);
-                            row++;
-                            frameNum++;
-                        }
-
-                        ws.Cells[1, 1, row - 1, headers.Length].AutoFitColumns();
-                        package.Save();
                     }
 
-                    MessageBox.Show(
-                        $"Decoded {samplePayloads.Count} EPDM sample(s).\n\n{summary}\nSaved to: {absolutePath}",
-                        "EPDM Decoded Data",
-                        MessageBoxButtons.OK,
+                    var pktLoss = GsExcelLogger.ComputeIndexedLossStats("EPDM_Flash_Packets", _rxPkts, _totalPkts > 0 ? new[] { _totalPkts } : new int[0]);
+                    GsExcelLogger.WriteEpdmExcel(absolutePath, sampleRecords, new System.Collections.Generic.List<FlashChunkRecord>(), pktLoss);
+
+                    DialogResult dr = MessageBox.Show(
+                        $"Decoded {sampleRecords.Count} EPDM sample(s).\n\n{summary}\n" +
+                        $"Flash Packet Loss: {pktLoss.MissingCount} ({pktLoss.LossPercent:F2}%) | Missing: {pktLoss.MissingList}\n" +
+                        $"Saved to: {absolutePath}\n\nOpen Excel file?",
+                        "EPDM Excel Export Complete",
+                        MessageBoxButtons.YesNo,
                         MessageBoxIcon.Information);
-                    this.Close();
+                    if (dr == DialogResult.Yes)
+                    {
+                        try { Process.Start(new ProcessStartInfo { FileName = absolutePath, UseShellExecute = true }); } catch { }
+                    }
                     return;
                 }
 

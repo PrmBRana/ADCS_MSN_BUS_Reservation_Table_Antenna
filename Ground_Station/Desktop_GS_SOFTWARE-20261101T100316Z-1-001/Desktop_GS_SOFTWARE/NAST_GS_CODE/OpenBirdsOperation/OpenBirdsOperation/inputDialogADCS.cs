@@ -250,44 +250,58 @@ namespace OpenBirdsOperation
                     }
                     if (samples.Count > 0)
                     {
-                        savingADCSRootPath = "../Storage/ADCS_DETAILS";
-                        if (!Directory.Exists(savingADCSRootPath)) Directory.CreateDirectory(savingADCSRootPath);
+                        savingADCSRootPath = operationMain.ResolveStorageDir("ADCS_DETAILS");
                         string pathXlsx = Path.Combine(savingADCSRootPath, DateTime.UtcNow.ToString("yyyyMMdd_HHmmss") + "_ADCS_Data_Verification.xlsx");
-                        ExcelPackage.LicenseContext = OfficeOpenXml.LicenseContext.NonCommercial;
-                        using (var pkg = new ExcelPackage(new FileInfo(pathXlsx)))
+                        DateTime now = DateTime.UtcNow;
+                        var sampleRecords = new System.Collections.Generic.List<AdcsSampleRecord>();
+                        ushort? prevSeq = null;
+                        for (int si = 0; si < samples.Count; si++)
                         {
-                            var ws = pkg.Workbook.Worksheets.Add("ADCS_Gyro_Mag");
-                            string[] hdrs = { "Seq", "Gyro_X (dps)", "Gyro_Y (dps)", "Gyro_Z (dps)", "Gyro_Temp (C)", "Mag_X (uT)", "Mag_Y (uT)", "Mag_Z (uT)", "Mag_|B| (uT)", "Raw Hex" };
-                            for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
-                            ws.Row(1).Style.Font.Bold = true;
-                            int row = 2;
-                            foreach (var sh in samples)
+                            string sh = samples[si];
+                            ushort sq = Convert.ToUInt16(sh.Substring(0, 4), 16);
+                            int gap = (prevSeq.HasValue && sq > prevSeq.Value + 1 && (sq - prevSeq.Value) < 10000) ? (sq - prevSeq.Value - 1) : 0;
+                            prevSeq = sq;
+                            double gx = ReadInt16BE(sh, 4) / 100.0;
+                            double gy = ReadInt16BE(sh, 8) / 100.0;
+                            double gz = ReadInt16BE(sh, 12) / 100.0;
+                            double gt = ReadInt16BE(sh, 16) / 100.0;
+                            double mx = ReadInt16BE(sh, 20) / 100.0;
+                            double my = ReadInt16BE(sh, 24) / 100.0;
+                            double mz = ReadInt16BE(sh, 28) / 100.0;
+                            sampleRecords.Add(new AdcsSampleRecord
                             {
-                                ushort sq = Convert.ToUInt16(sh.Substring(0, 4), 16);
-                                double gx = ReadInt16BE(sh, 4) / 100.0;
-                                double gy = ReadInt16BE(sh, 8) / 100.0;
-                                double gz = ReadInt16BE(sh, 12) / 100.0;
-                                double gt = ReadInt16BE(sh, 16) / 100.0;
-                                double mx = ReadInt16BE(sh, 20) / 100.0;
-                                double my = ReadInt16BE(sh, 24) / 100.0;
-                                double mz = ReadInt16BE(sh, 28) / 100.0;
-                                ws.Cells[row, 1].Value = sq;
-                                ws.Cells[row, 2].Value = gx;
-                                ws.Cells[row, 3].Value = gy;
-                                ws.Cells[row, 4].Value = gz;
-                                ws.Cells[row, 5].Value = gt;
-                                ws.Cells[row, 6].Value = mx;
-                                ws.Cells[row, 7].Value = my;
-                                ws.Cells[row, 8].Value = mz;
-                                ws.Cells[row, 9].Value = Math.Sqrt(mx * mx + my * my + mz * mz);
-                                ws.Cells[row, 10].Value = InsertSpacesAfterEveryTwoBytes(sh);
-                                row++;
-                            }
-                            ws.Cells[1, 1, row - 1, hdrs.Length].AutoFitColumns();
-                            pkg.Save();
+                                SampleIndex = si + 1,
+                                TimestampUtc = now,
+                                ElapsedSec = si,
+                                Seq = sq,
+                                SeqGapLost = gap,
+                                GyroX = gx,
+                                GyroY = gy,
+                                GyroZ = gz,
+                                GyroTemp = gt,
+                                MagX = mx,
+                                MagY = my,
+                                MagZ = mz,
+                                MagB = Math.Round(Math.Sqrt(mx * mx + my * my + mz * mz), 4),
+                                RawHex = InsertSpacesAfterEveryTwoBytes(sh)
+                            });
                         }
-                        MessageBox.Show($"Decoded {samples.Count} ADCS sample(s).\nSaved to: {pathXlsx}", "ADCS Decoded Data", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                        this.Close();
+
+                        var pktLoss = GsExcelLogger.ComputeIndexedLossStats("ADCS_Flash_Packets", _rxPkts, _totalPkts > 0 ? new[] { _totalPkts } : new int[0]);
+                        var sampleLoss = GsExcelLogger.ComputeAdcsSampleLossStats(sampleRecords);
+                        GsExcelLogger.WriteAdcsExcel(pathXlsx, sampleRecords, new System.Collections.Generic.List<FlashChunkRecord>(), pktLoss, sampleLoss);
+
+                        DialogResult dr = MessageBox.Show(
+                            $"Decoded {sampleRecords.Count} ADCS sample(s).\n" +
+                            $"Sample Seq Loss: {sampleLoss.MissingCount} ({sampleLoss.LossPercent:F2}%) | Missing: {sampleLoss.MissingList}\n" +
+                            $"Saved to: {pathXlsx}\n\nOpen Excel file?",
+                            "ADCS Excel Export Complete",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Information);
+                        if (dr == DialogResult.Yes)
+                        {
+                            try { Process.Start(new ProcessStartInfo { FileName = pathXlsx, UseShellExecute = true }); } catch { }
+                        }
                         return;
                     }
                 }
@@ -301,18 +315,7 @@ namespace OpenBirdsOperation
 
                 Console.WriteLine(result);
 
-                savingADCSRootPath = "../Storage/ADCS_DETAILS";
-                Properties.Settings.Default.savePathADCS = savingADCSRootPath;
-                Properties.Settings.Default.Save();
-
-                ADCSRootPath = Properties.Settings.Default.savePathADCS;
-
-                savingADCSRootPath = ADCSRootPath;
-
-                if (!Directory.Exists(savingADCSRootPath))
-                {
-                    Directory.CreateDirectory(savingADCSRootPath);
-                }
+                savingADCSRootPath = operationMain.ResolveStorageDir("ADCS_DETAILS");
 
                 string rawRxData = result;
 
