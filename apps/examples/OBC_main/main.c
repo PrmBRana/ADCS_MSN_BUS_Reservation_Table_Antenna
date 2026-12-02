@@ -1552,20 +1552,13 @@ static void push_cam_chunk_to_rb(uint32_t frame_id, const uint8_t *data,
   chunk.is_last  = is_last;
   chunk.is_meta  = is_meta;
 
-  /* Push burst chunk to ring buffer; let littlefs daemon drain to Flash CAM.
-   * NEVER call cam_rb_drain_to_flash() / storage_rb_flush() mid-stream because
-   * that closes and unmounts the active partition while LPUART1 is still active. */
-  int retries = 100;
+  /* Push burst chunk to ring buffer; let dedicated littlefs daemon (PID 4)
+   * write to Flash on its own stack — NEVER mount/write on obc_main's stack! */
+  int retries = 10;
   while (rb_write(&chunk) != 0 && retries-- > 0)
     {
-      storage_rb_drain_one();
+      sem_post(&g_telemetry_sem);
       usleep(2000);
-    }
-
-  if (retries < 0)
-    {
-      storage_rb_drain_one();
-      rb_write(&chunk);
     }
 
   /* Wake littlefs daemon immediately on end-of-frame */

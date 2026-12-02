@@ -74,6 +74,8 @@ static mutex_t             g_flash_io_lock     = NXMUTEX_INITIALIZER;
 static uint8_t             g_active_part       = STORAGE_PART_NONE;
 static int                 g_active_fd         = -1;
 static size_t              g_active_written    = 0;
+static volatile uint32_t   g_prepare_seq       = 0;
+static volatile long       g_last_align_offset = 0;
 
 /* Exported legacy symbols required by apps/include/telemetry_rb.h */
 
@@ -198,6 +200,7 @@ static int storage_open_append_aligned_locked(const struct storage_part_desc_s *
     {
       *out_offset = (long)existing_sz;
     }
+  g_last_align_offset = (long)existing_sz;
 
   printf("[STORAGE %s] Ready to append -> offset=%ld B (skip=%lu pkts, addr=0x%08lX)\n",
          p->name, (long)existing_sz,
@@ -217,6 +220,10 @@ static void storage_write_item_locked(const struct storage_item_s *item)
 
   if (storage_mount_locked(item->part) < 0)
     {
+      if ((item->flags & STORAGE_FLAG_ALIGN128) != 0U)
+        {
+          g_prepare_seq++;
+        }
       return;
     }
 
@@ -230,9 +237,11 @@ static void storage_write_item_locked(const struct storage_item_s *item)
         {
           if (storage_open_append_aligned_locked(p, true, NULL) < 0)
             {
+              g_prepare_seq++;
               return;
             }
         }
+      g_prepare_seq++;
     }
   else if (g_active_fd < 0)
     {
@@ -420,29 +429,50 @@ int storage_prepare_partition(storage_part_t part, bool align128,
 
   storage_rb_init();
 
-  /* Drain any prior queued items first so previous partition is flushed cleanly */
+  /* Always delegate LittleFS mount/align to the dedicated storage daemon task
+   * so caller tasks with large local buffers (e.g. obc_main camera capture)
+   * NEVER run LittleFS mount() on their own stack! */
   if (g_consumer_running)
     {
-      sem_post(&g_storage_items_sem);
-      int retries = 500;
-      while (storage_rb_count() > 0 && retries-- > 0)
+      uint32_t target_seq = g_prepare_seq + 1U;
+      uint8_t flags = align128 ? STORAGE_FLAG_ALIGN128 : STORAGE_FLAG_APPEND;
+      int ret = storage_rb_push(part, flags, NULL, 0);
+      if (ret < 0)
         {
+          return ret;
+        }
+
+      int retries = 500; /* up to 5 seconds for daemon to flush prior part & mount */
+      while (retries-- > 0)
+        {
+          if (align128)
+            {
+              if (g_prepare_seq >= target_seq && storage_rb_count() == 0)
+                {
+                  break;
+                }
+            }
+          else if (storage_rb_count() == 0 && g_active_part == (uint8_t)part)
+            {
+              break;
+            }
           usleep(10000);
         }
-    }
-  else
-    {
-      struct storage_item_s item;
-      nxmutex_lock(&g_flash_io_lock);
-      while (storage_rb_pop_nowait(&item) == 0)
+
+      if (out_offset != NULL)
         {
-          storage_write_item_locked(&item);
+          *out_offset = g_last_align_offset;
         }
-      nxmutex_unlock(&g_flash_io_lock);
+      return (g_active_part == (uint8_t)part && g_active_fd >= 0) ? 0 : -EIO;
     }
 
-  /* Pre-mount, 128B-align, and open target file BEFORE high-speed UART capture begins */
+  /* Standalone fallback (only when storage daemon is not running) */
+  struct storage_item_s item;
   nxmutex_lock(&g_flash_io_lock);
+  while (storage_rb_pop_nowait(&item) == 0)
+    {
+      storage_write_item_locked(&item);
+    }
   int ret = storage_mount_locked(part);
   if (ret == 0)
     {
@@ -450,17 +480,6 @@ int storage_prepare_partition(storage_part_t part, bool align128,
     }
   nxmutex_unlock(&g_flash_io_lock);
   return ret;
-}
-
-void storage_rb_drain_one(void)
-{
-  struct storage_item_s item;
-  if (storage_rb_pop_nowait(&item) == 0)
-    {
-      nxmutex_lock(&g_flash_io_lock);
-      storage_write_item_locked(&item);
-      nxmutex_unlock(&g_flash_io_lock);
-    }
 }
 
 void storage_rb_flush(void)

@@ -77,7 +77,6 @@ int  storage_rb_push(storage_part_t part, uint8_t flags,
 int  storage_rb_count(void);
 int  storage_prepare_partition(storage_part_t part, bool align128,
                                long *out_offset);
-void storage_rb_drain_one(void);     /* Write 1 queued item without unmounting */
 void storage_rb_flush(void);         /* Drain queue & unmount active part    */
 int  storage_consumer_run(void);     /* Dedicated storage daemon main loop   */
 
