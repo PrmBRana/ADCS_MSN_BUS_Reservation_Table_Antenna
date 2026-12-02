@@ -15,6 +15,18 @@ namespace OpenBirdsOperation
         public commandList()
         {
             InitializeComponent();
+            dataGridView1.CellDoubleClick += DataGridView_AnyCellDoubleClick;
+            dataGridView2.CellDoubleClick += DataGridView_AnyCellDoubleClick;
+            dataGridView3.CellDoubleClick += DataGridView_AnyCellDoubleClick;
+            missingPacketDataGridView.CellDoubleClick += DataGridView_AnyCellDoubleClick;
+        }
+
+        private void DataGridView_AnyCellDoubleClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex >= 0)
+            {
+                Button3_Click(sender, EventArgs.Empty);
+            }
         }
 
         public void addCommand(string command, string comments, string remark)

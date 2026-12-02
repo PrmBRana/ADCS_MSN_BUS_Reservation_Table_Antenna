@@ -32,6 +32,13 @@ namespace OpenBirdsOperation
             this.TransmitButton = new System.Windows.Forms.Button();
             this.Command_HEX = new System.Windows.Forms.MaskedTextBox();
             this.CommandLabel = new System.Windows.Forms.Label();
+            this.lblStartAddr = new System.Windows.Forms.Label();
+            this.txtStartAddr = new System.Windows.Forms.TextBox();
+            this.cmbAddrPreset = new System.Windows.Forms.ComboBox();
+            this.lblPktCount = new System.Windows.Forms.Label();
+            this.numPacketCount = new System.Windows.Forms.NumericUpDown();
+            this.lblPktHexPreview = new System.Windows.Forms.Label();
+            this.btnApplyCmdParams = new System.Windows.Forms.Button();
             this.CommentsLabel = new System.Windows.Forms.Label();
             this.Comments = new System.Windows.Forms.Label();
             this.TncPortComboBox = new System.Windows.Forms.ComboBox();
@@ -168,16 +175,17 @@ namespace OpenBirdsOperation
             this.tabPage3.SuspendLayout();
             ((System.ComponentModel.ISupportInitialize)(this.pictureBox2)).BeginInit();
             ((System.ComponentModel.ISupportInitialize)(this.pictureBox3)).BeginInit();
+            ((System.ComponentModel.ISupportInitialize)(this.numPacketCount)).BeginInit();
             this.SuspendLayout();
             // 
             // TransmitButton
             // 
             this.TransmitButton.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
             this.TransmitButton.Font = new System.Drawing.Font("MS UI Gothic", 20F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
-            this.TransmitButton.Location = new System.Drawing.Point(606, 146);
+            this.TransmitButton.Location = new System.Drawing.Point(606, 139);
             this.TransmitButton.Margin = new System.Windows.Forms.Padding(2);
             this.TransmitButton.Name = "TransmitButton";
-            this.TransmitButton.Size = new System.Drawing.Size(136, 57);
+            this.TransmitButton.Size = new System.Drawing.Size(136, 65);
             this.TransmitButton.TabIndex = 1;
             this.TransmitButton.Text = "Transmit";
             this.TransmitButton.UseMnemonic = false;
@@ -189,7 +197,8 @@ namespace OpenBirdsOperation
             this.Command_HEX.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left) 
             | System.Windows.Forms.AnchorStyles.Right)));
             this.Command_HEX.Font = new System.Drawing.Font("MS Gothic", 12.75F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
-            this.Command_HEX.Location = new System.Drawing.Point(159, 111);
+            this.Command_HEX.InsertKeyMode = System.Windows.Forms.InsertKeyMode.Overwrite;
+            this.Command_HEX.Location = new System.Drawing.Point(159, 108);
             this.Command_HEX.Margin = new System.Windows.Forms.Padding(2);
             this.Command_HEX.Mask = ">AA AA AA AA AA AA AA AA AA AA AA AA AA";
             this.Command_HEX.Name = "Command_HEX";
@@ -197,27 +206,125 @@ namespace OpenBirdsOperation
             this.Command_HEX.TabIndex = 2;
             this.Command_HEX.Text = "00000000000000000000000000";
             this.Command_HEX.MaskInputRejected += new System.Windows.Forms.MaskInputRejectedEventHandler(this.Command_HEX_MaskInputRejected);
+            this.Command_HEX.TextChanged += new System.EventHandler(this.Command_HEX_TextChanged);
             // 
             // CommandLabel
             // 
             this.CommandLabel.AutoSize = true;
             this.CommandLabel.Cursor = System.Windows.Forms.Cursors.Default;
             this.CommandLabel.Font = new System.Drawing.Font("MS UI Gothic", 15F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
-            this.CommandLabel.Location = new System.Drawing.Point(8, 114);
+            this.CommandLabel.Location = new System.Drawing.Point(8, 111);
             this.CommandLabel.Margin = new System.Windows.Forms.Padding(2, 0, 2, 0);
             this.CommandLabel.Name = "CommandLabel";
             this.CommandLabel.Size = new System.Drawing.Size(140, 20);
             this.CommandLabel.TabIndex = 3;
             this.CommandLabel.Text = "Command(HEX)";
             // 
+            // lblStartAddr
+            // 
+            this.lblStartAddr.AutoSize = true;
+            this.lblStartAddr.Font = new System.Drawing.Font("Microsoft Sans Serif", 8.5F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.lblStartAddr.Location = new System.Drawing.Point(8, 143);
+            this.lblStartAddr.Name = "lblStartAddr";
+            this.lblStartAddr.Size = new System.Drawing.Size(98, 15);
+            this.lblStartAddr.TabIndex = 57;
+            this.lblStartAddr.Text = "Start Addr (Hex):";
+            // 
+            // txtStartAddr
+            // 
+            this.txtStartAddr.Font = new System.Drawing.Font("Consolas", 10F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.txtStartAddr.Location = new System.Drawing.Point(110, 139);
+            this.txtStartAddr.MaxLength = 14;
+            this.txtStartAddr.Name = "txtStartAddr";
+            this.txtStartAddr.Size = new System.Drawing.Size(92, 23);
+            this.txtStartAddr.TabIndex = 58;
+            this.txtStartAddr.Text = "00000000";
+            this.txtStartAddr.TextChanged += new System.EventHandler(this.txtStartAddr_TextChanged);
+            this.txtStartAddr.Leave += new System.EventHandler(this.txtStartAddr_Leave);
+            // 
+            // cmbAddrPreset
+            // 
+            this.cmbAddrPreset.DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList;
+            this.cmbAddrPreset.Font = new System.Drawing.Font("Microsoft Sans Serif", 8.2F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.cmbAddrPreset.FormattingEnabled = true;
+            this.cmbAddrPreset.Items.AddRange(new object[] {
+            "Custom",
+            "HK_1 (00000000)",
+            "HK_2 (02000000)",
+            "ADCS (04000000)",
+            "CAM_RGB (04800000)",
+            "CAM_NIR (05800000)",
+            "EPDM (06800000)",
+            "DP_M (07000000)",
+            "RSV (07800000)",
+            "Flags (07A00000)",
+            "Size (07C00000)",
+            "Seek (07E00000)"});
+            this.cmbAddrPreset.Location = new System.Drawing.Point(206, 139);
+            this.cmbAddrPreset.Name = "cmbAddrPreset";
+            this.cmbAddrPreset.Size = new System.Drawing.Size(124, 21);
+            this.cmbAddrPreset.TabIndex = 59;
+            this.cmbAddrPreset.SelectedIndexChanged += new System.EventHandler(this.cmbAddrPreset_SelectedIndexChanged);
+            // 
+            // lblPktCount
+            // 
+            this.lblPktCount.AutoSize = true;
+            this.lblPktCount.Font = new System.Drawing.Font("Microsoft Sans Serif", 8.5F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.lblPktCount.Location = new System.Drawing.Point(335, 143);
+            this.lblPktCount.Name = "lblPktCount";
+            this.lblPktCount.Size = new System.Drawing.Size(55, 15);
+            this.lblPktCount.TabIndex = 60;
+            this.lblPktCount.Text = "Packets:";
+            // 
+            // numPacketCount
+            // 
+            this.numPacketCount.Font = new System.Drawing.Font("Consolas", 10F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.numPacketCount.Location = new System.Drawing.Point(392, 139);
+            this.numPacketCount.Maximum = new decimal(new int[] {
+            65535,
+            0,
+            0,
+            0});
+            this.numPacketCount.Name = "numPacketCount";
+            this.numPacketCount.Size = new System.Drawing.Size(76, 23);
+            this.numPacketCount.TabIndex = 61;
+            this.numPacketCount.ValueChanged += new System.EventHandler(this.numPacketCount_ValueChanged);
+            this.numPacketCount.TextChanged += new System.EventHandler(this.numPacketCount_TextChanged);
+            // 
+            // lblPktHexPreview
+            // 
+            this.lblPktHexPreview.AutoSize = true;
+            this.lblPktHexPreview.Font = new System.Drawing.Font("Consolas", 9F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.lblPktHexPreview.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(29)))), ((int)(((byte)(78)))), ((int)(((byte)(216)))));
+            this.lblPktHexPreview.Location = new System.Drawing.Point(471, 143);
+            this.lblPktHexPreview.Name = "lblPktHexPreview";
+            this.lblPktHexPreview.Size = new System.Drawing.Size(64, 14);
+            this.lblPktHexPreview.TabIndex = 62;
+            this.lblPktHexPreview.Text = "(00 00)";
+            // 
+            // btnApplyCmdParams
+            // 
+            this.btnApplyCmdParams.BackColor = System.Drawing.Color.FromArgb(((int)(((byte)(29)))), ((int)(((byte)(78)))), ((int)(((byte)(216)))));
+            this.btnApplyCmdParams.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnApplyCmdParams.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
+            this.btnApplyCmdParams.Font = new System.Drawing.Font("Microsoft Sans Serif", 8.2F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
+            this.btnApplyCmdParams.ForeColor = System.Drawing.Color.White;
+            this.btnApplyCmdParams.Location = new System.Drawing.Point(540, 138);
+            this.btnApplyCmdParams.Name = "btnApplyCmdParams";
+            this.btnApplyCmdParams.Size = new System.Drawing.Size(60, 24);
+            this.btnApplyCmdParams.TabIndex = 63;
+            this.btnApplyCmdParams.Text = "Apply";
+            this.btnApplyCmdParams.UseVisualStyleBackColor = false;
+            this.btnApplyCmdParams.Click += new System.EventHandler(this.btnApplyCmdParams_Click);
+            // 
             // CommentsLabel
             // 
             this.CommentsLabel.AutoSize = true;
-            this.CommentsLabel.Font = new System.Drawing.Font("MS UI Gothic", 15F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
-            this.CommentsLabel.Location = new System.Drawing.Point(8, 146);
+            this.CommentsLabel.Font = new System.Drawing.Font("MS UI Gothic", 14F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
+            this.CommentsLabel.Location = new System.Drawing.Point(8, 174);
             this.CommentsLabel.Margin = new System.Windows.Forms.Padding(2, 0, 2, 0);
             this.CommentsLabel.Name = "CommentsLabel";
-            this.CommentsLabel.Size = new System.Drawing.Size(98, 20);
+            this.CommentsLabel.Size = new System.Drawing.Size(92, 19);
             this.CommentsLabel.TabIndex = 4;
             this.CommentsLabel.Text = "Comments";
             this.CommentsLabel.Click += new System.EventHandler(this.CommentsLabel_Click);
@@ -230,11 +337,11 @@ namespace OpenBirdsOperation
             this.Comments.BackColor = System.Drawing.Color.Gainsboro;
             this.Comments.BorderStyle = System.Windows.Forms.BorderStyle.Fixed3D;
             this.Comments.CausesValidation = false;
-            this.Comments.Font = new System.Drawing.Font("MS UI Gothic", 13F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
-            this.Comments.Location = new System.Drawing.Point(161, 146);
+            this.Comments.Font = new System.Drawing.Font("MS UI Gothic", 12F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
+            this.Comments.Location = new System.Drawing.Point(159, 169);
             this.Comments.Margin = new System.Windows.Forms.Padding(0);
             this.Comments.Name = "Comments";
-            this.Comments.Size = new System.Drawing.Size(439, 57);
+            this.Comments.Size = new System.Drawing.Size(441, 35);
             this.Comments.TabIndex = 5;
             this.Comments.Text = "None";
             this.Comments.Click += new System.EventHandler(this.Coments_Click);
@@ -705,6 +812,13 @@ namespace OpenBirdsOperation
             this.tabPage1.Controls.Add(this.frequencyAddjustValueLavel);
             this.tabPage1.Controls.Add(this.label4);
             this.tabPage1.Controls.Add(this.CommandLabel);
+            this.tabPage1.Controls.Add(this.lblStartAddr);
+            this.tabPage1.Controls.Add(this.txtStartAddr);
+            this.tabPage1.Controls.Add(this.cmbAddrPreset);
+            this.tabPage1.Controls.Add(this.lblPktCount);
+            this.tabPage1.Controls.Add(this.numPacketCount);
+            this.tabPage1.Controls.Add(this.lblPktHexPreview);
+            this.tabPage1.Controls.Add(this.btnApplyCmdParams);
             this.tabPage1.Controls.Add(this.Comments);
             this.tabPage1.Controls.Add(this.Command_HEX);
             this.tabPage1.Controls.Add(this.CommentsLabel);
@@ -747,10 +861,10 @@ namespace OpenBirdsOperation
             this.btn_refresh.BackgroundImage = ((System.Drawing.Image)(resources.GetObject("btn_refresh.BackgroundImage")));
             this.btn_refresh.BackgroundImageLayout = System.Windows.Forms.ImageLayout.Zoom;
             this.btn_refresh.Font = new System.Drawing.Font("MS UI Gothic", 20F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(128)));
-            this.btn_refresh.Location = new System.Drawing.Point(116, 164);
+            this.btn_refresh.Location = new System.Drawing.Point(116, 169);
             this.btn_refresh.Margin = new System.Windows.Forms.Padding(2);
             this.btn_refresh.Name = "btn_refresh";
-            this.btn_refresh.Size = new System.Drawing.Size(36, 39);
+            this.btn_refresh.Size = new System.Drawing.Size(36, 35);
             this.btn_refresh.TabIndex = 50;
             this.btn_refresh.UseMnemonic = false;
             this.btn_refresh.UseVisualStyleBackColor = true;
@@ -1773,6 +1887,7 @@ namespace OpenBirdsOperation
             this.tabPage3.PerformLayout();
             ((System.ComponentModel.ISupportInitialize)(this.pictureBox2)).EndInit();
             ((System.ComponentModel.ISupportInitialize)(this.pictureBox3)).EndInit();
+            ((System.ComponentModel.ISupportInitialize)(this.numPacketCount)).EndInit();
             this.ResumeLayout(false);
             this.PerformLayout();
 
@@ -1782,6 +1897,13 @@ namespace OpenBirdsOperation
         private System.Windows.Forms.Button TransmitButton;
         private System.Windows.Forms.MaskedTextBox Command_HEX;
         private System.Windows.Forms.Label CommandLabel;
+        private System.Windows.Forms.Label lblStartAddr;
+        private System.Windows.Forms.TextBox txtStartAddr;
+        private System.Windows.Forms.ComboBox cmbAddrPreset;
+        private System.Windows.Forms.Label lblPktCount;
+        private System.Windows.Forms.NumericUpDown numPacketCount;
+        private System.Windows.Forms.Label lblPktHexPreview;
+        private System.Windows.Forms.Button btnApplyCmdParams;
         private System.Windows.Forms.Label CommentsLabel;
         private System.Windows.Forms.Label Comments;
         private System.Windows.Forms.ComboBox TncPortComboBox;

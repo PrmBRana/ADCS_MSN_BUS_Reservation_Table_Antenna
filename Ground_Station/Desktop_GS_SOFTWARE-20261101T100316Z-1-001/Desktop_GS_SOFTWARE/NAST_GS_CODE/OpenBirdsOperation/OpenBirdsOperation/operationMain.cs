@@ -24,6 +24,7 @@ namespace OpenBirdsOperation
             set
             {
                 Command_HEX.Text = value;
+                SyncQuickEditFieldsFromCommandHex(true);
             }
             get
             {
@@ -69,6 +70,23 @@ namespace OpenBirdsOperation
         private volatile bool autoSaveDirty = false;
         private volatile bool autoSaveInProgress = false;
         private string autoSaveSessionFolder = null;
+        private bool syncingCmdFields = false;
+
+        private static readonly Tuple<string, uint>[] AddressPresets = new Tuple<string, uint>[]
+        {
+            Tuple.Create("Custom", 0xFFFFFFFFu),
+            Tuple.Create("HK_1 (00000000)", 0x00000000u),
+            Tuple.Create("HK_2 (02000000)", 0x02000000u),
+            Tuple.Create("ADCS (04000000)", 0x04000000u),
+            Tuple.Create("CAM_RGB (04800000)", 0x04800000u),
+            Tuple.Create("CAM_NIR (05800000)", 0x05800000u),
+            Tuple.Create("EPDM (06800000)", 0x06800000u),
+            Tuple.Create("DP_M (07000000)", 0x07000000u),
+            Tuple.Create("RSV (07800000)", 0x07800000u),
+            Tuple.Create("Flags (07A00000)", 0x07A00000u),
+            Tuple.Create("Size (07C00000)", 0x07C00000u),
+            Tuple.Create("Seek (07E00000)", 0x07E00000u)
+        };
 
         private SerialPort TncPort = new SerialPort();
         private SerialPort RadioPort = new SerialPort();
@@ -623,6 +641,11 @@ namespace OpenBirdsOperation
             mTCallSign.Text = call_sign;
 
             TransmitButton.Enabled = false;
+            if (cmbAddrPreset != null && cmbAddrPreset.Items.Count > 0)
+            {
+                cmbAddrPreset.SelectedIndex = 0;
+            }
+            SyncQuickEditFieldsFromCommandHex(true);
 
             try
             {
@@ -3021,29 +3044,275 @@ namespace OpenBirdsOperation
             }
         }
 
+        private byte[] ParseCommandHexBytes()
+        {
+            if (Command_HEX == null) return null;
+            string hexOnly = Regex.Replace(Command_HEX.Text ?? "", @"[^0-9a-fA-F]", "");
+            if (hexOnly.Length < 26) return null;
+            byte[] bytes = new byte[13];
+            for (int i = 0; i < 13; i++)
+            {
+                bytes[i] = Convert.ToByte(hexOnly.Substring(i * 2, 2), 16);
+            }
+            return bytes;
+        }
+
+        private void WriteCommandHexBytes(byte[] bytes)
+        {
+            if (Command_HEX == null || bytes == null || bytes.Length < 13) return;
+            var sb = new StringBuilder(38);
+            for (int i = 0; i < 13; i++)
+            {
+                if (i > 0) sb.Append(' ');
+                sb.AppendFormat("{0:X2}", bytes[i]);
+            }
+            Command_HEX.Text = sb.ToString();
+        }
+
+        private static bool TryParseHexAddress(string raw, out uint addr)
+        {
+            addr = 0;
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string s = raw.Trim();
+            if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) s = s.Substring(2);
+            s = s.Replace(" ", "").Replace("_", "").Replace("-", "");
+            if (s.Length == 0 || s.Length > 8) return false;
+            return uint.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out addr);
+        }
+
+        private void SelectMatchingAddressPreset(uint addr)
+        {
+            if (cmbAddrPreset == null || cmbAddrPreset.Items.Count == 0) return;
+            int matchIdx = 0; // Custom
+            for (int i = 1; i < AddressPresets.Length && i < cmbAddrPreset.Items.Count; i++)
+            {
+                if (AddressPresets[i].Item2 == addr)
+                {
+                    matchIdx = i;
+                    break;
+                }
+            }
+            if (cmbAddrPreset.SelectedIndex != matchIdx)
+            {
+                cmbAddrPreset.SelectedIndex = matchIdx;
+            }
+        }
+
+        public void SyncQuickEditFieldsFromCommandHex(bool forceOverwriteInputs = false)
+        {
+            if (syncingCmdFields) return;
+            byte[] b = ParseCommandHexBytes();
+            if (b == null) return;
+
+            syncingCmdFields = true;
+            try
+            {
+                uint addr = ((uint)b[7] << 24) | ((uint)b[8] << 16) | ((uint)b[9] << 8) | b[10];
+                ushort pkts = (ushort)((b[11] << 8) | b[12]);
+
+                if (txtStartAddr != null && (forceOverwriteInputs || !txtStartAddr.Focused))
+                {
+                    txtStartAddr.Text = addr.ToString("X8");
+                    txtStartAddr.BackColor = SystemColors.Window;
+                }
+                SelectMatchingAddressPreset(addr);
+
+                if (numPacketCount != null && (forceOverwriteInputs || !numPacketCount.Focused))
+                {
+                    decimal v = Math.Min(numPacketCount.Maximum, Math.Max(numPacketCount.Minimum, (decimal)pkts));
+                    if (numPacketCount.Value != v) numPacketCount.Value = v;
+                }
+                if (lblPktHexPreview != null)
+                {
+                    lblPktHexPreview.Text = $"({b[11]:X2} {b[12]:X2})";
+                }
+            }
+            catch { }
+            finally
+            {
+                syncingCmdFields = false;
+            }
+        }
+
+        private void Command_HEX_TextChanged(object sender, EventArgs e)
+        {
+            SyncQuickEditFieldsFromCommandHex(false);
+        }
+
+        private void txtStartAddr_TextChanged(object sender, EventArgs e)
+        {
+            if (syncingCmdFields || txtStartAddr == null) return;
+            if (TryParseHexAddress(txtStartAddr.Text, out uint addr))
+            {
+                txtStartAddr.BackColor = SystemColors.Window;
+                syncingCmdFields = true;
+                try
+                {
+                    SetCommandAddress(addr);
+                    SelectMatchingAddressPreset(addr);
+                }
+                finally
+                {
+                    syncingCmdFields = false;
+                }
+            }
+            else
+            {
+                txtStartAddr.BackColor = Color.FromArgb(254, 226, 226);
+            }
+        }
+
+        private void txtStartAddr_Leave(object sender, EventArgs e)
+        {
+            if (syncingCmdFields || txtStartAddr == null) return;
+            if (TryParseHexAddress(txtStartAddr.Text, out uint addr))
+            {
+                syncingCmdFields = true;
+                try
+                {
+                    txtStartAddr.Text = addr.ToString("X8");
+                    txtStartAddr.BackColor = SystemColors.Window;
+                    SetCommandAddress(addr);
+                    SelectMatchingAddressPreset(addr);
+                }
+                finally
+                {
+                    syncingCmdFields = false;
+                }
+            }
+        }
+
+        private void cmbAddrPreset_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (syncingCmdFields || cmbAddrPreset == null) return;
+            int idx = cmbAddrPreset.SelectedIndex;
+            if (idx <= 0 || idx >= AddressPresets.Length) return;
+
+            uint addr = AddressPresets[idx].Item2;
+            syncingCmdFields = true;
+            try
+            {
+                if (txtStartAddr != null)
+                {
+                    txtStartAddr.Text = addr.ToString("X8");
+                    txtStartAddr.BackColor = SystemColors.Window;
+                }
+                SetCommandAddress(addr);
+            }
+            finally
+            {
+                syncingCmdFields = false;
+            }
+        }
+
+        private void ApplyPacketCountToCommand(ushort count)
+        {
+            syncingCmdFields = true;
+            try
+            {
+                SetCommandPacketNumber(count);
+                if (lblPktHexPreview != null)
+                {
+                    lblPktHexPreview.Text = $"({(count >> 8) & 0xFF:X2} {count & 0xFF:X2})";
+                }
+            }
+            finally
+            {
+                syncingCmdFields = false;
+            }
+        }
+
+        private void numPacketCount_ValueChanged(object sender, EventArgs e)
+        {
+            if (syncingCmdFields || numPacketCount == null) return;
+            ushort count = (ushort)Math.Min(65535, Math.Max(0, (int)numPacketCount.Value));
+            ApplyPacketCountToCommand(count);
+        }
+
+        private void numPacketCount_TextChanged(object sender, EventArgs e)
+        {
+            if (syncingCmdFields || numPacketCount == null) return;
+            string txt = numPacketCount.Text != null ? numPacketCount.Text.Trim() : "";
+            if (int.TryParse(txt, NumberStyles.Integer, CultureInfo.InvariantCulture, out int val) && val >= 0 && val <= 65535)
+            {
+                ApplyPacketCountToCommand((ushort)val);
+            }
+        }
+
+        private void btnApplyCmdParams_Click(object sender, EventArgs e)
+        {
+            if (txtStartAddr != null)
+            {
+                if (!TryParseHexAddress(txtStartAddr.Text, out uint addr))
+                {
+                    MessageBox.Show(
+                        "Invalid Starting Address.\nEnter up to 8 hex digits (e.g. 04000000 or 0x04800000).",
+                        "Invalid Hex Address",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                    txtStartAddr.Focus();
+                    return;
+                }
+                syncingCmdFields = true;
+                try
+                {
+                    txtStartAddr.Text = addr.ToString("X8");
+                    txtStartAddr.BackColor = SystemColors.Window;
+                    SetCommandAddress(addr);
+                    SelectMatchingAddressPreset(addr);
+                }
+                finally
+                {
+                    syncingCmdFields = false;
+                }
+            }
+
+            if (numPacketCount != null)
+            {
+                int val;
+                if (!int.TryParse((numPacketCount.Text ?? "").Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
+                {
+                    val = (int)numPacketCount.Value;
+                }
+                val = Math.Min(65535, Math.Max(0, val));
+                syncingCmdFields = true;
+                try
+                {
+                    numPacketCount.Value = val;
+                    SetCommandPacketNumber((ushort)val);
+                    if (lblPktHexPreview != null)
+                    {
+                        lblPktHexPreview.Text = $"({(val >> 8) & 0xFF:X2} {val & 0xFF:X2})";
+                    }
+                }
+                finally
+                {
+                    syncingCmdFields = false;
+                }
+            }
+        }
+
         public void SetCommandPacketNumber(ushort count)
         {
-            string current = Command_HEX.Text.Trim();
-            string[] parts = current.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 13)
+            byte[] bytes = ParseCommandHexBytes();
+            if (bytes != null)
             {
-                parts[11] = ((count >> 8) & 0xFF).ToString("X2");
-                parts[12] = (count & 0xFF).ToString("X2");
-                Command_HEX.Text = string.Join(" ", parts);
+                bytes[11] = (byte)((count >> 8) & 0xFF);
+                bytes[12] = (byte)(count & 0xFF);
+                WriteCommandHexBytes(bytes);
             }
         }
 
         public void SetCommandAddress(uint addr)
         {
-            string current = Command_HEX.Text.Trim();
-            string[] parts = current.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 13)
+            byte[] bytes = ParseCommandHexBytes();
+            if (bytes != null)
             {
-                parts[7] = ((addr >> 24) & 0xFF).ToString("X2");
-                parts[8] = ((addr >> 16) & 0xFF).ToString("X2");
-                parts[9] = ((addr >> 8) & 0xFF).ToString("X2");
-                parts[10] = (addr & 0xFF).ToString("X2");
-                Command_HEX.Text = string.Join(" ", parts);
+                bytes[7] = (byte)((addr >> 24) & 0xFF);
+                bytes[8] = (byte)((addr >> 16) & 0xFF);
+                bytes[9] = (byte)((addr >> 8) & 0xFF);
+                bytes[10] = (byte)(addr & 0xFF);
+                WriteCommandHexBytes(bytes);
             }
         }
 
