@@ -1882,8 +1882,6 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
       printf("[OBC] Error: UART %s open failed (errno=%d)\n", CAM_UART_DEV, errno);
       printf("[OBC] Power OFF: PC13(MSN), PA12(3V3), PA0(5V)\n");
       obc_msn_power(false);
-      unlink(CAM_FLASH_STORAGE_PATH);
-      unlink(CAM_FLASH_STORAGE_PATH2);
       g_camera_capture_active = false;
       return 0;
     }
@@ -1973,8 +1971,6 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
           printf("[OBC] Power OFF: PC13(MSN), PA12(3V3), PA0(5V)\n");
           close(fd);
           obc_msn_power(false);
-          unlink(CAM_FLASH_STORAGE_PATH);
-          unlink(CAM_FLASH_STORAGE_PATH2);
           g_camera_capture_active = false;
           return 0;
         }
@@ -1984,9 +1980,6 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
       /* Allow ADCS MCU to prepare for command, then clear UART */
       usleep(50000);
       tcflush(fd, TCIOFLUSH);
-
-      unlink(CAM_FLASH_STORAGE_PATH);
-      unlink(CAM_FLASH_STORAGE_PATH2);
 
       /* 3. Send "CAM" (for Dummy Camera) or 0xCA (for Real Camera) over LPUART1 and enter receiving mode */
       if (is_dummy)
@@ -2367,14 +2360,10 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
         }
 
       printf("[OBC] No image received (timeout)\n");
-      unlink(CAM_FLASH_STORAGE_PATH);
-      unlink(CAM_FLASH_STORAGE_PATH2);
       return 0;
     }
 
   printf("[OBC_MAIN] [CAMERA LPUART1] UART open failed, cannot capture camera photo.\n");
-  unlink(CAM_FLASH_STORAGE_PATH);
-  unlink(CAM_FLASH_STORAGE_PATH2);
   g_camera_capture_active = false;
   return 0;
 }
@@ -2460,12 +2449,9 @@ static int ensure_named_partition_mounted(const char *dev, const char *mnt)
           printf("[OBC_MAIN] ERROR: mount(%s -> %s) out of memory (ENOMEM)\n", dev, mnt);
           return -ENOMEM;
         }
-      ret = mount(dev, mnt, "littlefs", 0, "forceformat");
-      if (ret == 0 || errno == EBUSY || errno == EEXIST || errno == ENOTDIR)
-        {
-          return 0;
-        }
-      return -errno;
+      printf("[OBC_MAIN] ERROR: mount(%s -> %s) failed (errno=%d) - preserving flash data (no forceformat)\n",
+             dev, mnt, err);
+      return -err;
     }
   return 0;
 }
@@ -3182,8 +3168,8 @@ static size_t epdm_capture_via_lpuart1(void)
   tcflush(fd, TCIOFLUSH);
   write(fd, "EPDM", 4);
 
-  /* Signal unified storage consumer to start a fresh /mnt/epdm/epdm.bin */
-  storage_rb_push(STORAGE_PART_EPDM, STORAGE_FLAG_TRUNC, NULL, 0);
+  /* Signal unified storage consumer to append new EPDM capture on a 128B boundary */
+  storage_rb_push(STORAGE_PART_EPDM, STORAGE_FLAG_ALIGN128, NULL, 0);
 
   size_t total_rx = 0;
   size_t total_queued = 0;
@@ -3333,7 +3319,7 @@ static size_t adcs_capture_via_lpuart1(void)
   tcflush(fd, TCIOFLUSH);
   write(fd, "ADCS", 4);
 
-  storage_rb_push(STORAGE_PART_ADCS, STORAGE_FLAG_TRUNC, NULL, 0);
+  storage_rb_push(STORAGE_PART_ADCS, STORAGE_FLAG_ALIGN128, NULL, 0);
 
   size_t total_rx = 0;
   size_t total_queued = 0;
@@ -3408,6 +3394,32 @@ static const struct flash_part_desc_s *flash_part_find_by_addr(uint32_t addr, ui
   return NULL;
 }
 
+static uint32_t resolve_partition_addr(uint32_t raw_addr,
+                                       uint32_t default_base,
+                                       uint32_t default_size)
+{
+  /* If raw_addr already falls inside any non-HK1 partition, keep it as-is so
+   * explicit cross-partition or skip addresses (e.g. 0x05800A00) are never
+   * corrupted by adding another partition's base address. */
+  if (raw_addr >= FLASH_PART_HK2_ADDR)
+    {
+      uint32_t rel = 0;
+      if (flash_part_find_by_addr(raw_addr, &rel) != NULL)
+        {
+          return raw_addr;
+        }
+    }
+
+  /* Otherwise, treat raw_addr as a relative offset inside the command's
+   * default partition when it fits within that partition. */
+  if (default_base != 0U && raw_addr < default_size)
+    {
+      return default_base + raw_addr;
+    }
+
+  return raw_addr;
+}
+
 static bool stream_raw_partition_from_flash(const struct flash_part_desc_s *part,
                                             uint32_t rel_offset,
                                             uint16_t num_pkts)
@@ -3417,13 +3429,10 @@ static bool stream_raw_partition_from_flash(const struct flash_part_desc_s *part
       return false;
     }
 
-  if (num_pkts == 0)
-    {
-      num_pkts = 1;
-    }
-
   if (rel_offset >= part->size_bytes)
     {
+      printf("[OBC_MAIN] [FLASH PART %s] Offset 0x%08lX exceeds partition size %lu B\n",
+             part->name, (unsigned long)rel_offset, (unsigned long)part->size_bytes);
       return false;
     }
 
@@ -3449,23 +3458,36 @@ static bool stream_raw_partition_from_flash(const struct flash_part_desc_s *part
   off_t fsz = lseek(fd, 0, SEEK_END);
   if (fsz <= (off_t)rel_offset)
     {
-      printf("[OBC_MAIN] [FLASH PART %s] Empty or offset out of range (size=%ld, off=%lu)\n",
-             part->name, (long)fsz, (unsigned long)rel_offset);
+      printf("[OBC_MAIN] [FLASH PART %s] Empty or offset out of range (size=%ld B, off=%lu B, max_skip=%lu pkts)\n",
+             part->name, (long)fsz, (unsigned long)rel_offset,
+             (unsigned long)(fsz > 0 ? ((uint32_t)(fsz - 1) / FLASH_DATA_LEN) : 0U));
       close(fd);
       umount(part->mnt_path);
       return false;
     }
 
+  uint32_t avail_chunks = (uint32_t)(((uint32_t)fsz - rel_offset + FLASH_DATA_LEN - 1U) / FLASH_DATA_LEN);
+  uint16_t actual_pkts = num_pkts;
+  if (actual_pkts == 0U || (uint32_t)actual_pkts > avail_chunks)
+    {
+      actual_pkts = (avail_chunks > 65535U) ? 65535U : (uint16_t)avail_chunks;
+    }
+
   uint16_t sent = 0;
   lseek(fd, (off_t)rel_offset, SEEK_SET);
 
-  for (uint16_t p = 0; p < num_pkts; p++)
+  printf("[OBC_MAIN] [FLASH PART %s] Reading %u pkts (avail=%lu) from addr=0x%08lX (off=%lu B, file=%ld B)\n",
+         part->name, (unsigned)actual_pkts, (unsigned long)avail_chunks,
+         (unsigned long)(part->base_addr + rel_offset),
+         (unsigned long)rel_offset, (long)fsz);
+
+  for (uint16_t p = 0; p < actual_pkts; p++)
     {
       struct flash_chunk_s chunk;
       memset(&chunk, 0, sizeof(chunk));
       chunk.flash_addr = part->base_addr + rel_offset + (uint32_t)p * FLASH_DATA_LEN;
       chunk.pkt_idx    = p;
-      chunk.total_pkts = num_pkts;
+      chunk.total_pkts = actual_pkts;
       chunk.data_len   = FLASH_DATA_LEN;
       chunk.status     = 0;
 
@@ -3497,7 +3519,7 @@ static bool stream_raw_partition_from_flash(const struct flash_part_desc_s *part
   close(fd);
   umount(part->mnt_path);
   printf("[OBC_MAIN] [FLASH PART %s] Streamed %u/%u packets from 0x%08lX\n",
-         part->name, (unsigned)sent, (unsigned)num_pkts,
+         part->name, (unsigned)sent, (unsigned)actual_pkts,
          (unsigned long)(part->base_addr + rel_offset));
   return (sent > 0);
 }
@@ -3578,123 +3600,99 @@ static void erase_all_flash_partitions(uint8_t mode)
 static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts)
 {
   storage_rb_flush();
-  const char *cam_dev = (start_addr >= FLASH_PART_CAM_NIR_ADDR &&
-                         start_addr < (FLASH_PART_CAM_NIR_ADDR + FLASH_PART_CAM_NIR_SIZE))
-                        ? "/dev/cam_nir" : "/dev/cam_rgb";
-  const char *cam_mnt = (start_addr >= FLASH_PART_CAM_NIR_ADDR &&
-                         start_addr < (FLASH_PART_CAM_NIR_ADDR + FLASH_PART_CAM_NIR_SIZE))
-                        ? "/mnt/cam_nir" : "/mnt/cam_rgb";
-  ensure_named_partition_mounted(cam_dev, cam_mnt);
-  int cam_fd = -1;
-  const char *selected_path = CAM_FLASH_STORAGE_PATH;
-  uint32_t rel_addr = start_addr;
+
+  bool is_nir = false;
+  uint32_t part_base = FLASH_PART_CAM_RGB_ADDR;
+  uint32_t rel_addr  = 0;
 
   /* Partition-based addressing: CAM NIR (0x05800000) or CAM RGB (0x04800000) */
   if (start_addr >= FLASH_PART_CAM_NIR_ADDR &&
       start_addr < (FLASH_PART_CAM_NIR_ADDR + FLASH_PART_CAM_NIR_SIZE))
     {
-      rel_addr = start_addr - FLASH_PART_CAM_NIR_ADDR;
-      cam_fd = open(CAM_FLASH_STORAGE_PATH2, O_RDONLY);
-      if (cam_fd >= 0)
-        {
-          selected_path = CAM_FLASH_STORAGE_PATH2;
-        }
+      is_nir    = true;
+      part_base = FLASH_PART_CAM_NIR_ADDR;
+      rel_addr  = start_addr - FLASH_PART_CAM_NIR_ADDR;
     }
   else if (start_addr >= FLASH_PART_CAM_RGB_ADDR &&
            start_addr < (FLASH_PART_CAM_RGB_ADDR + FLASH_PART_CAM_RGB_SIZE))
     {
-      rel_addr = start_addr - FLASH_PART_CAM_RGB_ADDR;
-      cam_fd = open(CAM_FLASH_STORAGE_PATH, O_RDONLY);
-      if (cam_fd >= 0)
-        {
-          selected_path = CAM_FLASH_STORAGE_PATH;
-        }
+      is_nir    = false;
+      part_base = FLASH_PART_CAM_RGB_ADDR;
+      rel_addr  = start_addr - FLASH_PART_CAM_RGB_ADDR;
     }
   /* Legacy offset >= 0x80000 selects Photo 2 (NIR) directly */
-  else if (start_addr >= 0x80000 && start_addr < FLASH_PART_HK2_ADDR)
+  else if (start_addr >= 0x80000U && start_addr < FLASH_PART_HK2_ADDR)
     {
-      cam_fd = open(CAM_FLASH_STORAGE_PATH2, O_RDONLY);
-      if (cam_fd >= 0)
-        {
-          off_t sz = lseek(cam_fd, 0, SEEK_END);
-          if (sz <= 0)
-            {
-              close(cam_fd);
-              cam_fd = -1;
-            }
-          else
-            {
-              rel_addr = start_addr - 0x80000;
-              selected_path = CAM_FLASH_STORAGE_PATH2;
-            }
-        }
+      is_nir    = true;
+      part_base = FLASH_PART_CAM_NIR_ADDR;
+      rel_addr  = start_addr - 0x80000U;
+    }
+  else if (start_addr < FLASH_PART_CAM_RGB_SIZE)
+    {
+      is_nir    = false;
+      part_base = FLASH_PART_CAM_RGB_ADDR;
+      rel_addr  = start_addr;
+    }
+  else
+    {
+      printf("[OBC_MAIN] >>> [CAMERA FLASH IPC] REJECTED: address 0x%08lX outside CAM RGB/NIR range <<<\n",
+             (unsigned long)start_addr);
+      return false;
     }
 
-  start_addr = rel_addr;
+  const char *cam_dev       = is_nir ? "/dev/cam_nir" : "/dev/cam_rgb";
+  const char *cam_mnt       = is_nir ? "/mnt/cam_nir" : "/mnt/cam_rgb";
+  const char *selected_path = is_nir ? CAM_FLASH_STORAGE_PATH2 : CAM_FLASH_STORAGE_PATH;
 
-  /* Otherwise open Photo 1 (/mnt/camera/capture_01.raw) */
-  if (cam_fd < 0)
+  if (ensure_named_partition_mounted(cam_dev, cam_mnt) < 0)
     {
-      cam_fd = open(CAM_FLASH_STORAGE_PATH, O_RDONLY);
-      if (cam_fd >= 0)
-        {
-          off_t sz = lseek(cam_fd, 0, SEEK_END);
-          if (sz <= 0)
-            {
-              close(cam_fd);
-              cam_fd = -1;
-            }
-          else
-            {
-              selected_path = CAM_FLASH_STORAGE_PATH;
-            }
-        }
+      printf("[OBC_MAIN] >>> [CAMERA FLASH IPC] Failed to mount %s (errno=%d) <<<\n",
+             cam_dev, errno);
+      return false;
     }
 
-  /* Fallback to Photo 2 (/mnt/camera/capture_02.raw) if Photo 1 not found or empty */
-  if (cam_fd < 0)
-    {
-      cam_fd = open(CAM_FLASH_STORAGE_PATH2, O_RDONLY);
-      if (cam_fd >= 0)
-        {
-          off_t sz = lseek(cam_fd, 0, SEEK_END);
-          if (sz <= 0)
-            {
-              close(cam_fd);
-              cam_fd = -1;
-            }
-          else
-            {
-              selected_path = CAM_FLASH_STORAGE_PATH2;
-            }
-        }
-    }
-
+  int cam_fd = open(selected_path, O_RDONLY);
   off_t file_size = 0;
-  uint8_t hdr[2] = { 0, 0 };
-  bool valid_jpeg_hdr = false;
+  uint8_t hdr0[2] = { 0, 0 };
+  uint8_t hdr_rel[2] = { 0, 0 };
+  bool valid_data = false;
+
   if (cam_fd >= 0)
     {
       file_size = lseek(cam_fd, 0, SEEK_END);
-      if (file_size >= 4)
+      if (file_size >= 4 && (uint32_t)file_size > rel_addr)
         {
+          /* Accept if file begins with JPEG SOI OR requested skip offset has valid data */
           lseek(cam_fd, 0, SEEK_SET);
-          if (read(cam_fd, hdr, 2) == 2 && hdr[0] == 0xFF && hdr[1] == 0xD8)
+          if (read(cam_fd, hdr0, 2) == 2 && hdr0[0] == 0xFF && hdr0[1] == 0xD8)
             {
-              valid_jpeg_hdr = true;
+              valid_data = true;
+            }
+          else
+            {
+              lseek(cam_fd, (off_t)rel_addr, SEEK_SET);
+              if (read(cam_fd, hdr_rel, 2) == 2 && hdr_rel[0] == 0xFF && hdr_rel[1] == 0xD8)
+                {
+                  valid_data = true;
+                }
             }
         }
-      lseek(cam_fd, start_addr, SEEK_SET);
+      lseek(cam_fd, (off_t)rel_addr, SEEK_SET);
     }
 
-  /* Check if photo data in Flash is null / empty / invalid */
-  if (cam_fd < 0 || file_size < 4 || !valid_jpeg_hdr || (uint32_t)file_size <= start_addr)
+  /* Check if photo data in Flash is null / empty / offset out of range */
+  if (cam_fd < 0 || file_size < 4 || !valid_data || (uint32_t)file_size <= rel_addr)
     {
       printf("\n[OBC_MAIN] ============================================================\n");
-      printf("[OBC_MAIN] >>> [CAMERA FLASH IPC] REJECTED: FLASH PHOTO DATA IS NULL / EMPTY! <<<\n");
-      printf("[OBC_MAIN]     cam_fd=%d, size=%ld B, valid_soi=%d, start_addr=0x%08lX\n",
-             cam_fd, (long)file_size, (int)valid_jpeg_hdr, (unsigned long)start_addr);
-      printf("[OBC_MAIN]     No valid photo in Flash CAM partition -> Rejecting & leaving ring buffer empty for M0+ NACK\n");
+      printf("[OBC_MAIN] >>> [CAMERA FLASH IPC] REJECTED: EMPTY OR OFFSET OUT OF RANGE! <<<\n");
+      printf("[OBC_MAIN]     file=%s, cam_fd=%d, size=%ld B, valid_soi=%d\n",
+             selected_path, cam_fd, (long)file_size, (int)valid_data);
+      printf("[OBC_MAIN]     req_addr=0x%08lX, rel_off=%lu B (skip=%lu pkts, max_skip=%lu pkts)\n",
+             (unsigned long)(part_base + rel_addr),
+             (unsigned long)rel_addr,
+             (unsigned long)(rel_addr / CAM_CHUNK_SIZE),
+             (unsigned long)(file_size > 0 ? ((uint32_t)(file_size - 1) / CAM_CHUNK_SIZE) : 0U));
+      printf("[OBC_MAIN]     Leaving ring buffer empty for M0+ NACK\n");
       printf("[OBC_MAIN] ============================================================\n\n");
       if (cam_fd >= 0)
         {
@@ -3704,18 +3702,22 @@ static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts
       return false;
     }
 
-  uint16_t avail_chunks = (uint16_t)((file_size - start_addr + CAM_CHUNK_SIZE - 1) / CAM_CHUNK_SIZE);
+  uint32_t avail_chunks = (uint32_t)(((uint32_t)file_size - rel_addr + CAM_CHUNK_SIZE - 1U) / CAM_CHUNK_SIZE);
   uint16_t num_chunks = num_pkts;
-  if (num_chunks == 0 || num_chunks > avail_chunks)
+  if (num_chunks == 0U || (uint32_t)num_chunks > avail_chunks)
     {
-      num_chunks = avail_chunks;
+      num_chunks = (avail_chunks > 65535U) ? 65535U : (uint16_t)avail_chunks;
     }
 
   printf("\n[OBC_MAIN] ============================================================\n");
-  printf("[OBC_MAIN] >>> [CAMERA FLASH IPC] STREAMING PHOTO (REAL/DUMMY) FROM CAM PARTITION (%s) <<<\n",
+  printf("[OBC_MAIN] >>> [CAMERA FLASH IPC] STREAMING PHOTO FROM %s <<<\n",
          selected_path);
-  printf("[OBC_MAIN]     fd=%d (size=%ld B), start=0x%08lX, %u chunks of 128 B -> M0+\n",
-         cam_fd, (long)file_size, (unsigned long)start_addr, (unsigned)num_chunks);
+  printf("[OBC_MAIN]     fd=%d (size=%ld B), addr=0x%08lX (off=%lu B, skip=%lu), %u chunks of 128 B -> M0+\n",
+         cam_fd, (long)file_size,
+         (unsigned long)(part_base + rel_addr),
+         (unsigned long)rel_addr,
+         (unsigned long)(rel_addr / CAM_CHUNK_SIZE),
+         (unsigned)num_chunks);
   printf("[OBC_MAIN] Transport: Shared SRAM2 Ring Buffer + IPCC_CH_FLASH\n");
   printf("[OBC_MAIN] ============================================================\n");
 
@@ -3723,20 +3725,16 @@ static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts
     {
       struct flash_chunk_s chunk;
       memset(&chunk, 0, sizeof(chunk));
-      chunk.flash_addr = start_addr + (uint32_t)p * CAM_CHUNK_SIZE;
+      chunk.flash_addr = part_base + rel_addr + (uint32_t)p * CAM_CHUNK_SIZE;
       chunk.pkt_idx    = p;
       chunk.total_pkts = num_chunks;
       chunk.data_len   = CAM_CHUNK_SIZE;
-      chunk.status     = (cam_fd >= 0) ? 0 : 1;
+      chunk.status     = 0;
 
-      ssize_t n = 0;
-      if (cam_fd >= 0)
-        {
-          n = read(cam_fd, chunk.data, CAM_CHUNK_SIZE);
-        }
+      ssize_t n = read(cam_fd, chunk.data, CAM_CHUNK_SIZE);
       if (n <= 0)
         {
-          printf("[OBC_MAIN] [CAMERA FLASH IPC] Read returned %zd B (null) on chunk %u -> Stopping!\n",
+          printf("[OBC_MAIN] [CAMERA FLASH IPC] Read returned %zd B (EOF) on chunk %u -> Stopping!\n",
                  n, p + 1);
           break;
         }
@@ -3760,7 +3758,7 @@ static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts
         }
 
       ipcc_m4_send(IPCC_CH_FLASH);
-      printf("[OBC_MAIN] [CAM IPC TX] Chunk %u/%u (128B, addr 0x%04lX, read %zd B) -> IPCC_CH_FLASH signaled\n",
+      printf("[OBC_MAIN] [CAM IPC TX] Chunk %u/%u (128B, addr 0x%08lX, read %zd B) -> IPCC_CH_FLASH signaled\n",
              p + 1, (unsigned)num_chunks, (unsigned long)chunk.flash_addr, n);
 
       usleep(10000);
@@ -3789,21 +3787,22 @@ static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts
 
 static bool stream_hk_from_flash(uint32_t start_addr, uint16_t num_pkts)
 {
-  if (num_pkts == 0) num_pkts = 1;
-
   storage_rb_flush();
 
-  const char *hk_dev  = "/dev/hk1";
-  const char *hk_mnt  = "/mnt/hk1";
-  const char *hk_file = "/mnt/hk1/telemetry.bin";
-  uint32_t rel_addr = start_addr;
+  const char *hk_dev   = "/dev/hk1";
+  const char *hk_mnt   = "/mnt/hk1";
+  const char *hk_file  = "/mnt/hk1/telemetry.bin";
+  uint32_t    part_base = FLASH_PART_HK1_ADDR;
+  uint32_t    rel_addr  = start_addr;
+
   if (start_addr >= FLASH_PART_HK2_ADDR &&
       start_addr < (FLASH_PART_HK2_ADDR + FLASH_PART_HK2_SIZE))
     {
-      hk_dev  = "/dev/hk2";
-      hk_mnt  = "/mnt/hk2";
-      hk_file = "/mnt/hk2/imu.bin";
-      rel_addr = start_addr - FLASH_PART_HK2_ADDR;
+      hk_dev    = "/dev/hk2";
+      hk_mnt    = "/mnt/hk2";
+      hk_file   = "/mnt/hk2/imu.bin";
+      part_base = FLASH_PART_HK2_ADDR;
+      rel_addr  = start_addr - FLASH_PART_HK2_ADDR;
     }
 
   ensure_named_partition_mounted(hk_dev, hk_mnt);
@@ -3815,13 +3814,16 @@ static bool stream_hk_from_flash(uint32_t start_addr, uint16_t num_pkts)
       file_size = lseek(fd, 0, SEEK_END);
     }
 
-  if (fd < 0 || file_size < (off_t)FLASH_DATA_LEN)
+  if (fd < 0 || file_size <= 0 || (uint32_t)file_size <= rel_addr)
     {
       printf("\n[OBC_MAIN] ============================================================\n");
-      printf("[OBC_MAIN] >>> [HK FLASH IPC] REJECTED: HK FLASH DATA IS NULL / EMPTY! <<<\n");
-      printf("[OBC_MAIN]     file=%s, fd=%d, size=%ld B, start_addr=0x%08lX\n",
-             hk_file, fd, (long)file_size, (unsigned long)start_addr);
-      printf("[OBC_MAIN]     No HK data in Flash -> Rejecting & leaving ring buffer empty for M0+ NACK\n");
+      printf("[OBC_MAIN] >>> [HK FLASH IPC] REJECTED: EMPTY OR OFFSET OUT OF RANGE! <<<\n");
+      printf("[OBC_MAIN]     file=%s, fd=%d, size=%ld B, req_addr=0x%08lX (off=%lu B, max_skip=%lu)\n",
+             hk_file, fd, (long)file_size,
+             (unsigned long)(part_base + rel_addr),
+             (unsigned long)rel_addr,
+             (unsigned long)(file_size > 0 ? ((uint32_t)(file_size - 1) / FLASH_DATA_LEN) : 0U));
+      printf("[OBC_MAIN]     Leaving ring buffer empty for M0+ NACK\n");
       printf("[OBC_MAIN] ============================================================\n\n");
       if (fd >= 0)
         {
@@ -3831,29 +3833,39 @@ static bool stream_hk_from_flash(uint32_t start_addr, uint16_t num_pkts)
       return false;
     }
 
-  uint32_t avail_records = (uint32_t)(file_size / FLASH_DATA_LEN);
-  uint32_t start_rec     = rel_addr / FLASH_DATA_LEN;
+  uint32_t avail_chunks = (uint32_t)(((uint32_t)file_size - rel_addr + FLASH_DATA_LEN - 1U) / FLASH_DATA_LEN);
+  uint16_t actual_pkts = num_pkts;
+  if (actual_pkts == 0U || (uint32_t)actual_pkts > avail_chunks)
+    {
+      actual_pkts = (avail_chunks > 65535U) ? 65535U : (uint16_t)avail_chunks;
+    }
 
   printf("\n[OBC_MAIN] ============================================================\n");
-  printf("[OBC_MAIN] >>> [HK FLASH IPC] STREAMING HK TELEMETRY FROM FLASH (/mnt/hk/telemetry.bin) <<<\n");
-  printf("[OBC_MAIN]     fd=%d (size=%ld B, %lu stored records), start=0x%08lX, %u chunks of %u B -> M0+\n",
-         fd, (long)file_size, (unsigned long)avail_records,
-         (unsigned long)start_addr, (unsigned)num_pkts, (unsigned)FLASH_DATA_LEN);
+  printf("[OBC_MAIN] >>> [HK FLASH IPC] STREAMING HK TELEMETRY FROM %s <<<\n", hk_file);
+  printf("[OBC_MAIN]     fd=%d (size=%ld B, avail=%lu pkts), addr=0x%08lX (off=%lu B, skip=%lu), %u chunks -> M0+\n",
+         fd, (long)file_size, (unsigned long)avail_chunks,
+         (unsigned long)(part_base + rel_addr),
+         (unsigned long)rel_addr,
+         (unsigned long)(rel_addr / FLASH_DATA_LEN),
+         (unsigned)actual_pkts);
   printf("[OBC_MAIN] Transport: Shared SRAM2 Ring Buffer + IPCC_CH_FLASH\n");
   printf("[OBC_MAIN] ============================================================\n");
 
   uint16_t chunks_sent = 0;
 
-  for (uint16_t p = 0; p < num_pkts; p++)
+  for (uint16_t p = 0; p < actual_pkts; p++)
     {
-      uint32_t rec_idx = (start_rec + p) % avail_records;
-      uint32_t read_offset = rec_idx * FLASH_DATA_LEN;
+      uint32_t read_offset = rel_addr + (uint32_t)p * FLASH_DATA_LEN;
+      if (read_offset >= (uint32_t)file_size)
+        {
+          break;
+        }
 
       struct flash_chunk_s chunk;
       memset(&chunk, 0, sizeof(chunk));
-      chunk.flash_addr = start_addr + (uint32_t)p * FLASH_DATA_LEN;
+      chunk.flash_addr = part_base + read_offset;
       chunk.pkt_idx    = p;
-      chunk.total_pkts = num_pkts;
+      chunk.total_pkts = actual_pkts;
       chunk.data_len   = FLASH_DATA_LEN;
       chunk.status     = 0;
 
@@ -3893,14 +3905,14 @@ static bool stream_hk_from_flash(uint32_t start_addr, uint16_t num_pkts)
       if (retries <= 0)
         {
           printf("[OBC_MAIN] WARNING: Ring buffer full on HK chunk %u/%u\n",
-                 p + 1, (unsigned)num_pkts);
+                 p + 1, (unsigned)actual_pkts);
           break;
         }
 
       chunks_sent++;
       ipcc_m4_send(IPCC_CH_FLASH);
-      printf("[OBC_MAIN] [HK IPC TX] Chunk %u/%u (128B, flash_rec=%lu, addr=0x%04lX) -> IPCC_CH_FLASH signaled\n",
-             p + 1, (unsigned)num_pkts, (unsigned long)rec_idx, (unsigned long)chunk.flash_addr);
+      printf("[OBC_MAIN] [HK IPC TX] Chunk %u/%u (128B, off=%lu, addr=0x%08lX) -> IPCC_CH_FLASH signaled\n",
+             p + 1, (unsigned)actual_pkts, (unsigned long)read_offset, (unsigned long)chunk.flash_addr);
       usleep(10000);
     }
 
@@ -3917,7 +3929,7 @@ static bool stream_hk_from_flash(uint32_t start_addr, uint16_t num_pkts)
     }
 
   printf("[OBC_MAIN] >>> [HK FLASH IPC] %u/%u CHUNKS STREAMED TO M0+ <<<\n\n",
-         (unsigned)chunks_sent, (unsigned)num_pkts);
+         (unsigned)chunks_sent, (unsigned)actual_pkts);
   return true;
 }
 
@@ -3934,18 +3946,37 @@ static void process_ground_commands(void)
         {
           uint32_t addr = SHARED_FLASH_REQ->start_addr;
           uint16_t num_pkts = SHARED_FLASH_REQ->num_chunks;
-          if (num_pkts == 0) num_pkts = 1;
+          uint32_t rel = 0;
+          const struct flash_part_desc_s *part = flash_part_find_by_addr(addr, &rel);
 
-          if (num_pkts == CAM_NUM_CHUNKS || num_pkts >= 10 || addr == 0x00080000)
+          printf("[OBC_MAIN] IPCC_CH_FLASH Request: part=%s addr=0x%08lX (rel=0x%08lX) pkts=%u\n",
+                 part ? part->name : "UNKNOWN",
+                 (unsigned long)addr, (unsigned long)rel, (unsigned)num_pkts);
+
+          if (part != NULL && (part->base_addr == FLASH_PART_CAM_RGB_ADDR ||
+                               part->base_addr == FLASH_PART_CAM_NIR_ADDR))
             {
-              printf("[OBC_MAIN] IPCC_CH_FLASH Camera Image Request: addr=0x%08lX pkts=%u\n", (unsigned long)addr, num_pkts);
               stream_real_camera_from_flash(addr, num_pkts);
               return;
             }
-
-          printf("[OBC_MAIN] IPCC_CH_FLASH Direct HK Request: addr=0x%08lX pkts=%u\n",
-                 (unsigned long)addr, num_pkts);
-          stream_hk_from_flash(addr, num_pkts);
+          else if (part != NULL && (part->base_addr == FLASH_PART_HK1_ADDR ||
+                                    part->base_addr == FLASH_PART_HK2_ADDR))
+            {
+              if (addr == 0x00080000U)
+                {
+                  stream_real_camera_from_flash(addr, num_pkts);
+                }
+              else
+                {
+                  stream_hk_from_flash(addr, num_pkts);
+                }
+              return;
+            }
+          else if (part != NULL)
+            {
+              stream_raw_partition_from_flash(part, rel, num_pkts);
+              return;
+            }
         }
     }
 
@@ -4041,15 +4072,33 @@ static void process_ground_commands(void)
           }
         else if (is_cam_down)
           {
-            uint32_t cam_addr = cmd_addr;
-            if (is_cam_nir_down && cam_addr < FLASH_PART_CAM_NIR_ADDR)
-              {
-                cam_addr += FLASH_PART_CAM_NIR_ADDR;
-              }
-            printf("[OBC] Command: CAMERA %s DOWNLINK (addr=0x%08lX pkts=%u)\n",
+            uint32_t cam_addr = is_cam_nir_down
+              ? resolve_partition_addr(cmd_addr, FLASH_PART_CAM_NIR_ADDR, FLASH_PART_CAM_NIR_SIZE)
+              : resolve_partition_addr(cmd_addr, FLASH_PART_CAM_RGB_ADDR, FLASH_PART_CAM_RGB_SIZE);
+            uint32_t rel = 0;
+            const struct flash_part_desc_s *part = flash_part_find_by_addr(cam_addr, &rel);
+            bool has_data = false;
+
+            printf("[OBC] Command: CAMERA %s DOWNLINK (part=%s addr=0x%08lX rel=0x%08lX pkts=%u)\n",
                    is_cam_nir_down ? "NIR" : "RGB",
-                   (unsigned long)cam_addr, cmd_pkts);
-            bool has_data = stream_real_camera_from_flash(cam_addr, cmd_pkts);
+                   part ? part->name : "UNKNOWN",
+                   (unsigned long)cam_addr, (unsigned long)rel, (unsigned)cmd_pkts);
+
+            if (part != NULL && (part->base_addr == FLASH_PART_CAM_RGB_ADDR ||
+                                 part->base_addr == FLASH_PART_CAM_NIR_ADDR))
+              {
+                has_data = stream_real_camera_from_flash(cam_addr, cmd_pkts);
+              }
+            else if (part != NULL && (part->base_addr == FLASH_PART_HK1_ADDR ||
+                                      part->base_addr == FLASH_PART_HK2_ADDR))
+              {
+                has_data = stream_hk_from_flash(cam_addr, cmd_pkts);
+              }
+            else if (part != NULL)
+              {
+                has_data = stream_raw_partition_from_flash(part, rel, cmd_pkts);
+              }
+
             printf("[OBC] Submitted camera downlink to M0+: %s\n",
                    has_data ? "OK" : "EMPTY");
             ipcc_m4_send(IPCC_CH_COMMAND); /* Notify M0+ command processing complete */
@@ -4082,7 +4131,7 @@ static void process_ground_commands(void)
           {
             uint16_t num_pkts = (cmd_pkts == 0) ? 1 : cmd_pkts;
 
-            /* Live HK (count 0/1 at addr 0): refresh beacon only */
+            /* Live HK (count 0/1 at addr 0 for F2): refresh beacon only */
             if (rx_cmd.cmd[4] == 0xF2 && num_pkts <= 1 && cmd_addr == 0)
               {
                 printf("[OBC_MAIN] Detected LIVE HK (1D D1 F2, pkts=%u) -> beacon telem only\n",
@@ -4094,15 +4143,35 @@ static void process_ground_commands(void)
               }
             else
               {
-                printf("[OBC_MAIN] Detected HK DOWNLOAD (1D D1 %02X): addr=0x%08lX pkts=%u\n",
-                       rx_cmd.cmd[4], (unsigned long)cmd_addr, (unsigned)num_pkts);
+                uint32_t addr = (rx_cmd.cmd[4] == 0xF3)
+                  ? resolve_partition_addr(cmd_addr, FLASH_PART_HK2_ADDR, FLASH_PART_HK2_SIZE)
+                  : resolve_partition_addr(cmd_addr, FLASH_PART_HK1_ADDR, FLASH_PART_HK1_SIZE);
+                uint32_t rel = 0;
+                const struct flash_part_desc_s *part = flash_part_find_by_addr(addr, &rel);
+
+                printf("[OBC_MAIN] Detected HK DOWNLOAD (1D D1 %02X): part=%s addr=0x%08lX pkts=%u\n",
+                       rx_cmd.cmd[4], part ? part->name : "UNKNOWN",
+                       (unsigned long)addr, (unsigned)num_pkts);
                 if (rx_cmd.cmd[4] == 0xF2)
                   {
                     pthread_mutex_lock(&g_beacon_mutex);
                     ipcc_m4_send(IPCC_CH_BEACON);
                     pthread_mutex_unlock(&g_beacon_mutex);
                   }
-                stream_hk_from_flash(cmd_addr, num_pkts);
+                if (part != NULL && (part->base_addr == FLASH_PART_HK1_ADDR ||
+                                     part->base_addr == FLASH_PART_HK2_ADDR))
+                  {
+                    stream_hk_from_flash(addr, num_pkts);
+                  }
+                else if (part != NULL && (part->base_addr == FLASH_PART_CAM_RGB_ADDR ||
+                                          part->base_addr == FLASH_PART_CAM_NIR_ADDR))
+                  {
+                    stream_real_camera_from_flash(addr, num_pkts);
+                  }
+                else if (part != NULL)
+                  {
+                    stream_raw_partition_from_flash(part, rel, num_pkts);
+                  }
                 ipcc_m4_send(IPCC_CH_COMMAND);
               }
           }
@@ -4111,26 +4180,26 @@ static void process_ground_commands(void)
                   (rx_cmd.cmd[3] == 0xD2 && (rx_cmd.cmd[4] == 0xF7 || rx_cmd.cmd[4] == 0xF8))))
           {
             uint32_t addr = cmd_addr;
-            if (rx_cmd.cmd[3] == 0xD1 && rx_cmd.cmd[4] == 0xF4 && addr < FLASH_PART_RSV_ADDR)
+            if (rx_cmd.cmd[3] == 0xD1 && rx_cmd.cmd[4] == 0xF4)
               {
-                addr += FLASH_PART_RSV_ADDR;
+                addr = resolve_partition_addr(cmd_addr, FLASH_PART_RSV_ADDR, FLASH_PART_RSV_SIZE);
               }
-            else if (rx_cmd.cmd[3] == 0xD2 && rx_cmd.cmd[4] == 0xF7 && addr < FLASH_PART_EPDM_ADDR)
+            else if (rx_cmd.cmd[3] == 0xD2 && rx_cmd.cmd[4] == 0xF7)
               {
-                addr += FLASH_PART_EPDM_ADDR;
+                addr = resolve_partition_addr(cmd_addr, FLASH_PART_EPDM_ADDR, FLASH_PART_EPDM_SIZE);
               }
-            else if (rx_cmd.cmd[3] == 0xD2 && rx_cmd.cmd[4] == 0xF8 && addr < FLASH_PART_ADCS_ADDR)
+            else if (rx_cmd.cmd[3] == 0xD2 && rx_cmd.cmd[4] == 0xF8)
               {
-                addr += FLASH_PART_ADCS_ADDR;
+                addr = resolve_partition_addr(cmd_addr, FLASH_PART_ADCS_ADDR, FLASH_PART_ADCS_SIZE);
               }
 
             uint32_t rel = 0;
             const struct flash_part_desc_s *part = flash_part_find_by_addr(addr, &rel);
             uint16_t num_pkts = (cmd_pkts == 0) ? 1 : cmd_pkts;
-            printf("[OBC_MAIN] Partition Read (%02X %02X): part=%s addr=0x%08lX pkts=%u\n",
+            printf("[OBC_MAIN] Partition Read (%02X %02X): part=%s addr=0x%08lX rel=0x%08lX pkts=%u\n",
                    rx_cmd.cmd[3], rx_cmd.cmd[4],
                    part ? part->name : "UNKNOWN",
-                   (unsigned long)addr, (unsigned)num_pkts);
+                   (unsigned long)addr, (unsigned long)rel, (unsigned)num_pkts);
 
             if (part != NULL && (part->base_addr == FLASH_PART_HK1_ADDR ||
                                  part->base_addr == FLASH_PART_HK2_ADDR))

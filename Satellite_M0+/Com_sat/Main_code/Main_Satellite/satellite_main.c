@@ -48,7 +48,7 @@ const RadioConfig_t SatelliteProfile = {
 #define SAT_LISTEN_DURATION_MS  (50UL * 1000UL)  /* 50 seconds per CW interval */
 #define SAT_CMD_HOLD_TIME_MS    (60UL * 1000UL)  /* 60 seconds minimum hold after command */
 /* Timeout for M4 to send first flash/camera chunk via ring buffer */
-#define SAT_M4_RESPONSE_TIMEOUT_MS  (5000UL)     /* 5 seconds max wait for M4 ack */
+#define SAT_M4_RESPONSE_TIMEOUT_MS  (8000UL)     /* 8 seconds max wait for M4 ack */
 /* Real/Dummy camera: M4 performs "CAM" handshake, sends 0xCA or "DUM", and waits up to 30s
  * per photo for FFD8..FFD9 to store in Flash CAM partition.
  * If nothing arrives -> NACK (0xEE 0x05) */
@@ -1135,10 +1135,18 @@ int main(void) {
                         /* ---- ACK Accepted sent FIRST before any data downlink ---- */
                         /* CW beacon remains OFF during entire downlink via s_cmd_service_active=true */
 
-                        if (is_flash_cmd || (is_hk_cmd && num_pkts > 1U)) {
+                        if (is_flash_cmd || (is_hk_cmd && (num_pkts > 1U || addr > 0U || op2 == 0xF3U))) {
                             uart1_printf("\r\n>>> [M0+ DOWNLINK] FLASH/HK DOWNLOAD: addr=0x%08lX pkts=%u <<<\r\n",
                                          (unsigned long)addr, num_pkts);
                             Satellite_Send_Ack_Accepted(SAT_MISSION_HK);
+                            /* Clear any stale IPCC_CH_COMMAND / leftover chunks before forwarding */
+                            if (ipcc_m0_received(IPCC_CH_COMMAND)) {
+                                ipcc_m0_clear(IPCC_CH_COMMAND);
+                            }
+                            {
+                                struct flash_chunk_s stale_c;
+                                while (flash_data_read(&stale_c)) { }
+                            }
                             Sat_Forward_Command_To_M4(payload_ptr, payload_len);
                             {
                                 uint32_t wait_start = HAL_GetTick();
@@ -1163,6 +1171,15 @@ int main(void) {
                             uart1_printf("\r\n>>> [M0+ DOWNLINK] CAM DOWNLOAD: addr=0x%08lX pkts=%u <<<\r\n",
                                          (unsigned long)addr, cam_pkts);
                             Satellite_Send_Ack_Accepted(SAT_MISSION_CAM_RGB);
+
+                            /* Clear any stale IPCC_CH_COMMAND / leftover chunks before forwarding */
+                            if (ipcc_m0_received(IPCC_CH_COMMAND)) {
+                                ipcc_m0_clear(IPCC_CH_COMMAND);
+                            }
+                            {
+                                struct flash_chunk_s stale_c;
+                                while (flash_data_read(&stale_c)) { }
+                            }
 
                             /* Now notify M4 to stream stored photo chunks from flash */
                             Sat_Forward_Command_To_M4(payload_ptr, payload_len);

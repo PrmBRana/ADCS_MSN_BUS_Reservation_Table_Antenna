@@ -1532,6 +1532,10 @@ void Satellite_Handle_Flash_Read(
                     {
                         ipcc_m0_clear(IPCC_CH_FLASH);
                     }
+                    if (chunk.total_pkts > 0 && chunk.total_pkts != num_pkts)
+                    {
+                        num_pkts = chunk.total_pkts;
+                    }
                     break;
                 }
                 CPU2_Delay_Ms(5);

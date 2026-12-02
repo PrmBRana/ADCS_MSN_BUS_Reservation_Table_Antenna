@@ -54,9 +54,10 @@ typedef enum
 
 /* Per-slot action flags (bitmask) */
 
-#define STORAGE_FLAG_APPEND  0x00U  /* Append data to destination file       */
-#define STORAGE_FLAG_TRUNC   0x01U  /* Truncate/recreate file before writing */
-#define STORAGE_FLAG_FINAL   0x02U  /* fsync + close + unmount after writing */
+#define STORAGE_FLAG_APPEND   0x00U  /* Append data to destination file       */
+#define STORAGE_FLAG_TRUNC    0x01U  /* Truncate/recreate file before writing */
+#define STORAGE_FLAG_FINAL    0x02U  /* fsync + close + unmount after writing */
+#define STORAGE_FLAG_ALIGN128 0x04U  /* Pad existing file to 128B boundary before appending */
 
 /* Unified ring buffer slot */
 

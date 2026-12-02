@@ -30,21 +30,23 @@ struct storage_part_desc_s
   const char *dev_path;
   const char *mnt_path;
   const char *file_path;
+  uint32_t    base_addr;
+  uint32_t    max_size;
 };
 
 static const struct storage_part_desc_s g_storage_parts[STORAGE_PART_COUNT] =
 {
-  [STORAGE_PART_HK1]       = { "HK1",       "/dev/hk1",       "/mnt/hk1",       "/mnt/hk1/telemetry.bin"      },
-  [STORAGE_PART_HK2]       = { "HK2",       "/dev/hk2",       "/mnt/hk2",       "/mnt/hk2/imu.bin"            },
-  [STORAGE_PART_ADCS]      = { "ADCS",      "/dev/adcs",      "/mnt/adcs",      "/mnt/adcs/adcs.bin"          },
-  [STORAGE_PART_CAM_RGB]   = { "CAM_RGB",   "/dev/cam_rgb",   "/mnt/cam_rgb",   "/mnt/cam_rgb/capture_01.raw" },
-  [STORAGE_PART_CAM_NIR]   = { "CAM_NIR",   "/dev/cam_nir",   "/mnt/cam_nir",   "/mnt/cam_nir/capture_02.raw" },
-  [STORAGE_PART_EPDM]      = { "EPDM",      "/dev/epdm",      "/mnt/epdm",      "/mnt/epdm/epdm.bin"          },
-  [STORAGE_PART_DPM]       = { "DPM",       "/dev/dpm",       "/mnt/dpm",       "/mnt/dpm/dpm.bin"            },
-  [STORAGE_PART_RSV_TABLE] = { "RSV_TABLE", "/dev/rsv_table", "/mnt/rsv_table", "/mnt/rsv_table/rsv.bin"      },
-  [STORAGE_PART_IMP_FLAGS] = { "IMP_FLAGS", "/dev/imp_flags", "/mnt/imp_flags", "/mnt/imp_flags/flags.bin"    },
-  [STORAGE_PART_PART_SIZE] = { "PART_SIZE", "/dev/part_size", "/mnt/part_size", "/mnt/part_size/size.bin"     },
-  [STORAGE_PART_SEEK_PTR]  = { "SEEK_PTR",  "/dev/seek_ptr",  "/mnt/seek_ptr",  "/mnt/seek_ptr/seek.bin"      },
+  [STORAGE_PART_HK1]       = { "HK1",       "/dev/hk1",       "/mnt/hk1",       "/mnt/hk1/telemetry.bin",      0x00000000U, 30U * 1024U * 1024U },
+  [STORAGE_PART_HK2]       = { "HK2",       "/dev/hk2",       "/mnt/hk2",       "/mnt/hk2/imu.bin",            0x02000000U, 30U * 1024U * 1024U },
+  [STORAGE_PART_ADCS]      = { "ADCS",      "/dev/adcs",      "/mnt/adcs",      "/mnt/adcs/adcs.bin",          0x04000000U,  7U * 1024U * 1024U },
+  [STORAGE_PART_CAM_RGB]   = { "CAM_RGB",   "/dev/cam_rgb",   "/mnt/cam_rgb",   "/mnt/cam_rgb/capture_01.raw", 0x04800000U, 15U * 1024U * 1024U },
+  [STORAGE_PART_CAM_NIR]   = { "CAM_NIR",   "/dev/cam_nir",   "/mnt/cam_nir",   "/mnt/cam_nir/capture_02.raw", 0x05800000U, 15U * 1024U * 1024U },
+  [STORAGE_PART_EPDM]      = { "EPDM",      "/dev/epdm",      "/mnt/epdm",      "/mnt/epdm/epdm.bin",          0x06800000U,  7U * 1024U * 1024U },
+  [STORAGE_PART_DPM]       = { "DPM",       "/dev/dpm",       "/mnt/dpm",       "/mnt/dpm/dpm.bin",            0x07000000U,  7U * 1024U * 1024U },
+  [STORAGE_PART_RSV_TABLE] = { "RSV_TABLE", "/dev/rsv_table", "/mnt/rsv_table", "/mnt/rsv_table/rsv.bin",      0x07800000U,  1U * 1024U * 1024U },
+  [STORAGE_PART_IMP_FLAGS] = { "IMP_FLAGS", "/dev/imp_flags", "/mnt/imp_flags", "/mnt/imp_flags/flags.bin",    0x07A00000U,  1U * 1024U * 1024U },
+  [STORAGE_PART_PART_SIZE] = { "PART_SIZE", "/dev/part_size", "/mnt/part_size", "/mnt/part_size/size.bin",     0x07C00000U,  1U * 1024U * 1024U },
+  [STORAGE_PART_SEEK_PTR]  = { "SEEK_PTR",  "/dev/seek_ptr",  "/mnt/seek_ptr",  "/mnt/seek_ptr/seek.bin",      0x07E00000U,  1U * 1024U * 1024U },
 };
 
 /* ========================================================================= */
@@ -142,19 +144,9 @@ static int storage_mount_locked(uint8_t part)
           return -ENOMEM;
         }
 
-      printf("[STORAGE] WARN: autoformat %s failed (errno=%d), trying forceformat...\n",
+      printf("[STORAGE] ERROR: mount(%s) autoformat failed (errno=%d) - preserving flash data (no forceformat)\n",
              p->dev_path, err);
-      ret = mount(p->dev_path, p->mnt_path, "littlefs", 0, "forceformat");
-      if (ret < 0)
-        {
-          err = errno;
-          if (err != EBUSY && err != EEXIST && err != ENOTDIR)
-            {
-              printf("[STORAGE] ERROR: forceformat %s failed (errno=%d)\n",
-                     p->dev_path, err);
-              return -err;
-            }
-        }
+      return -err;
     }
 
   g_active_part = part;
@@ -176,9 +168,9 @@ static void storage_write_item_locked(const struct storage_item_s *item)
       return;
     }
 
-  /* Truncate / open new file when requested */
+  /* Start a new 128-byte-aligned capture appended continuously (NEVER erase/truncate) */
 
-  if ((item->flags & STORAGE_FLAG_TRUNC) != 0U)
+  if ((item->flags & STORAGE_FLAG_ALIGN128) != 0U)
     {
       if (g_active_fd >= 0)
         {
@@ -187,45 +179,47 @@ static void storage_write_item_locked(const struct storage_item_s *item)
           g_active_fd = -1;
         }
 
-      g_active_written = 0;
-      g_active_fd = open(p->file_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-      if (g_active_fd < 0)
-        {
-          /* Recover from corrupt FS by forceformatting once */
-          umount(p->mnt_path);
-          g_active_part = STORAGE_PART_NONE;
-          if (mount(p->dev_path, p->mnt_path, "littlefs", 0, "forceformat") == 0)
-            {
-              g_active_part = item->part;
-              g_active_fd = open(p->file_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-            }
-        }
+      struct stat st;
+      off_t existing_sz = (stat(p->file_path, &st) == 0) ? st.st_size : 0;
 
+      g_active_written = 0;
+      g_active_fd = open(p->file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
       if (g_active_fd < 0)
         {
-          printf("[STORAGE] ERROR: open(%s, TRUNC) failed (errno=%d)\n",
+          printf("[STORAGE] ERROR: open(%s, APPEND) failed (errno=%d) - preserving existing data\n",
                  p->file_path, errno);
           storage_close_and_unmount_locked();
           return;
         }
-    }
-  else if (g_active_fd < 0)
-    {
-      g_active_fd = open(p->file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
-      if (g_active_fd < 0)
+
+      /* Zero-pad previous capture to a 128-byte packet boundary so Skip*128 lands cleanly */
+      if (existing_sz > 0)
         {
-          umount(p->mnt_path);
-          g_active_part = STORAGE_PART_NONE;
-          if (mount(p->dev_path, p->mnt_path, "littlefs", 0, "forceformat") == 0)
+          uint32_t rem = (uint32_t)(existing_sz % 128);
+          if (rem != 0U)
             {
-              g_active_part = item->part;
-              g_active_fd = open(p->file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+              uint8_t pad[128];
+              uint32_t pad_len = 128U - rem;
+              memset(pad, 0x00, pad_len);
+              if (write(g_active_fd, pad, pad_len) == (ssize_t)pad_len)
+                {
+                  existing_sz += (off_t)pad_len;
+                }
             }
         }
 
+      printf("[STORAGE %s] New capture start -> offset=%ld B (skip=%lu pkts, addr=0x%08lX)\n",
+             p->name, (long)existing_sz,
+             (unsigned long)(existing_sz / 128),
+             (unsigned long)(p->base_addr + (uint32_t)existing_sz));
+    }
+  else if (g_active_fd < 0)
+    {
+      /* Always open in continuous APPEND mode (never truncate/erase existing data) */
+      g_active_fd = open(p->file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
       if (g_active_fd < 0)
         {
-          printf("[STORAGE] ERROR: open(%s, APPEND) failed (errno=%d)\n",
+          printf("[STORAGE] ERROR: open(%s, APPEND) failed (errno=%d) - preserving existing data\n",
                  p->file_path, errno);
           storage_close_and_unmount_locked();
           return;
@@ -501,8 +495,8 @@ int rb_write(const struct image_chunk_s *c)
 
   if (c->is_meta)
     {
-      /* Metadata marker signals start of a new image file */
-      flags |= STORAGE_FLAG_TRUNC;
+      /* Metadata marker signals start of a new image appended on a 128B boundary */
+      flags |= STORAGE_FLAG_ALIGN128;
       len    = 0;
     }
 
