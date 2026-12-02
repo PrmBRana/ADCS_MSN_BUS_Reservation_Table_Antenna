@@ -30,7 +30,7 @@
 /* Unified Storage Ring Buffer Definitions                                   */
 /* ========================================================================= */
 
-#define STORAGE_RB_DEPTH    8     /* 8 slots x 256 B = 2 KB RAM (power of 2) */
+#define STORAGE_RB_DEPTH    4     /* 4 slots x 256 B = 1 KB RAM (preserves ~4.8 KB heap for LittleFS) */
 #define STORAGE_CHUNK_SIZE  256   /* Max payload bytes per ring buffer slot  */
 
 /* Destination flash partition tag carried in every ring buffer slot */
@@ -77,6 +77,7 @@ int  storage_rb_push(storage_part_t part, uint8_t flags,
 int  storage_rb_count(void);
 int  storage_prepare_partition(storage_part_t part, bool align128,
                                long *out_offset);
+void storage_set_hold_mount(bool hold); /* Keep pre-mounted partition active during capture wait */
 void storage_rb_flush(void);         /* Drain queue & unmount active part    */
 int  storage_consumer_run(void);     /* Dedicated storage daemon main loop   */
 

@@ -1522,7 +1522,7 @@ static bool check_camera_data_available(void)
  *    immediately follow in the same burst.
  */
 #define CAM_SOI_WAIT_MS           30000
-#define CAM_POST_EOI_SILENCE_MS   500
+#define CAM_POST_EOI_SILENCE_MS   200
 #define CAM_IDLE_TIMEOUT_MS       30000
 #define CAM_TOTAL_TIMEOUT_MS      75000
 
@@ -1895,7 +1895,8 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
 
   /* Pre-mount, 128B-align, and open CAM RGB BEFORE powering MSN board so
    * LittleFS mount latency never delays the MSN->0xCA handshake or drops
-   * live 115200 bps JPEG bytes on LPUART1. */
+   * live 115200 bps JPEG bytes on LPUART1. Hold mount across the ~8s camera boot. */
+  storage_set_hold_mount(true);
   storage_prepare_partition(STORAGE_PART_CAM_RGB, true, NULL);
 
   /* 1. First enable PA0 (5V DC/DC) & PA12 (3.3V DC/DC), then trigger PC13 (MSN Board EN) */
@@ -1908,6 +1909,7 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
     {
       printf("[OBC] Error: UART %s open failed (errno=%d)\n", CAM_UART_DEV, errno);
       printf("[OBC] Power OFF: PC13(MSN), PA12(3V3), PA0(5V)\n");
+      storage_set_hold_mount(false);
       storage_rb_flush();
       obc_msn_power(false);
       g_camera_capture_active = false;
@@ -1998,6 +2000,7 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
           printf("[OBC] Handshake 'MSN' FAILED\n");
           printf("[OBC] Power OFF: PC13(MSN), PA12(3V3), PA0(5V)\n");
           close(fd);
+          storage_set_hold_mount(false);
           storage_rb_flush();
           obc_msn_power(false);
           g_camera_capture_active = false;
@@ -2171,15 +2174,8 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
 
                   if (!in_photo)
                     {
-                      /* Detect explicit NACK (0xEE) from ADCS */
-                      if (b == 0xEE && prev_b != 0xFF)
-                        {
-                          printf("[OBC_MAIN] [CAMERA LPUART1] Received NACK (0xEE) from ADCS -> Stopping!\n");
-                          adcs_nack = true;
-                          break;
-                        }
-
-                      /* Detect SOI: 0xFF followed by 0xD8 */
+                      /* Detect SOI: 0xFF followed by 0xD8 (MSN_BUS / camera_MSN2 never send
+                       * a single-byte 0xEE NACK, so ignore non-SOI bytes before FFD8). */
                       if (prev_b == 0xFF && b == 0xD8)
                         {
                           in_photo = true;
@@ -2344,7 +2340,8 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
 
       close(fd);
 
-      /* Ensure all ring buffer chunks are drained and synced to Flash CAM partition (/mnt/camera) */
+      /* Ensure all ring buffer chunks are drained and synced to Flash CAM partition */
+      storage_set_hold_mount(false);
       sem_post(&g_telemetry_sem);
       for (int wait_rb = 0; wait_rb < 500 && !rb_empty(); wait_rb++)
         {
@@ -3122,6 +3119,7 @@ static void sat_check_24h_global_reset(struct timespec *reset_ref_ts)
 
 static size_t epdm_capture_via_lpuart1(void)
 {
+  storage_set_hold_mount(true);
   storage_prepare_partition(STORAGE_PART_EPDM, true, NULL);
   printf("\n[OBC] EPDM Power ON: PA12(3V3) + PC13(MSN) ONLY (PA0 5V OFF)\n");
   obc_msn_power_3v3_only(true);
@@ -3130,6 +3128,7 @@ static size_t epdm_capture_via_lpuart1(void)
   if (fd < 0)
     {
       printf("[OBC] EPDM Error: UART %s open failed (errno=%d)\n", CAM_UART_DEV, errno);
+      storage_set_hold_mount(false);
       storage_rb_flush();
       obc_msn_power_3v3_only(false);
       return 0;
@@ -3185,6 +3184,7 @@ static size_t epdm_capture_via_lpuart1(void)
     {
       printf("[OBC] EPDM Handshake 'MSN' FAILED\n");
       close(fd);
+      storage_set_hold_mount(false);
       storage_rb_flush();
       obc_msn_power_3v3_only(false);
       return 0;
@@ -3262,6 +3262,7 @@ static size_t epdm_capture_via_lpuart1(void)
     {
       storage_rb_push(STORAGE_PART_EPDM, STORAGE_FLAG_FINAL, NULL, 0);
     }
+  storage_set_hold_mount(false);
   storage_rb_flush();
 
   close(fd);
@@ -3273,6 +3274,7 @@ static size_t epdm_capture_via_lpuart1(void)
 
 static size_t adcs_capture_via_lpuart1(void)
 {
+  storage_set_hold_mount(true);
   storage_prepare_partition(STORAGE_PART_ADCS, true, NULL);
   printf("\n[OBC] ADCS Power ON: PA0(5V) + PA12(3V3) + PC13(MSN)\n");
   obc_msn_power(true);
@@ -3281,6 +3283,7 @@ static size_t adcs_capture_via_lpuart1(void)
   if (fd < 0)
     {
       printf("[OBC] ADCS Error: UART %s open failed (errno=%d)\n", CAM_UART_DEV, errno);
+      storage_set_hold_mount(false);
       storage_rb_flush();
       obc_msn_power(false);
       return 0;
@@ -3336,6 +3339,7 @@ static size_t adcs_capture_via_lpuart1(void)
     {
       printf("[OBC] ADCS Handshake 'MSN' FAILED\n");
       close(fd);
+      storage_set_hold_mount(false);
       storage_rb_flush();
       obc_msn_power(false);
       return 0;
@@ -3392,6 +3396,7 @@ static size_t adcs_capture_via_lpuart1(void)
     }
 
   storage_rb_push(STORAGE_PART_ADCS, STORAGE_FLAG_FINAL, NULL, 0);
+  storage_set_hold_mount(false);
   storage_rb_flush();
 
   close(fd);

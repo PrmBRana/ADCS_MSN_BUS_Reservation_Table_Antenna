@@ -76,6 +76,7 @@ static int                 g_active_fd         = -1;
 static size_t              g_active_written    = 0;
 static volatile uint32_t   g_prepare_seq       = 0;
 static volatile long       g_last_align_offset = 0;
+static volatile bool       g_hold_mount        = false;
 
 /* Exported legacy symbols required by apps/include/telemetry_rb.h */
 
@@ -442,7 +443,7 @@ int storage_prepare_partition(storage_part_t part, bool align128,
           return ret;
         }
 
-      int retries = 500; /* up to 5 seconds for daemon to flush prior part & mount */
+      int retries = 2500; /* up to 5 seconds (2 ms poll) for daemon to flush prior part & mount */
       while (retries-- > 0)
         {
           if (align128)
@@ -456,7 +457,7 @@ int storage_prepare_partition(storage_part_t part, bool align128,
             {
               break;
             }
-          usleep(10000);
+          usleep(2000);
         }
 
       if (out_offset != NULL)
@@ -480,6 +481,11 @@ int storage_prepare_partition(storage_part_t part, bool align128,
     }
   nxmutex_unlock(&g_flash_io_lock);
   return ret;
+}
+
+void storage_set_hold_mount(bool hold)
+{
+  g_hold_mount = hold;
 }
 
 void storage_rb_flush(void)
@@ -542,7 +548,9 @@ int storage_consumer_run(void)
       int wret = sem_timedwait(&g_storage_items_sem, &ts);
       if (wret < 0 && errno == ETIMEDOUT)
         {
-          if (storage_rb_count() == 0)
+          /* Do NOT unmount a pre-mounted partition while a capture (Camera/EPDM/ADCS)
+           * is actively waiting for UART data (camera boot takes ~8 seconds!). */
+          if (!g_hold_mount && storage_rb_count() == 0)
             {
               nxmutex_lock(&g_flash_io_lock);
               if (g_active_part != STORAGE_PART_NONE)

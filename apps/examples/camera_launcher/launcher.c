@@ -131,9 +131,10 @@ int launcher_main(int argc, char *argv[])
       printf("[LAUNCHER] [IPC] WARNING: Cortex-M0+ handshake timeout (proceeding with OBC bring-up).\n");
     }
 
-  /* 3. Launch LittleFS Storage Consumer Task (Stack: 2560 B) */
+  /* 3. Launch LittleFS Storage Consumer Task (Stack: 2560 B, Priority: 90 < obc_main 110
+   *    so obc_main immediately preempts after every single 256 B flash slot to drain LPUART1) */
   printf("[LAUNCHER] Spawning LittleFS storage daemon...\n");
-  littlefs_pid = task_create("littlefs", 100, 2560, littlefs_main, NULL);
+  littlefs_pid = task_create("littlefs", 90, 2560, littlefs_main, NULL);
   if (littlefs_pid < 0)
     {
       printf("[LAUNCHER] ERROR: Failed to start LittleFS daemon (ret: %d, errno: %d)\n", littlefs_pid, errno);
@@ -146,9 +147,9 @@ int launcher_main(int argc, char *argv[])
   /* Allow filesystem mount and ring buffer consumer to settle before telemetry acquisition */
   usleep(150000);
 
-  /* 4. Launch OBC Main Sensor Acquisition Task */
+  /* 4. Launch OBC Main Sensor Acquisition Task (Priority 110 > littlefs 90) */
   printf("[LAUNCHER] Spawning OBC Main sensor acquisition task...\n");
-  obc_pid = task_create("obc_main", CONFIG_EXAMPLES_OBC_MAIN_PRIORITY,
+  obc_pid = task_create("obc_main", 110,
                         CONFIG_EXAMPLES_OBC_MAIN_STACKSIZE,
                         obc_main_main, NULL);
   if (obc_pid < 0)
