@@ -99,7 +99,7 @@ typedef enum
 #define ADCS_SAMPLE_INTERVAL_MS     1000u   /* 1 second interval      */
 #define ADCS_SPI_FREQ               650000u /* Mode 0, 8-bit, <= 1 MHz */
 
-#define CAM_CAPTURE_TIME_MS         28000u
+#define CAM_CAPTURE_TIME_MS         40000u
 #define CAM_BOOT_DELAY_MS           200u
 #define CAM_TRIGGER_RETRY_MS        1500u
 #define CAM_POST_IMAGES_IDLE_MS     800u

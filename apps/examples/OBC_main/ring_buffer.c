@@ -77,6 +77,8 @@ static size_t              g_active_written    = 0;
 static volatile uint32_t   g_prepare_seq       = 0;
 static volatile long       g_last_align_offset = 0;
 static volatile bool       g_hold_mount        = false;
+static bool                g_pending_align128  = false;
+static off_t               g_pending_existing  = 0;
 
 /* Exported legacy symbols required by apps/include/telemetry_rb.h */
 
@@ -101,6 +103,8 @@ static void storage_close_and_unmount_locked(void)
       umount(g_storage_parts[g_active_part].mnt_path);
       g_active_part = STORAGE_PART_NONE;
       g_active_written = 0;
+      g_pending_align128 = false;
+      g_pending_existing = 0;
     }
 }
 
@@ -181,32 +185,27 @@ static int storage_open_append_aligned_locked(const struct storage_part_desc_s *
       return -errno;
     }
 
-  /* Zero-pad previous capture to a 128-byte packet boundary so Skip*128 lands cleanly */
-  if (align128 && existing_sz > 0)
+  /* Defer writing the 128-byte zero-pad until the first real data byte arrives
+   * so an empty/timed-out capture NEVER appends blank zero bytes to flash. */
+  g_pending_align128 = align128;
+  g_pending_existing = existing_sz;
+
+  off_t aligned_sz = existing_sz;
+  if (align128 && existing_sz > 0 && (existing_sz % 128) != 0)
     {
-      uint32_t rem = (uint32_t)(existing_sz % 128);
-      if (rem != 0U)
-        {
-          uint8_t pad[128];
-          uint32_t pad_len = 128U - rem;
-          memset(pad, 0x00, pad_len);
-          if (write(g_active_fd, pad, pad_len) == (ssize_t)pad_len)
-            {
-              existing_sz += (off_t)pad_len;
-            }
-        }
+      aligned_sz += (off_t)(128U - (uint32_t)(existing_sz % 128));
     }
 
   if (out_offset != NULL)
     {
-      *out_offset = (long)existing_sz;
+      *out_offset = (long)aligned_sz;
     }
-  g_last_align_offset = (long)existing_sz;
+  g_last_align_offset = (long)aligned_sz;
 
   printf("[STORAGE %s] Ready to append -> offset=%ld B (skip=%lu pkts, addr=0x%08lX)\n",
-         p->name, (long)existing_sz,
-         (unsigned long)(existing_sz / 128),
-         (unsigned long)(p->base_addr + (uint32_t)existing_sz));
+         p->name, (long)aligned_sz,
+         (unsigned long)(aligned_sz / 128),
+         (unsigned long)(p->base_addr + (uint32_t)aligned_sz));
   return 0;
 }
 
@@ -261,6 +260,23 @@ static void storage_write_item_locked(const struct storage_item_s *item)
 
   if (item->len > 0 && g_active_fd >= 0)
     {
+      /* Write deferred 128-byte alignment pad right before the first real payload byte */
+      if (g_pending_align128)
+        {
+          g_pending_align128 = false;
+          if (g_pending_existing > 0)
+            {
+              uint32_t rem = (uint32_t)(g_pending_existing % 128);
+              if (rem != 0U)
+                {
+                  uint8_t pad[128];
+                  uint32_t pad_len = 128U - rem;
+                  memset(pad, 0x00, pad_len);
+                  (void)write(g_active_fd, pad, pad_len);
+                }
+            }
+        }
+
       ssize_t w = write(g_active_fd, item->data, item->len);
       if (w > 0)
         {

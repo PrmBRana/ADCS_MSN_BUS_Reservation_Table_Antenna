@@ -72,7 +72,7 @@ extern void stm32_gpiowrite(uint32_t pinset, bool value);
 #define IMG_TOTAL_TIMEOUT_MS  10000u
 #define IMG_BYTE_TIMEOUT_MS   1500u
 #define TX_OUT_TIMEOUT_MS     20000u
-#define INTER_CAM_DELAY_US    200000u   /* 200 ms gap between RGB and NIR */
+#define INTER_CAM_DELAY_US    800000u   /* 800 ms gap between RGB and NIR for clean OBC partition switch */
 
 /* ================================================================== */
 /*  Static Buffers (kept off the task stack)                          */

@@ -1522,7 +1522,7 @@ static bool check_camera_data_available(void)
  *    immediately follow in the same burst.
  */
 #define CAM_SOI_WAIT_MS           30000
-#define CAM_POST_EOI_SILENCE_MS   200
+#define CAM_POST_EOI_SILENCE_MS   50
 #define CAM_IDLE_TIMEOUT_MS       30000
 #define CAM_TOTAL_TIMEOUT_MS      75000
 
@@ -2029,6 +2029,11 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
 
       size_t photo1_len = 0;
       size_t photo2_len = 0;
+      size_t total_lpuart_rx = 0;
+      uint32_t photo1_soi_ms = 0;
+      uint32_t photo2_soi_ms = 0;
+      bool rgb_prep_queued = true;  /* Already pre-prepared before power-on */
+      bool nir_prep_queued = false;
 
       uint8_t rx_buf[256];
       uint8_t write_buf[512];
@@ -2096,8 +2101,8 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
               break;
             }
 
-          /* Post-EOI silence check: after seeing FFD9 (possibly repeated ~5 times),
-           * if no new FFD8 or non-padding bytes arrive within 500 ms, finalize this photo. */
+          /* Post-EOI silence check: after seeing FFD9, if no new FFD8 or
+           * non-padding bytes arrive within 50 ms, finalize this photo. */
           if (in_photo && seen_eoi && non_pad_after_eoi == 0 &&
               cam_elapsed_ms(&t_last_eoi) >= CAM_POST_EOI_SILENCE_MS)
             {
@@ -2106,9 +2111,6 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
               flush_cam_write_buf_to_rb((uint32_t)current_photo, write_buf, &write_buf_len, true);
               sem_post(&g_telemetry_sem);
 
-              printf("[OBC_MAIN] [CAMERA LPUART1] >>> Photo %d: JPEG EOI (0xFFD9 x%u) COMPLETE! Total: %u B -> RingBuffer & Flash CAM <<<\n",
-                     current_photo, eoi_count, (unsigned)current_captured_len);
-
               if (current_photo == 1)
                 {
                   photo1_len = current_captured_len;
@@ -2116,8 +2118,6 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
                     {
                       current_photo = 2;
                       in_photo = false;
-                      printf("[OBC_MAIN] [CAMERA LPUART1] Dummy Image stored (%u B) -> %s. Capture complete!\n",
-                             (unsigned)photo1_len, CAM_FLASH_STORAGE_PATH);
                       break;
                     }
                   current_photo = 2;
@@ -2126,22 +2126,23 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
                   eoi_count = 0;
                   non_pad_after_eoi = 0;
                   prev_b = 0;
-                  /* Flush Photo 1 and pre-mount/align CAM NIR BEFORE Photo 2 SOI arrives
-                   * so mount/unmount latency never drops Photo 2 JPEG bytes on LPUART1! */
-                  storage_prepare_partition(STORAGE_PART_CAM_NIR, true, NULL);
+                  /* Queue CAM NIR mount/align NON-BLOCKING so obc_main returns to
+                   * poll(LPUART1) immediately (<0.1 ms) and NEVER drops NIR's FFD8
+                   * even if NIR starts right after camera_MSN2's 200 ms inter-cam gap!
+                   * Also avoid blocking printf() here between Photo 1 and Photo 2. */
+                  if (storage_rb_push(STORAGE_PART_CAM_NIR, STORAGE_FLAG_ALIGN128, NULL, 0) == 0)
+                    {
+                      nir_prep_queued = true;
+                    }
                   /* Start fresh 30-second wait timer for Image 2 AFTER Image 1 is received */
                   clock_gettime(CLOCK_MONOTONIC, &t_photo_start);
                   t_last = t_photo_start;
-                  printf("[OBC_MAIN] [CAMERA LPUART1] Image 1 stored (%u B). Now waiting 30s (%d ms) for Image 2 SOI (0xFFD8) -> %s\n",
-                         (unsigned)photo1_len, CAM_SOI_WAIT_MS, CAM_FLASH_STORAGE_PATH2);
                   continue;
                 }
               else
                 {
                   photo2_len = current_captured_len;
                   current_photo = 3;
-                  printf("[OBC_MAIN] [CAMERA LPUART1] Image 2 stored (%u B) -> %s. Both images received, stopping!\n",
-                         (unsigned)photo2_len, CAM_FLASH_STORAGE_PATH2);
                   break;
                 }
             }
@@ -2166,6 +2167,7 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
           ssize_t n = read(fd, rx_buf, sizeof(rx_buf));
           if (n > 0)
             {
+              total_lpuart_rx += (size_t)n;
               clock_gettime(CLOCK_MONOTONIC, &t_last);
 
               for (ssize_t i = 0; i < n; i++)
@@ -2185,10 +2187,24 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
                           current_captured_len = 2;
                           write_buf_len = 0;
 
-                          /* Push start-of-frame marker (no-op if partition was pre-prepared;
-                           * aligns to 128B boundary if Photo 2 arrived back-to-back).
-                           * Avoid blocking printf() here so LPUART1 RX never stalls mid-JPEG. */
-                          push_cam_chunk_to_rb((uint32_t)current_photo, NULL, 0, 0, 1);
+                          if (current_photo == 1)
+                            {
+                              photo1_soi_ms = cam_elapsed_ms(&t_photo_start);
+                              if (!rgb_prep_queued)
+                                {
+                                  push_cam_chunk_to_rb(1, NULL, 0, 0, 1);
+                                  rgb_prep_queued = true;
+                                }
+                            }
+                          else
+                            {
+                              photo2_soi_ms = cam_elapsed_ms(&t_photo_start);
+                              if (!nir_prep_queued)
+                                {
+                                  push_cam_chunk_to_rb(2, NULL, 0, 0, 1);
+                                  nir_prep_queued = true;
+                                }
+                            }
 
                           write_buf[write_buf_len++] = 0xFF;
                           write_buf[write_buf_len++] = 0xD8;
@@ -2351,6 +2367,10 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
 
       /* Mission finished: Disable PC13 (MSN), PA12 (3.3V), and PA0 (5V) to save power */
       printf("[OBC] Power OFF: PC13(MSN), PA12(3V3), PA0(5V)\n");
+      printf("[OBC_MAIN] [CAMERA SUMMARY] LPUART1 RX=%u B | RGB=%u B (SOI @ %lu ms) | NIR=%u B (SOI @ %lu ms)\n",
+             (unsigned)total_lpuart_rx,
+             (unsigned)photo1_len, (unsigned long)photo1_soi_ms,
+             (unsigned)photo2_len, (unsigned long)photo2_soi_ms);
       obc_msn_power(false);
       usleep(50000); /* 50 ms stabilization */
       g_camera_capture_active = false;
