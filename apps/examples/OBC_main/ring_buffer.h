@@ -58,6 +58,7 @@ typedef enum
 #define STORAGE_FLAG_TRUNC    0x01U  /* Truncate/recreate file before writing */
 #define STORAGE_FLAG_FINAL    0x02U  /* fsync + close + unmount after writing */
 #define STORAGE_FLAG_ALIGN128 0x04U  /* Pad existing file to 128B boundary before appending */
+#define STORAGE_FLAG_UNMOUNT  0x08U  /* Close active FD & unmount inside storage daemon */
 
 /* Unified ring buffer slot */
 
@@ -80,6 +81,10 @@ int  storage_prepare_partition(storage_part_t part, bool align128,
 void storage_set_hold_mount(bool hold); /* Keep pre-mounted partition active during capture wait */
 void storage_rb_flush(void);         /* Drain queue & unmount active part    */
 int  storage_consumer_run(void);     /* Dedicated storage daemon main loop   */
+storage_part_t storage_get_active_part(void);
+void   storage_reset_last_final_stats(storage_part_t part);
+size_t storage_get_last_final_written(storage_part_t part);
+long   storage_get_last_final_filesize(storage_part_t part);
 
 /* ========================================================================= */
 /* Legacy Camera / Telemetry Compatibility Definitions                       */

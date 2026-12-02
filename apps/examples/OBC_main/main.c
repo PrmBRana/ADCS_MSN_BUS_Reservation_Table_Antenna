@@ -1125,9 +1125,11 @@ static int send_telemetry_to_ringbuffer(
    * This always stores Beacon 1 for flash.
    */
 
-  telemetry_rb_write(&env_adc1);
-
-  sem_post(&g_telemetry_sem);
+  if (!g_camera_capture_active)
+    {
+      telemetry_rb_write(&env_adc1);
+      sem_post(&g_telemetry_sem);
+    }
 
   /**************************************************************************
    * 2. Beacon 2
@@ -1241,9 +1243,11 @@ static int send_telemetry_to_ringbuffer(
    * Always store Beacon 2 locally.
    */
 
-  telemetry_rb_write(&env_adc2);
-
-  sem_post(&g_telemetry_sem);
+  if (!g_camera_capture_active)
+    {
+      telemetry_rb_write(&env_adc2);
+      sem_post(&g_telemetry_sem);
+    }
 
   /**************************************************************************
    * 3. Extract live CW telemetry
@@ -1522,9 +1526,11 @@ static bool check_camera_data_available(void)
  *    immediately follow in the same burst.
  */
 #define CAM_SOI_WAIT_MS           30000
-#define CAM_POST_EOI_SILENCE_MS   50
+#define CAM_POST_EOI_SILENCE_MS   100
 #define CAM_IDLE_TIMEOUT_MS       30000
 #define CAM_TOTAL_TIMEOUT_MS      75000
+
+static uint32_t g_cam_rb_drops = 0;
 
 static uint32_t cam_elapsed_ms(const struct timespec *from)
 {
@@ -1555,10 +1561,21 @@ static void push_cam_chunk_to_rb(uint32_t frame_id, const uint8_t *data,
   /* Push burst chunk to ring buffer; let dedicated littlefs daemon (PID 4)
    * write to Flash on its own stack — NEVER mount/write on obc_main's stack! */
   int retries = 10;
-  while (rb_write(&chunk) != 0 && retries-- > 0)
+  int wret = -1;
+  while (retries-- > 0)
     {
+      wret = rb_write(&chunk);
+      if (wret == 0)
+        {
+          break;
+        }
       sem_post(&g_telemetry_sem);
       usleep(2000);
+    }
+
+  if (wret != 0)
+    {
+      g_cam_rb_drops++;
     }
 
   /* Wake littlefs daemon immediately on end-of-frame */
@@ -1891,13 +1908,21 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
 {
   const int max_photos = 2; /* Both real and dummy ADCS modes send 2 JPEG images (FFD8..FFD9 x2) */
   g_camera_capture_active = true;
+  g_cam_rb_drops = 0;
   rb_init();
+  storage_reset_last_final_stats(STORAGE_PART_CAM_RGB);
+  storage_reset_last_final_stats(STORAGE_PART_CAM_NIR);
 
   /* Pre-mount, 128B-align, and open CAM RGB BEFORE powering MSN board so
    * LittleFS mount latency never delays the MSN->0xCA handshake or drops
    * live 115200 bps JPEG bytes on LPUART1. Hold mount across the ~8s camera boot. */
   storage_set_hold_mount(true);
-  storage_prepare_partition(STORAGE_PART_CAM_RGB, true, NULL);
+  int rgb_prep_ret = storage_prepare_partition(STORAGE_PART_CAM_RGB, true, NULL);
+  if (rgb_prep_ret < 0)
+    {
+      printf("[OBC_MAIN] WARNING: Pre-mount CAM_RGB failed (ret=%d) -> will retry on Photo 1 SOI\n",
+             rgb_prep_ret);
+    }
 
   /* 1. First enable PA0 (5V DC/DC) & PA12 (3.3V DC/DC), then trigger PC13 (MSN Board EN) */
   printf("\n[OBC] Power ON: PA0(5V), PA12(3V3), PC13(MSN) (%s)\n",
@@ -2032,7 +2057,7 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
       size_t total_lpuart_rx = 0;
       uint32_t photo1_soi_ms = 0;
       uint32_t photo2_soi_ms = 0;
-      bool rgb_prep_queued = true;  /* Already pre-prepared before power-on */
+      bool rgb_prep_queued = (rgb_prep_ret == 0);
       bool nir_prep_queued = false;
 
       uint8_t rx_buf[256];
@@ -2190,7 +2215,8 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
                           if (current_photo == 1)
                             {
                               photo1_soi_ms = cam_elapsed_ms(&t_photo_start);
-                              if (!rgb_prep_queued)
+                              if (!rgb_prep_queued ||
+                                  storage_get_active_part() != STORAGE_PART_CAM_RGB)
                                 {
                                   push_cam_chunk_to_rb(1, NULL, 0, 0, 1);
                                   rgb_prep_queued = true;
@@ -2280,6 +2306,8 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
                                   write_buf_len = 0;
 
                                   push_cam_chunk_to_rb(2, NULL, 0, 0, 1);
+                                  nir_prep_queued = true;
+                                  photo2_soi_ms = 0;
                                   write_buf[write_buf_len++] = 0xFF;
                                   write_buf[write_buf_len++] = 0xD8;
 
@@ -2366,19 +2394,24 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
       cam_rb_close_all_files();
 
       /* Mission finished: Disable PC13 (MSN), PA12 (3.3V), and PA0 (5V) to save power */
+      size_t rgb_written = storage_get_last_final_written(STORAGE_PART_CAM_RGB);
+      long   rgb_file_sz = storage_get_last_final_filesize(STORAGE_PART_CAM_RGB);
+      size_t nir_written = storage_get_last_final_written(STORAGE_PART_CAM_NIR);
+      long   nir_file_sz = storage_get_last_final_filesize(STORAGE_PART_CAM_NIR);
+
       printf("[OBC] Power OFF: PC13(MSN), PA12(3V3), PA0(5V)\n");
-      printf("[OBC_MAIN] [CAMERA SUMMARY] LPUART1 RX=%u B | RGB=%u B (SOI @ %lu ms) | NIR=%u B (SOI @ %lu ms)\n",
-             (unsigned)total_lpuart_rx,
-             (unsigned)photo1_len, (unsigned long)photo1_soi_ms,
-             (unsigned)photo2_len, (unsigned long)photo2_soi_ms);
+      printf("[OBC_MAIN] [CAMERA SUMMARY] LPUART1 RX=%u B | rb_drops=%lu | "
+             "RGB rx=%u B flash=+%u B (file=%ld B, SOI@%lu ms) | "
+             "NIR rx=%u B flash=+%u B (file=%ld B, SOI@%lu ms)\n",
+             (unsigned)total_lpuart_rx, (unsigned long)g_cam_rb_drops,
+             (unsigned)photo1_len, (unsigned)rgb_written, rgb_file_sz, (unsigned long)photo1_soi_ms,
+             (unsigned)photo2_len, (unsigned)nir_written, nir_file_sz, (unsigned long)photo2_soi_ms);
       obc_msn_power(false);
       usleep(50000); /* 50 ms stabilization */
       g_camera_capture_active = false;
 
-      struct stat st1;
-      struct stat st2;
-      long flash_sz1 = (stat(CAM_FLASH_STORAGE_PATH, &st1) == 0) ? (long)st1.st_size : 0;
-      long flash_sz2 = (stat(CAM_FLASH_STORAGE_PATH2, &st2) == 0) ? (long)st2.st_size : 0;
+      long flash_sz1 = (rgb_file_sz > 0) ? rgb_file_sz : 0;
+      long flash_sz2 = (nir_file_sz > 0) ? nir_file_sz : 0;
 
       if ((photo1_len >= 4 || flash_sz1 >= 4) && (photo2_len >= 4 || flash_sz2 >= 4))
         {

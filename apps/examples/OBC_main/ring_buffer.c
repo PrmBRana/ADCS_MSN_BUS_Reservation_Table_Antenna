@@ -75,10 +75,14 @@ static uint8_t             g_active_part       = STORAGE_PART_NONE;
 static int                 g_active_fd         = -1;
 static size_t              g_active_written    = 0;
 static volatile uint32_t   g_prepare_seq       = 0;
+static volatile uint32_t   g_flush_seq         = 0;
+static volatile bool       g_consumer_busy     = false;
 static volatile long       g_last_align_offset = 0;
 static volatile bool       g_hold_mount        = false;
 static bool                g_pending_align128  = false;
 static off_t               g_pending_existing  = 0;
+static size_t              g_last_final_written[STORAGE_PART_COUNT];
+static long                g_last_final_filesize[STORAGE_PART_COUNT];
 
 /* Exported legacy symbols required by apps/include/telemetry_rb.h */
 
@@ -134,10 +138,20 @@ static int storage_mount_locked(uint8_t part)
     }
 
   int ret = mount(p->dev_path, p->mnt_path, "littlefs", 0, "autoformat");
+  if (ret < 0 && errno == ENOMEM)
+    {
+      /* Sweep any stale LittleFS mounts left behind and retry once */
+      for (uint8_t i = 0; i < STORAGE_PART_COUNT; i++)
+        {
+          umount(g_storage_parts[i].mnt_path);
+        }
+      ret = mount(p->dev_path, p->mnt_path, "littlefs", 0, "autoformat");
+    }
+
   if (ret < 0)
     {
       int err = errno;
-      if (err == EBUSY || err == EEXIST || err == ENOTDIR)
+      if (err == EBUSY)
         {
           g_active_part = part;
           return 0;
@@ -211,7 +225,21 @@ static int storage_open_append_aligned_locked(const struct storage_part_desc_s *
 
 static void storage_write_item_locked(const struct storage_item_s *item)
 {
-  if (item == NULL || item->part >= STORAGE_PART_COUNT)
+  if (item == NULL)
+    {
+      return;
+    }
+
+  /* Flush/unmount sentinel: ALWAYS executed inside the storage daemon's own
+   * task context so g_active_fd is closed in the task that opened it! */
+  if ((item->flags & STORAGE_FLAG_UNMOUNT) != 0U)
+    {
+      storage_close_and_unmount_locked();
+      g_flush_seq++;
+      return;
+    }
+
+  if (item->part >= STORAGE_PART_COUNT)
     {
       return;
     }
@@ -308,6 +336,8 @@ static void storage_write_item_locked(const struct storage_item_s *item)
 
       struct stat st;
       long disk_sz = (stat(p->file_path, &st) == 0) ? (long)st.st_size : -1L;
+      g_last_final_written[item->part]  = g_active_written;
+      g_last_final_filesize[item->part] = disk_sz;
       if (disk_sz > 0)
         {
           uint32_t next_skip = (uint32_t)(((uint32_t)disk_sz + 127U) / 128U);
@@ -341,6 +371,10 @@ static int storage_rb_pop_nowait(struct storage_item_s *out)
   *out = g_storage_rb.slots[slot];
   g_storage_rb.rd_ptr++;
   g_storage_rb.count--;
+  if (g_consumer_running)
+    {
+      g_consumer_busy = true;
+    }
   nxmutex_unlock(&g_storage_lock);
 
   sem_post(&g_storage_space_sem);
@@ -366,7 +400,8 @@ void storage_rb_init(void)
 int storage_rb_push(storage_part_t part, uint8_t flags,
                     const void *data, uint16_t len)
 {
-  if (part >= STORAGE_PART_COUNT || len > STORAGE_CHUNK_SIZE)
+  bool is_unmount = ((flags & STORAGE_FLAG_UNMOUNT) != 0U);
+  if ((!is_unmount && part >= STORAGE_PART_COUNT) || len > STORAGE_CHUNK_SIZE)
     {
       return -EINVAL;
     }
@@ -464,12 +499,13 @@ int storage_prepare_partition(storage_part_t part, bool align128,
         {
           if (align128)
             {
-              if (g_prepare_seq >= target_seq && storage_rb_count() == 0)
+              if (g_prepare_seq >= target_seq && storage_rb_count() == 0 && !g_consumer_busy)
                 {
                   break;
                 }
             }
-          else if (storage_rb_count() == 0 && g_active_part == (uint8_t)part)
+          else if (storage_rb_count() == 0 && !g_consumer_busy &&
+                   g_active_part == (uint8_t)part)
             {
               break;
             }
@@ -504,35 +540,76 @@ void storage_set_hold_mount(bool hold)
   g_hold_mount = hold;
 }
 
+storage_part_t storage_get_active_part(void)
+{
+  return (storage_part_t)g_active_part;
+}
+
+void storage_reset_last_final_stats(storage_part_t part)
+{
+  if (part < STORAGE_PART_COUNT)
+    {
+      g_last_final_written[part]  = 0;
+      g_last_final_filesize[part] = -1L;
+    }
+}
+
+size_t storage_get_last_final_written(storage_part_t part)
+{
+  return (part < STORAGE_PART_COUNT) ? g_last_final_written[part] : 0;
+}
+
+long storage_get_last_final_filesize(storage_part_t part)
+{
+  return (part < STORAGE_PART_COUNT) ? g_last_final_filesize[part] : -1L;
+}
+
 void storage_rb_flush(void)
 {
   storage_rb_init();
 
   if (g_consumer_running)
     {
-      /* Wake consumer and wait until ring buffer is empty */
-      sem_post(&g_storage_items_sem);
-      int retries = 500; /* up to 5 seconds */
-      while (storage_rb_count() > 0 && retries-- > 0)
+      /* Always delegate close(g_active_fd) + umount() to the dedicated littlefs
+       * daemon (PID 4) via the FIFO ring buffer so:
+       *   1. Every prior queued item is written before closing/unmounting.
+       *   2. close(g_active_fd) executes in PID 4's FD table (never obc_main's),
+       *      preventing leaked FDs and EBUSY umount failures on CAM_RGB/CAM_NIR! */
+      uint32_t target_seq = g_flush_seq + 1U;
+      if (storage_rb_push(STORAGE_PART_NONE, STORAGE_FLAG_UNMOUNT, NULL, 0) == 0)
         {
-          usleep(10000);
+          int retries = 2500; /* up to 5 seconds (2 ms poll) */
+          while (retries-- > 0)
+            {
+              if (g_flush_seq >= target_seq &&
+                  storage_rb_count() == 0 &&
+                  !g_consumer_busy)
+                {
+                  break;
+                }
+              usleep(2000);
+            }
         }
-    }
-  else
-    {
-      /* Standalone mode: drain queue synchronously */
-      struct storage_item_s item;
-      nxmutex_lock(&g_flash_io_lock);
-      while (storage_rb_pop_nowait(&item) == 0)
+      else
         {
-          storage_write_item_locked(&item);
+          /* Queue push timed out; still wait for daemon to drain */
+          sem_post(&g_storage_items_sem);
+          int retries = 500;
+          while ((storage_rb_count() > 0 || g_consumer_busy) && retries-- > 0)
+            {
+              usleep(10000);
+            }
         }
-      nxmutex_unlock(&g_flash_io_lock);
+      return;
     }
 
-  /* Guarantee 0 active LittleFS mounts before caller opens/reads flash */
-
+  /* Standalone mode (no daemon running): drain queue and unmount synchronously */
+  struct storage_item_s item;
   nxmutex_lock(&g_flash_io_lock);
+  while (storage_rb_pop_nowait(&item) == 0)
+    {
+      storage_write_item_locked(&item);
+    }
   storage_close_and_unmount_locked();
   nxmutex_unlock(&g_flash_io_lock);
 }
@@ -585,6 +662,7 @@ int storage_consumer_run(void)
           nxmutex_lock(&g_flash_io_lock);
           storage_write_item_locked(&item);
           nxmutex_unlock(&g_flash_io_lock);
+          g_consumer_busy = false;
         }
     }
 
