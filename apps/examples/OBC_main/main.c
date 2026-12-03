@@ -3172,8 +3172,15 @@ static void sat_check_24h_global_reset(struct timespec *reset_ref_ts)
 
 static size_t epdm_capture_via_lpuart1(void)
 {
+  g_camera_capture_active = true;
+  storage_reset_last_final_stats(STORAGE_PART_EPDM);
   storage_set_hold_mount(true);
-  storage_prepare_partition(STORAGE_PART_EPDM, true, NULL);
+  int prep_ret = storage_prepare_partition(STORAGE_PART_EPDM, true, NULL);
+  if (prep_ret < 0)
+    {
+      printf("[OBC] WARNING: Pre-mount EPDM failed (ret=%d) -> will retry on first data chunk\n",
+             prep_ret);
+    }
   printf("\n[OBC] EPDM Power ON: PA12(3V3) + PC13(MSN) ONLY (PA0 5V OFF)\n");
   obc_msn_power_3v3_only(true);
 
@@ -3184,6 +3191,7 @@ static size_t epdm_capture_via_lpuart1(void)
       storage_set_hold_mount(false);
       storage_rb_flush();
       obc_msn_power_3v3_only(false);
+      g_camera_capture_active = false;
       return 0;
     }
 
@@ -3240,6 +3248,7 @@ static size_t epdm_capture_via_lpuart1(void)
       storage_set_hold_mount(false);
       storage_rb_flush();
       obc_msn_power_3v3_only(false);
+      g_camera_capture_active = false;
       return 0;
     }
 
@@ -3319,16 +3328,26 @@ static size_t epdm_capture_via_lpuart1(void)
   storage_rb_flush();
 
   close(fd);
-  printf("[OBC] EPDM Captured %u B total -> queued %u B to external flash (/mnt/epdm/epdm.bin). Power OFF.\n",
-         (unsigned)total_rx, (unsigned)total_queued);
+  printf("[OBC] EPDM Captured %u B -> flash +%u B (total file=%ld B in /mnt/epdm/epdm.bin). Power OFF.\n",
+         (unsigned)total_rx,
+         (unsigned)storage_get_last_final_written(STORAGE_PART_EPDM),
+         storage_get_last_final_filesize(STORAGE_PART_EPDM));
   obc_msn_power_3v3_only(false);
+  g_camera_capture_active = false;
   return total_queued;
 }
 
 static size_t adcs_capture_via_lpuart1(void)
 {
+  g_camera_capture_active = true;
+  storage_reset_last_final_stats(STORAGE_PART_ADCS);
   storage_set_hold_mount(true);
-  storage_prepare_partition(STORAGE_PART_ADCS, true, NULL);
+  int prep_ret = storage_prepare_partition(STORAGE_PART_ADCS, true, NULL);
+  if (prep_ret < 0)
+    {
+      printf("[OBC] WARNING: Pre-mount ADCS failed (ret=%d) -> will retry on first data chunk\n",
+             prep_ret);
+    }
   printf("\n[OBC] ADCS Power ON: PA0(5V) + PA12(3V3) + PC13(MSN)\n");
   obc_msn_power(true);
 
@@ -3339,6 +3358,7 @@ static size_t adcs_capture_via_lpuart1(void)
       storage_set_hold_mount(false);
       storage_rb_flush();
       obc_msn_power(false);
+      g_camera_capture_active = false;
       return 0;
     }
 
@@ -3395,6 +3415,7 @@ static size_t adcs_capture_via_lpuart1(void)
       storage_set_hold_mount(false);
       storage_rb_flush();
       obc_msn_power(false);
+      g_camera_capture_active = false;
       return 0;
     }
 
@@ -3453,9 +3474,12 @@ static size_t adcs_capture_via_lpuart1(void)
   storage_rb_flush();
 
   close(fd);
-  printf("[OBC] ADCS Captured %u B total -> queued %u B to external flash (/mnt/adcs/adcs.bin). Power OFF.\n",
-         (unsigned)total_rx, (unsigned)total_queued);
+  printf("[OBC] ADCS Captured %u B -> flash +%u B (total file=%ld B in /mnt/adcs/adcs.bin). Power OFF.\n",
+         (unsigned)total_rx,
+         (unsigned)storage_get_last_final_written(STORAGE_PART_ADCS),
+         storage_get_last_final_filesize(STORAGE_PART_ADCS));
   obc_msn_power(false);
+  g_camera_capture_active = false;
   return total_queued;
 }
 
@@ -4251,11 +4275,12 @@ static void process_ground_commands(void)
 
             uint32_t rel = 0;
             const struct flash_part_desc_s *part = flash_part_find_by_addr(addr, &rel);
-            uint16_t num_pkts = (cmd_pkts == 0) ? 1 : cmd_pkts;
-            printf("[OBC_MAIN] Partition Read (%02X %02X): part=%s addr=0x%08lX rel=0x%08lX pkts=%u\n",
+            uint16_t num_pkts = cmd_pkts; /* 0 = download ALL stored packets (Data 1 + Data 2 + ... + Data N) */
+            printf("[OBC_MAIN] Partition Read (%02X %02X): part=%s addr=0x%08lX rel=0x%08lX pkts=%u%s\n",
                    rx_cmd.cmd[3], rx_cmd.cmd[4],
                    part ? part->name : "UNKNOWN",
-                   (unsigned long)addr, (unsigned long)rel, (unsigned)num_pkts);
+                   (unsigned long)addr, (unsigned long)rel, (unsigned)num_pkts,
+                   (num_pkts == 0) ? " (ALL)" : "");
 
             if (part != NULL && (part->base_addr == FLASH_PART_HK1_ADDR ||
                                  part->base_addr == FLASH_PART_HK2_ADDR))

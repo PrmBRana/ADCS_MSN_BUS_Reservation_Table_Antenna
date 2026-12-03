@@ -1018,8 +1018,8 @@ namespace OpenBirdsOperation
 
         public void TransmitRealCameraCommand()
         {
-            Command_HEX.Text = "53 01 1D D2 F5 00 00 04 80 00 00 00 45";
-            Comments.Text = "Camera RGB Data Downlink from Flash (0x04800000, 69 Pkts)";
+            Command_HEX.Text = "53 01 1D D2 F5 00 00 04 80 00 00 00 00";
+            Comments.Text = "Camera RGB Data Downlink from Flash (0x04800000, ALL Stored Images)";
             var _ = Transmit_async();
         }
 

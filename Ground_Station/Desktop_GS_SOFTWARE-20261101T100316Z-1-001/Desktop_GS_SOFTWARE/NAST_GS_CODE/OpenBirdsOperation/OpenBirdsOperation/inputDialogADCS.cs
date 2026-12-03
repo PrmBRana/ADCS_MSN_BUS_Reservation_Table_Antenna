@@ -19,7 +19,7 @@ namespace OpenBirdsOperation
 
         private readonly System.Text.StringBuilder _liveHexStream = new System.Text.StringBuilder();
         private bool _liveHeaderFound = false;
-        private bool _liveFooterFound = false;
+        private int _liveCaptureCount = 0;
         private int _liveSampleCount = 0;
         private int _lastPkt = 0;
         private int _totalPkts = 0;
@@ -89,10 +89,10 @@ namespace OpenBirdsOperation
             string pktInfo = (_totalPkts > 0)
                 ? $"Pkt #{_lastPkt}/{_totalPkts} (Rx: {_rxPkts.Count}/{_totalPkts}) | "
                 : "";
-            if (_liveFooterFound)
-                lbl_adcs_live_status.Text = $"{pktInfo}ADCS Complete ({_liveSampleCount} samples, Footer FF D9)";
-            else if (_liveHeaderFound)
-                lbl_adcs_live_status.Text = $"{pktInfo}Live Decoded ADCS Samples: {_liveSampleCount} (waiting for FF D9...)";
+            if (_liveHeaderFound)
+                lbl_adcs_live_status.Text = $"{pktInfo}Capture #{_liveCaptureCount + 1} Active | Total Samples: {_liveSampleCount} (waiting for FF D9...)";
+            else if (_liveCaptureCount > 0)
+                lbl_adcs_live_status.Text = $"{pktInfo}ADCS Complete: {_liveCaptureCount} capture(s), {_liveSampleCount} samples (listening for next ADCS...)";
             else
                 lbl_adcs_live_status.Text = $"{pktInfo}Waiting for ADCS header (41 44 43 53)...";
         }
@@ -137,8 +137,8 @@ namespace OpenBirdsOperation
 
         private void DecodeBufferedAdcsSamples()
         {
-            // Stream: "ADCS" (41444353) + N x 16-byte samples (32 hex chars each) + "FFD9"
-            while (!_liveFooterFound)
+            // Multi-capture stream: ("ADCS" 41444353 + N x 16-byte samples + "FFD9" + optional 128B zero-pad) x K
+            while (true)
             {
                 string buf = _liveHexStream.ToString();
                 if (!_liveHeaderFound)
@@ -151,7 +151,7 @@ namespace OpenBirdsOperation
                     }
                     _liveHexStream.Remove(0, hdrIdx + 8);
                     _liveHeaderFound = true;
-                    string hdrMsg = "=== ADCS HEADER RECEIVED: 41 44 43 53 ('ADCS') — Live Decoding 1 Hz Samples ===\r\n";
+                    string hdrMsg = $"=== ADCS CAPTURE #{_liveCaptureCount + 1} HEADER: 41 44 43 53 ('ADCS') — Live Decoding 1 Hz Samples ===\r\n";
                     rTBox_adcs_live_decoded.AppendText(hdrMsg);
                     UpdateLiveStatusLabel();
                     Console.Write(hdrMsg);
@@ -161,14 +161,15 @@ namespace OpenBirdsOperation
                 if (buf.Length >= 4 && buf.StartsWith("FFD9", StringComparison.Ordinal))
                 {
                     _liveHexStream.Remove(0, 4);
-                    _liveFooterFound = true;
-                    string ftrMsg = $"=== ADCS FOOTER RECEIVED: FF D9 | Complete! Total: {_liveSampleCount} sample(s) ===\r\n";
+                    _liveHeaderFound = false;
+                    _liveCaptureCount++;
+                    string ftrMsg = $"=== ADCS CAPTURE #{_liveCaptureCount} FOOTER: FF D9 | Cumulative Total: {_liveSampleCount} sample(s) ===\r\n";
                     rTBox_adcs_live_decoded.AppendText(ftrMsg);
                     rTBox_adcs_live_decoded.SelectionStart = rTBox_adcs_live_decoded.TextLength;
                     rTBox_adcs_live_decoded.ScrollToCaret();
                     UpdateLiveStatusLabel();
                     Console.Write(ftrMsg);
-                    break;
+                    continue;
                 }
 
                 if (buf.Length < 32) break;
@@ -235,20 +236,34 @@ namespace OpenBirdsOperation
             {
                 string rawADCSRx = string.Join("", rTBox_adsc_raw_data.Lines.Select(l => ExtractCleanHex(l)));
 
-                // Check for binary ADCS stream: 41444353 + N*32 hex chars + FFD9
-                int adcsStart = rawADCSRx.IndexOf("41444353", StringComparison.Ordinal);
-                if (adcsStart >= 0)
+                // Multi-capture binary ADCS stream: (41444353 + N*32 hex chars + FFD9 + optional 128B zero-pad) x K
+                var samples = new System.Collections.Generic.List<string>();
+                int capturesDecoded = 0;
+                int scanPos = 0;
+                while (scanPos < rawADCSRx.Length)
                 {
+                    int adcsStart = rawADCSRx.IndexOf("41444353", scanPos, StringComparison.Ordinal);
+                    if (adcsStart < 0) break;
                     int pos = adcsStart + 8;
-                    int adcsEnd = rawADCSRx.LastIndexOf("FFD9", StringComparison.Ordinal);
-                    if (adcsEnd < pos) adcsEnd = rawADCSRx.Length;
-                    var samples = new System.Collections.Generic.List<string>();
-                    while (pos + 32 <= adcsEnd)
+                    bool gotSample = false;
+                    while (pos + 4 <= rawADCSRx.Length)
                     {
+                        if (string.CompareOrdinal(rawADCSRx, pos, "FFD9", 0, 4) == 0)
+                        {
+                            pos += 4;
+                            break;
+                        }
+                        if (pos + 32 > rawADCSRx.Length) break;
                         samples.Add(rawADCSRx.Substring(pos, 32));
                         pos += 32;
+                        gotSample = true;
                     }
-                    if (samples.Count > 0)
+                    if (gotSample) capturesDecoded++;
+                    scanPos = pos;
+                }
+                if (samples.Count > 0)
+                {
+                    if (true)
                     {
                         savingADCSRootPath = operationMain.ResolveStorageDir("ADCS_DETAILS");
                         string pathXlsx = Path.Combine(savingADCSRootPath, DateTime.UtcNow.ToString("yyyyMMdd_HHmmss") + "_ADCS_Data_Verification.xlsx");
@@ -292,7 +307,7 @@ namespace OpenBirdsOperation
                         GsExcelLogger.WriteAdcsExcel(pathXlsx, sampleRecords, new System.Collections.Generic.List<FlashChunkRecord>(), pktLoss, sampleLoss);
 
                         DialogResult dr = MessageBox.Show(
-                            $"Decoded {sampleRecords.Count} ADCS sample(s).\n" +
+                            $"Decoded {sampleRecords.Count} ADCS sample(s) across {capturesDecoded} capture(s).\n" +
                             $"Sample Seq Loss: {sampleLoss.MissingCount} ({sampleLoss.LossPercent:F2}%) | Missing: {sampleLoss.MissingList}\n" +
                             $"Saved to: {pathXlsx}\n\nOpen Excel file?",
                             "ADCS Excel Export Complete",

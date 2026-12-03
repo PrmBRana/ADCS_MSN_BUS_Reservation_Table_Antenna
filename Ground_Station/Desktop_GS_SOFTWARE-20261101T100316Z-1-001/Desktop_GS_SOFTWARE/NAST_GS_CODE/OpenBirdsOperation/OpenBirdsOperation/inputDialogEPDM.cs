@@ -19,7 +19,7 @@ namespace OpenBirdsOperation
 
         private readonly System.Text.StringBuilder _liveHexStream = new System.Text.StringBuilder();
         private bool _liveHeaderFound = false;
-        private bool _liveFooterFound = false;
+        private int _liveCaptureCount = 0;
         private int _liveFrameCount = 0;
         private int _lastPkt = 0;
         private int _totalPkts = 0;
@@ -86,10 +86,10 @@ namespace OpenBirdsOperation
             string pktInfo = (_totalPkts > 0)
                 ? $"Pkt #{_lastPkt}/{_totalPkts} (Rx: {_rxPkts.Count}/{_totalPkts}) | "
                 : "";
-            if (_liveFooterFound)
-                lbl_epdm_live_status.Text = $"{pktInfo}EPDM Complete ({_liveFrameCount} samples, Footer FF D9)";
-            else if (_liveHeaderFound)
-                lbl_epdm_live_status.Text = $"{pktInfo}Live Decoded Samples: {_liveFrameCount} (waiting for FF D9...)";
+            if (_liveHeaderFound)
+                lbl_epdm_live_status.Text = $"{pktInfo}Capture #{_liveCaptureCount + 1} Active | Total Samples: {_liveFrameCount} (waiting for FF D9...)";
+            else if (_liveCaptureCount > 0)
+                lbl_epdm_live_status.Text = $"{pktInfo}EPDM Complete: {_liveCaptureCount} capture(s), {_liveFrameCount} samples (listening for next EPDM...)";
             else
                 lbl_epdm_live_status.Text = $"{pktInfo}Waiting for EPDM header (45 50 44 4D)...";
         }
@@ -137,8 +137,8 @@ namespace OpenBirdsOperation
 
         private void DecodeBufferedEpdmFrames()
         {
-            // Stream format: "EPDM" (4550444D) + N x 48-byte samples (96 hex chars each) + "FFD9" footer
-            while (!_liveFooterFound)
+            // Multi-capture stream: ("EPDM" 4550444D + N x 48-byte samples + "FFD9" + optional 00 pad) x K
+            while (true)
             {
                 string buf = _liveHexStream.ToString();
 
@@ -156,25 +156,26 @@ namespace OpenBirdsOperation
 
                     _liveHexStream.Remove(0, hdrIdx + 8);
                     _liveHeaderFound = true;
-                    string hdrMsg = "=== EPDM HEADER RECEIVED: 45 50 44 4D ('EPDM') — Live Decoding 48-Byte Samples ===\r\n";
+                    string hdrMsg = $"=== EPDM CAPTURE #{_liveCaptureCount + 1} HEADER: 45 50 44 4D ('EPDM') — Live Decoding 48-Byte Samples ===\r\n";
                     rTBox_epdm_live_decoded.AppendText(hdrMsg);
                     UpdateLiveStatusLabel();
                     Console.Write(hdrMsg);
                     continue;
                 }
 
-                // Check for end-of-stream footer FF D9 at current sample boundary
+                // Check for end-of-capture footer FF D9 at current sample boundary
                 if (buf.Length >= 4 && buf.StartsWith("FFD9", StringComparison.Ordinal))
                 {
                     _liveHexStream.Remove(0, 4);
-                    _liveFooterFound = true;
-                    string ftrMsg = $"=== EPDM FOOTER RECEIVED: FF D9 | Complete! Total: {_liveFrameCount} sample(s) ===\r\n";
+                    _liveHeaderFound = false;
+                    _liveCaptureCount++;
+                    string ftrMsg = $"=== EPDM CAPTURE #{_liveCaptureCount} FOOTER: FF D9 | Cumulative Total: {_liveFrameCount} sample(s) ===\r\n";
                     rTBox_epdm_live_decoded.AppendText(ftrMsg);
                     rTBox_epdm_live_decoded.SelectionStart = rTBox_epdm_live_decoded.TextLength;
                     rTBox_epdm_live_decoded.ScrollToCaret();
                     UpdateLiveStatusLabel();
                     Console.Write(ftrMsg);
-                    break;
+                    continue;
                 }
 
                 // Need 48 bytes (96 hex chars) for the next 4-sensor RM3100 sample
@@ -259,19 +260,30 @@ namespace OpenBirdsOperation
                 string time = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
                 string absolutePath = Path.Combine(savingEPDMRootPath, time + "_EPDM_Data_Verification.xlsx");
 
-                // Stream format: single "EPDM" (4550444D) header + N x 48B (96 hex chars) samples + single FFD9 footer
+                // Multi-capture stream format: ("EPDM" 4550444D + N x 48B samples + FFD9 + optional 128B zero-pad) x K
                 var samplePayloads = new System.Collections.Generic.List<string>();
-                int streamStart = rawEPDMSRx.IndexOf("4550444D", StringComparison.Ordinal);
-                if (streamStart >= 0)
+                int capturesDecoded = 0;
+                int scanPos = 0;
+                while (scanPos < rawEPDMSRx.Length)
                 {
+                    int streamStart = rawEPDMSRx.IndexOf("4550444D", scanPos, StringComparison.Ordinal);
+                    if (streamStart < 0) break;
                     int pos = streamStart + 8;
-                    int streamEnd = rawEPDMSRx.LastIndexOf("FFD9", StringComparison.Ordinal);
-                    if (streamEnd < pos) streamEnd = rawEPDMSRx.Length;
-                    while (pos + 96 <= streamEnd)
+                    bool gotSample = false;
+                    while (pos + 4 <= rawEPDMSRx.Length)
                     {
+                        if (string.CompareOrdinal(rawEPDMSRx, pos, "FFD9", 0, 4) == 0)
+                        {
+                            pos += 4;
+                            break;
+                        }
+                        if (pos + 96 > rawEPDMSRx.Length) break;
                         samplePayloads.Add(rawEPDMSRx.Substring(pos, 96));
                         pos += 96;
+                        gotSample = true;
                     }
+                    if (gotSample) capturesDecoded++;
+                    scanPos = pos;
                 }
                 if (samplePayloads.Count > 0)
                 {
@@ -310,7 +322,7 @@ namespace OpenBirdsOperation
                     GsExcelLogger.WriteEpdmExcel(absolutePath, sampleRecords, new System.Collections.Generic.List<FlashChunkRecord>(), pktLoss);
 
                     DialogResult dr = MessageBox.Show(
-                        $"Decoded {sampleRecords.Count} EPDM sample(s).\n\n{summary}\n" +
+                        $"Decoded {sampleRecords.Count} EPDM sample(s) across {capturesDecoded} capture(s).\n\n{summary}\n" +
                         $"Flash Packet Loss: {pktLoss.MissingCount} ({pktLoss.LossPercent:F2}%) | Missing: {pktLoss.MissingList}\n" +
                         $"Saved to: {absolutePath}\n\nOpen Excel file?",
                         "EPDM Excel Export Complete",

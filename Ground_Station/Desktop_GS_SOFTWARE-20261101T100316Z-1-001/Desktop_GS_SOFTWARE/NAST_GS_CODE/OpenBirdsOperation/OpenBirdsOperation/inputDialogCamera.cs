@@ -24,9 +24,86 @@ namespace OpenBirdsOperation
         Image image;
 
         byte[] imageBytes;
+        List<byte[]> decodedImages = new List<byte[]>();
+        int currentImageIdx = 0;
+        Button btnPrevImg;
+        Button btnNextImg;
+
         public inputDialogCamera()
         {
             InitializeComponent();
+            InitMultiImageNavButtons();
+        }
+
+        private void InitMultiImageNavButtons()
+        {
+            btnPrevImg = new Button
+            {
+                Text = "< Prev",
+                Size = new Size(56, 22),
+                Location = new Point(Math.Max(10, groupBox1.Width - 122), 14),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Visible = false
+            };
+            btnPrevImg.Click += (s, e) =>
+            {
+                if (decodedImages.Count > 1)
+                {
+                    currentImageIdx = (currentImageIdx - 1 + decodedImages.Count) % decodedImages.Count;
+                    ShowCurrentImage();
+                }
+            };
+
+            btnNextImg = new Button
+            {
+                Text = "Next >",
+                Size = new Size(56, 22),
+                Location = new Point(Math.Max(70, groupBox1.Width - 62), 14),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Visible = false
+            };
+            btnNextImg.Click += (s, e) =>
+            {
+                if (decodedImages.Count > 1)
+                {
+                    currentImageIdx = (currentImageIdx + 1) % decodedImages.Count;
+                    ShowCurrentImage();
+                }
+            };
+
+            groupBox1.Controls.Add(btnPrevImg);
+            groupBox1.Controls.Add(btnNextImg);
+            btnPrevImg.BringToFront();
+            btnNextImg.BringToFront();
+        }
+
+        private void ShowCurrentImage(int chunksFound = 0, int totalExpected = 0)
+        {
+            if (decodedImages.Count == 0) return;
+            if (currentImageIdx < 0 || currentImageIdx >= decodedImages.Count)
+                currentImageIdx = decodedImages.Count - 1;
+
+            imageBytes = decodedImages[currentImageIdx];
+            bool multi = decodedImages.Count > 1;
+            if (btnPrevImg != null) btnPrevImg.Visible = multi;
+            if (btnNextImg != null) btnNextImg.Visible = multi;
+
+            string chunkTag = (chunksFound > 0) ? $" | {chunksFound}/{totalExpected} Chunks" : "";
+            groupBox1.Text = multi
+                ? $"Image Parser — Image {currentImageIdx + 1}/{decodedImages.Count} ({imageBytes.Length} B){chunkTag}"
+                : $"Image Parser — {chunksFound}/{totalExpected} Chunks ({imageBytes.Length} Bytes)";
+            button_save_pic.Enabled = true;
+            button_cam_paraser_ok.Enabled = true;
+
+            try
+            {
+                using (MemoryStream ms = new MemoryStream(imageBytes))
+                {
+                    image = Image.FromStream(ms);
+                    pictureBox_img.Image = new Bitmap(image);
+                }
+            }
+            catch { }
         }
 
         public void SyncCameraLines(List<string> lines)
@@ -71,18 +148,16 @@ namespace OpenBirdsOperation
             {
                 int chunksFound = 0;
                 int totalExpected = 69;
-                byte[] decoded = ReassembleCameraChunksFromText(rTBox_cam_raw_data.Text, out chunksFound, out totalExpected);
-                if (decoded != null && decoded.Length >= 4)
+                int prevCount = decodedImages.Count;
+                var allImgs = ReassembleAllCameraImagesFromText(rTBox_cam_raw_data.Text, out chunksFound, out totalExpected);
+                if (allImgs != null && allImgs.Count > 0)
                 {
-                    imageBytes = decoded;
-                    groupBox1.Text = $"Image Parser — {chunksFound}/{totalExpected} Chunks ({imageBytes.Length} Bytes)";
-                    button_save_pic.Enabled = true;
-                    button_cam_paraser_ok.Enabled = true;
-                    using (MemoryStream ms = new MemoryStream(imageBytes))
+                    decodedImages = allImgs;
+                    if (decodedImages.Count > prevCount)
                     {
-                        image = Image.FromStream(ms);
-                        pictureBox_img.Image = new Bitmap(image);
+                        currentImageIdx = decodedImages.Count - 1;
                     }
+                    ShowCurrentImage(chunksFound, totalExpected);
                 }
                 else if (chunksFound > 0)
                 {
@@ -109,7 +184,11 @@ namespace OpenBirdsOperation
             if (formMain != null)
             {
                 rTBox_cam_raw_data.Text = "";
-                groupBox1.Text = "Image Parser — Downlinking Image from Flash CAM (Real/Dummy)...";
+                decodedImages.Clear();
+                currentImageIdx = 0;
+                if (btnPrevImg != null) btnPrevImg.Visible = false;
+                if (btnNextImg != null) btnNextImg.Visible = false;
+                groupBox1.Text = "Image Parser — Downlinking ALL Stored Images from Flash CAM...";
                 formMain.TransmitRealCameraCommand();
             }
         }
@@ -133,23 +212,20 @@ namespace OpenBirdsOperation
                     int chunksFound = 0;
                     int totalExpected = 69;
 
-                    byte[] decodedJpeg = ReassembleCameraChunksFromText(rawText, out chunksFound, out totalExpected);
+                    var allImgs = ReassembleAllCameraImagesFromText(rawText, out chunksFound, out totalExpected);
 
-                    if (decodedJpeg != null && decodedJpeg.Length >= 4)
+                    if (allImgs != null && allImgs.Count > 0)
                     {
-                        imageBytes = decodedJpeg;
-                        using (MemoryStream ms = new MemoryStream(imageBytes))
-                        {
-                            image = Image.FromStream(ms);
-                            pictureBox_img.Image = image;
-                            button_save_pic.Enabled = true;
-                        }
+                        decodedImages = allImgs;
+                        currentImageIdx = decodedImages.Count - 1;
+                        ShowCurrentImage(chunksFound, totalExpected);
 
+                        var sizesSummary = string.Join(", ", decodedImages.Select((img, idx) => $"Img{idx + 1}={img.Length} B"));
                         MessageBox.Show(
-                            $"Successfully Reassembled Camera Image!\n" +
+                            $"Successfully Reassembled {decodedImages.Count} Camera Image(s)!\n" +
                             $"Chunks Decoded : {chunksFound} / {totalExpected}\n" +
-                            $"Image Size     : {imageBytes.Length} Bytes\n" +
-                            $"JPEG Markers   : FFD8 (SOI) -> FFD9 (EOI) Verified",
+                            $"Images         : {sizesSummary}\n" +
+                            $"Tip            : Use '< Prev' / 'Next >' to view all images, and 'Save' saves all.",
                             "CubeSat Photo Reassembled",
                             MessageBoxButtons.OK,
                             MessageBoxIcon.Information);
@@ -179,13 +255,69 @@ namespace OpenBirdsOperation
             }
         }
 
+        private static List<byte[]> ExtractAllJpegsFromBuffer(byte[] buf)
+        {
+            var images = new List<byte[]>();
+            if (buf == null || buf.Length < 4 || IsAllZeroOrAllFf(buf)) return images;
+
+            int soi = -1;
+            int eoi = -1;
+            for (int k = 0; k < buf.Length - 1; k++)
+            {
+                if (buf[k] == 0xFF && buf[k + 1] == 0xD8)
+                {
+                    if (soi == -1)
+                    {
+                        soi = k;
+                        eoi = -1;
+                    }
+                    else if (eoi != -1 && eoi > soi)
+                    {
+                        byte[] img = new byte[eoi - soi];
+                        Array.Copy(buf, soi, img, 0, eoi - soi);
+                        images.Add(img);
+                        soi = k;
+                        eoi = -1;
+                    }
+                }
+                else if (soi != -1 && buf[k] == 0xFF && buf[k + 1] == 0xD9)
+                {
+                    eoi = k + 2;
+                }
+            }
+
+            if (soi != -1 && eoi != -1 && eoi > soi)
+            {
+                byte[] img = new byte[eoi - soi];
+                Array.Copy(buf, soi, img, 0, eoi - soi);
+                images.Add(img);
+            }
+            else if (soi != -1 && buf.Length - soi >= 4)
+            {
+                int len = buf.Length - soi;
+                byte[] partial = new byte[len + 2];
+                Array.Copy(buf, soi, partial, 0, len);
+                partial[len] = 0xFF;
+                partial[len + 1] = 0xD9;
+                images.Add(partial);
+            }
+
+            return images;
+        }
+
         public static byte[] ReassembleCameraChunksFromText(string rawText, out int chunksFound, out int totalExpected)
+        {
+            var all = ReassembleAllCameraImagesFromText(rawText, out chunksFound, out totalExpected);
+            return (all != null && all.Count > 0) ? all[0] : null;
+        }
+
+        public static List<byte[]> ReassembleAllCameraImagesFromText(string rawText, out int chunksFound, out int totalExpected)
         {
             chunksFound = 0;
             totalExpected = 69;
 
             if (string.IsNullOrWhiteSpace(rawText))
-                return null;
+                return new List<byte[]>();
 
             var chunkDict = new Dictionary<int, byte[]>();
 
@@ -213,7 +345,7 @@ namespace OpenBirdsOperation
                             if (mTot.Success)
                             {
                                 int t = int.Parse(mTot.Groups[1].Value);
-                                if (t > 0 && t <= 1000) totalExpected = t;
+                                if (t > 0 && t <= 65535) totalExpected = t;
                             }
                             if (mOff.Success)
                             {
@@ -286,7 +418,7 @@ namespace OpenBirdsOperation
                     ushort dlen = (ushort)(allBytes[i + 10] | (allBytes[i + 11] << 8));
 
                     if (dlen == 0 || dlen > 128) dlen = 128;
-                    if (tot > 0 && tot <= 500) totalExpected = tot;
+                    if (tot > 0 && tot <= 65535) totalExpected = tot;
 
                     int normIdx = (offset > 0 && offset % 128 == 0) ? (int)(offset / 128) : (pIdx > 0 && !chunkDict.ContainsKey(0) && pIdx <= totalExpected ? pIdx - 1 : pIdx);
 
@@ -347,95 +479,28 @@ namespace OpenBirdsOperation
                     if (IsAllZeroOrAllFf(assembled))
                     {
                         chunksFound = 0;
-                        return null;
+                        return new List<byte[]>();
                     }
 
-                    // Extract the first cleanly bounded JPEG (FFD8 .. FFD9) without merging
-                    // a subsequent appended image (Data1 + 00-pad + Data2) into one corrupted stream.
-                    int soi = -1, eoi = -1;
-                    for (int k = 0; k < assembled.Length - 1; k++)
-                    {
-                        if (assembled[k] == 0xFF && assembled[k + 1] == 0xD8)
-                        {
-                            if (soi == -1)
-                            {
-                                soi = k;
-                            }
-                            else if (eoi != -1)
-                            {
-                                // Next appended capture started after valid EOI -> stop here
-                                break;
-                            }
-                        }
-                        else if (soi != -1 && assembled[k] == 0xFF && assembled[k + 1] == 0xD9)
-                        {
-                            eoi = k + 2;
-                        }
-                    }
-
-                    if (soi != -1 && eoi != -1 && eoi > soi)
-                    {
-                        byte[] trimmed = new byte[eoi - soi];
-                        Array.Copy(assembled, soi, trimmed, 0, eoi - soi);
-                        return trimmed;
-                    }
-                    else if (soi != -1)
-                    {
-                        // Append FFD9 EOI marker so partial reception can still be decoded
-                        int len = assembled.Length - soi;
-                        byte[] trimmed = new byte[len + 2];
-                        Array.Copy(assembled, soi, trimmed, 0, len);
-                        trimmed[len] = 0xFF;
-                        trimmed[len + 1] = 0xD9;
-                        return trimmed;
-                    }
-                    return assembled;
+                    var multi = ExtractAllJpegsFromBuffer(assembled);
+                    if (multi.Count > 0) return multi;
+                    return new List<byte[]> { assembled };
                 }
             }
 
-            // 6. Fallback for raw FFD8 ... FFD9 streams (stop before next appended FFD8)
+            // 6. Fallback for raw FFD8 ... FFD9 streams (supports Image 1 + Image 2 + ... + Image N)
             if (IsAllZeroOrAllFf(allBytes))
             {
-                return null;
+                return new List<byte[]>();
             }
-            int fSoi = -1, fEoi = -1;
-            for (int k = 0; k < allBytes.Length - 1; k++)
+            var rawImgs = ExtractAllJpegsFromBuffer(allBytes);
+            if (rawImgs.Count > 0)
             {
-                if (allBytes[k] == 0xFF && allBytes[k + 1] == 0xD8)
-                {
-                    if (fSoi == -1)
-                    {
-                        fSoi = k;
-                    }
-                    else if (fEoi != -1)
-                    {
-                        break;
-                    }
-                }
-                else if (fSoi != -1 && allBytes[k] == 0xFF && allBytes[k + 1] == 0xD9)
-                {
-                    fEoi = k + 2;
-                }
-            }
-            if (fSoi != -1 && fEoi != -1 && fEoi > fSoi)
-            {
-                chunksFound = (fEoi - fSoi + 127) / 128;
-                byte[] trimmed = new byte[fEoi - fSoi];
-                Array.Copy(allBytes, fSoi, trimmed, 0, fEoi - fSoi);
-                return trimmed;
-            }
-            else if (fSoi != -1 && allBytes.Length - fSoi >= 4)
-            {
-                int len = allBytes.Length - fSoi;
-                chunksFound = (len + 127) / 128;
-                byte[] trimmed = new byte[len + 2];
-                Array.Copy(allBytes, fSoi, trimmed, 0, len);
-                trimmed[len] = 0xFF;
-                trimmed[len + 1] = 0xD9;
-                return trimmed;
+                chunksFound = (rawImgs.Sum(x => x.Length) + 127) / 128;
+                return rawImgs;
             }
 
-            return null;
+            return new List<byte[]>();
         }
 
         private void button_cancel_cam_Click(object sender, EventArgs e)
@@ -472,18 +537,41 @@ namespace OpenBirdsOperation
 
                 DateTime dt = DateTime.UtcNow;
                 string time = dt.ToString("yyyyMMdd_HHmmss");
-                string ext = (imageBytes != null && imageBytes.Length >= 2 && imageBytes[0] == 0xFF && imageBytes[1] == 0xD8) ? ".jpg" : ".png";
-                string fileName = time + "_cam_image" + ext;
-                string absolutePath = System.IO.Path.Combine(savingCAMRootPath, fileName);
-                File.WriteAllBytes(absolutePath, imageBytes);
+                if (decodedImages.Count > 1)
+                {
+                    var savedPaths = new List<string>();
+                    for (int idx = 0; idx < decodedImages.Count; idx++)
+                    {
+                        byte[] imgData = decodedImages[idx];
+                        string ext = (imgData != null && imgData.Length >= 2 && imgData[0] == 0xFF && imgData[1] == 0xD8) ? ".jpg" : ".png";
+                        string fileName = $"{time}_cam_img{idx + 1:D2}{ext}";
+                        string absolutePath = System.IO.Path.Combine(savingCAMRootPath, fileName);
+                        File.WriteAllBytes(absolutePath, imgData);
+                        savedPaths.Add(absolutePath);
+                    }
+                    MessageBox.Show(
+                        $"Saved all {savedPaths.Count} images in:\n" + string.Join("\n", savedPaths),
+                        "Saving completed!",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information,
+                        MessageBoxDefaultButton.Button1
+                    );
+                }
+                else
+                {
+                    string ext = (imageBytes != null && imageBytes.Length >= 2 && imageBytes[0] == 0xFF && imageBytes[1] == 0xD8) ? ".jpg" : ".png";
+                    string fileName = time + "_cam_image" + ext;
+                    string absolutePath = System.IO.Path.Combine(savingCAMRootPath, fileName);
+                    File.WriteAllBytes(absolutePath, imageBytes);
 
-                MessageBox.Show(
-                    $"Image Stored in {absolutePath}",
-                    "Saving completed!",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Information,
-                    MessageBoxDefaultButton.Button1
-                );
+                    MessageBox.Show(
+                        $"Image Stored in {absolutePath}",
+                        "Saving completed!",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information,
+                        MessageBoxDefaultButton.Button1
+                    );
+                }
             }
             catch (Exception ex)
             {
