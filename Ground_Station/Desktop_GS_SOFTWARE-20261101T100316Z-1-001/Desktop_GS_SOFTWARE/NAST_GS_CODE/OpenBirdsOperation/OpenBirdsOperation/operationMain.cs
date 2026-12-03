@@ -54,6 +54,7 @@ namespace OpenBirdsOperation
         public inputDialogLOG inputDialogLOG;
         public inputDialogCW inputDialogCW;
         private StringBuilder cwSerialLineBuffer = new StringBuilder();
+        private readonly object serialReadLock = new object();
         private List<string> cwHistoryLines = new List<string>();
         private List<string> hkHistoryLines = new List<string>();
         private List<string> camHistoryLines = new List<string>();
@@ -507,6 +508,66 @@ namespace OpenBirdsOperation
             updateSavingPath();
 
         }
+        private static List<string> GetAvailableSerialPorts()
+        {
+            List<string> raw = new List<string>();
+            try
+            {
+                foreach (string p in SerialPort.GetPortNames())
+                {
+                    if (!string.IsNullOrWhiteSpace(p) && !raw.Contains(p))
+                    {
+                        raw.Add(p);
+                    }
+                }
+            }
+            catch { }
+
+            // Mono on Linux often omits /dev/ttyACM* (STM32 NUCLEO ST-LINK VCP) from SerialPort.GetPortNames()
+            if (Environment.OSVersion.Platform == PlatformID.Unix ||
+                Environment.OSVersion.Platform == PlatformID.MacOSX)
+            {
+                try
+                {
+                    if (Directory.Exists("/dev"))
+                    {
+                        string[] patterns = { "ttyACM*", "ttyUSB*", "cu.usbmodem*", "cu.usbserial*" };
+                        foreach (string pat in patterns)
+                        {
+                            string[] devs = Directory.GetFiles("/dev", pat);
+                            Array.Sort(devs, StringComparer.OrdinalIgnoreCase);
+                            foreach (string d in devs)
+                            {
+                                if (!raw.Contains(d))
+                                {
+                                    raw.Add(d);
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            List<string> ordered = new List<string>();
+            foreach (string p in raw)
+            {
+                if (p.IndexOf("ttyACM", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    p.IndexOf("ttyUSB", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    p.IndexOf("usbmodem", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    p.IndexOf("usbserial", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    p.StartsWith("COM", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!ordered.Contains(p)) ordered.Add(p);
+                }
+            }
+            foreach (string p in raw)
+            {
+                if (!ordered.Contains(p)) ordered.Add(p);
+            }
+            return ordered;
+        }
+
         private void MainForm_Load(object sender, EventArgs e)
         {
             //When program is loaded all components related COM port are disenable.
@@ -528,26 +589,8 @@ namespace OpenBirdsOperation
             savingFolderPathTextBox.Text = savingRootPath;
             SaveReceiveDataButton.Enabled = false;
 
-            //Add port list into each COM port ComboBox (prioritize USB/ACM/COM serial ports)
-            string[] rawPorts = new string[0];
-            try { rawPorts = SerialPort.GetPortNames(); } catch { }
-            List<string> ports = new List<string>();
-            foreach (string p in rawPorts)
-            {
-                if (p.IndexOf("ttyUSB", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    p.IndexOf("ttyACM", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    p.StartsWith("COM", StringComparison.OrdinalIgnoreCase))
-                {
-                    ports.Add(p);
-                }
-            }
-            foreach (string p in rawPorts)
-            {
-                if (!ports.Contains(p))
-                {
-                    ports.Add(p);
-                }
-            }
+            //Add port list into each COM port ComboBox (prioritize STM32 NUCLEO ttyACM / ttyUSB / COM serial ports)
+            List<string> ports = GetAvailableSerialPorts();
             TncPortComboBox.Items.Add(PlutoSdrLink.DisplayPortName);
             foreach (string port in ports)
             {
@@ -774,7 +817,7 @@ namespace OpenBirdsOperation
                 Console.WriteLine("Info: Address_Data.xlsx init skipped: " + ex.Message);
             }
 
-            // Auto-connect to Ground Station USB UART (/dev/ttyUSB* or /dev/ttyACM*) on startup if available
+            // Auto-connect to Ground Station USB UART (/dev/ttyACM* STM32 NUCLEO ST-LINK VCP or /dev/ttyUSB*) on startup if available
             try
             {
                 if (!TncPortConnected && TncPortComboBox.Items.Count > 0)
@@ -783,7 +826,10 @@ namespace OpenBirdsOperation
                     for (int idx = 0; idx < TncPortComboBox.Items.Count; idx++)
                     {
                         string portName = TncPortComboBox.Items[idx].ToString();
-                        if (portName.IndexOf("ttyUSB", StringComparison.OrdinalIgnoreCase) >= 0)
+                        if (portName.IndexOf("ttyACM", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            portName.IndexOf("ttyUSB", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            portName.IndexOf("usbmodem", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            portName.IndexOf("usbserial", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
                             TncPortComboBox.SelectedIndex = idx;
                             TncConnectButton_Click(this, EventArgs.Empty);
@@ -1349,6 +1395,7 @@ namespace OpenBirdsOperation
                     TncPort.DataBits = 8;
                     TncPort.Parity = Parity.None;
                     TncPort.StopBits = StopBits.One;
+                    TncPort.NewLine = "\r\n";
                     if (baud != 115200)
                     {
                         TncPort.DtrEnable = true;
@@ -1356,12 +1403,14 @@ namespace OpenBirdsOperation
                     }
                     else
                     {
-                        TncPort.DtrEnable = false;
+                        // Assert DTR for USB CDC-ACM / STM32 NUCLEO ST-LINK VCP (no flow control)
+                        TncPort.DtrEnable = true;
                         TncPort.RtsEnable = false;
                         TncPort.Handshake = Handshake.None;
                         System.Diagnostics.Trace.WriteLine("Connect STM32WL55 / ADDNICS TNC @ 115200");
                     }
                     TncPort.Open();
+                    try { TncPort.DiscardInBuffer(); } catch { }
                     TncPortConnected = true;
                     TransmitButton.Enabled = true;
                     TncPortComboBox.Enabled = false;
@@ -1376,6 +1425,9 @@ namespace OpenBirdsOperation
                     {
                         try
                         {
+                            TncPort.Write("\r\n");
+                            TncPort.Write("PA HP\r\n");
+                            TncPort.Write("PWR 22\r\n");
                             TncPort.Write("STATUS\r\n");
                         }
                         catch { }
@@ -1558,22 +1610,29 @@ namespace OpenBirdsOperation
             {
                 return;
             }
+            byte[] actual = null;
             try
             {
-                int avail = TncPort.BytesToRead;
-                if (avail <= 0) return;
                 isPollingSerial = true;
-                byte[] buf = new byte[avail];
-                int n = TncPort.Read(buf, 0, avail);
-                if (n > 0)
+                lock (serialReadLock)
                 {
-                    byte[] actual;
-                    if (n == avail) actual = buf;
-                    else
+                    if (!TncPort.IsOpen) return;
+                    int avail = TncPort.BytesToRead;
+                    if (avail <= 0) return;
+                    byte[] buf = new byte[avail];
+                    int n = TncPort.Read(buf, 0, avail);
+                    if (n > 0)
                     {
-                        actual = new byte[n];
-                        Buffer.BlockCopy(buf, 0, actual, 0, n);
+                        if (n == avail) actual = buf;
+                        else
+                        {
+                            actual = new byte[n];
+                            Buffer.BlockCopy(buf, 0, actual, 0, n);
+                        }
                     }
+                }
+                if (actual != null)
+                {
                     ProcessSerialBytes(actual);
                 }
             }
@@ -1593,12 +1652,14 @@ namespace OpenBirdsOperation
                 AddRxDataDelegate add = new AddRxDataDelegate(AddRxData);
                 updateSaveReceiveButton();
 
-                // Check if data is binary KISS frame (0xC0) or printable ASCII text from STM32WL55 GS
+                // STM32WL55 GS (115200 baud) and Pluto+ SDR emit UTF-8 text/JSON lines;
+                // only treat as binary KISS when 0xC0 or non-text control bytes appear.
+                bool isTextConsoleMode = plutoSdrConnected || (TncPort != null && TncPort.BaudRate == 115200);
                 bool hasKissOrBinary = false;
                 for (int i = 0; i < SerialGetData.Length; i++)
                 {
                     byte b = SerialGetData[i];
-                    if (b == 0xC0 || (b < 0x09) || (b > 0x0D && b < 0x20) || b > 0x7E)
+                    if (b == 0xC0 || (b < 0x09) || (b > 0x0D && b < 0x20) || (!isTextConsoleMode && b > 0x7E))
                     {
                         hasKissOrBinary = true;
                         break;
@@ -1608,7 +1669,7 @@ namespace OpenBirdsOperation
                 string displayStr;
                 if (!hasKissOrBinary)
                 {
-                    displayStr = Encoding.ASCII.GetString(SerialGetData).Replace("\r\n", "\n").Replace("\r", "\n");
+                    displayStr = Encoding.UTF8.GetString(SerialGetData).Replace("\r\n", "\n").Replace("\r", "\n");
                 }
                 else
                 {
@@ -1645,16 +1706,16 @@ namespace OpenBirdsOperation
 
                 try
                 {
-                    string rawAscii = Encoding.ASCII.GetString(SerialGetData);
+                    string rawText = Encoding.UTF8.GetString(SerialGetData);
                     if (this.InvokeRequired)
                     {
                         this.Invoke((MethodInvoker)delegate {
-                            FeedCwSerialChunk(rawAscii);
+                            FeedCwSerialChunk(rawText);
                         });
                     }
                     else
                     {
-                        FeedCwSerialChunk(rawAscii);
+                        FeedCwSerialChunk(rawText);
                     }
                 }
                 catch { }
@@ -1668,15 +1729,29 @@ namespace OpenBirdsOperation
             {
                 try
                 {
-                    int avail = TncPort.BytesToRead;
-                    if (avail > 0)
+                    byte[] actual = null;
+                    lock (serialReadLock)
                     {
-                        byte[] SerialGetData = new byte[avail];
-                        int n = TncPort.Read(SerialGetData, 0, avail);
-                        if (n > 0)
+                        if (!TncPort.IsOpen) return;
+                        int avail = TncPort.BytesToRead;
+                        if (avail > 0)
                         {
-                            ProcessSerialBytes(SerialGetData);
+                            byte[] SerialGetData = new byte[avail];
+                            int n = TncPort.Read(SerialGetData, 0, avail);
+                            if (n > 0)
+                            {
+                                if (n == avail) actual = SerialGetData;
+                                else
+                                {
+                                    actual = new byte[n];
+                                    Buffer.BlockCopy(SerialGetData, 0, actual, 0, n);
+                                }
+                            }
                         }
+                    }
+                    if (actual != null)
+                    {
+                        ProcessSerialBytes(actual);
                     }
                 }
                 catch { }
@@ -2390,8 +2465,8 @@ namespace OpenBirdsOperation
         {
             if (!TncPortConnected && !RadioPortConnected && !RotatorPortConnected)
             {
-                //Add port list into each COM port ComboBox
-                string[] ports = SerialPort.GetPortNames();
+                //Add port list into each COM port ComboBox (includes /dev/ttyACM* STM32 NUCLEO VCP on Linux)
+                List<string> ports = GetAvailableSerialPorts();
                 TncPortComboBox.Items.Clear();
                 RadioPortComboBox.Items.Clear();
                 RotatorPortComboBox.Items.Clear();
@@ -2403,11 +2478,24 @@ namespace OpenBirdsOperation
                     RotatorPortComboBox.Items.Add(port);
                 }
 
-                //Number of COM port is more than 1 -> TNC COM port is enabled
+                // Prefer selecting detected STM32 NUCLEO / USB serial port if present
+                int preferredTncIdx = 0;
+                for (int idx = 1; idx < TncPortComboBox.Items.Count; idx++)
+                {
+                    string p = TncPortComboBox.Items[idx].ToString();
+                    if (p.IndexOf("ttyACM", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        p.IndexOf("ttyUSB", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        p.IndexOf("usbmodem", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        p.IndexOf("usbserial", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        p.StartsWith("COM", StringComparison.OrdinalIgnoreCase))
+                    {
+                        preferredTncIdx = idx;
+                        break;
+                    }
+                }
                 if (TncPortComboBox.Items.Count >= 1)
                 {
-                    TncPortComboBox.SelectedIndex = 0;
-                    //From BIRDS-1, for TNC Port, added Radio Port
+                    TncPortComboBox.SelectedIndex = preferredTncIdx;
                 }
 
                 //Number of COM port is more than 2 -> Radio COM port is enabled
@@ -3543,22 +3631,36 @@ namespace OpenBirdsOperation
                     TncPort.DataBits = 8;
                     TncPort.Parity = Parity.None;
                     TncPort.StopBits = StopBits.One;
+                    TncPort.NewLine = "\r\n";
                     TncPort.DtrEnable = true;
-                    if (Convert.ToInt32(TncBaudComboBox.SelectedItem) != 115200)
+                    TncPort.RtsEnable = false;
+                    if (refreshBaud != 115200)
                     {
                         TncPort.Handshake = Handshake.RequestToSend;
                     }
                     else
                     {
                         TncPort.Handshake = Handshake.None;
-                        System.Diagnostics.Trace.WriteLine("Connect ADDNICS TNC");
+                        System.Diagnostics.Trace.WriteLine("Connect STM32WL55 / ADDNICS TNC @ 115200");
                     }
                     TncPort.Open();
+                    try { TncPort.DiscardInBuffer(); } catch { }
                     TncPortConnected = true;
                     TransmitButton.Enabled = true;
                     TncPortComboBox.Enabled = false;
                     TncBaudComboBox.Enabled = false;
                     TncConnectButton.Text = "DisConnect";
+                    if (refreshBaud == 115200)
+                    {
+                        try
+                        {
+                            TncPort.Write("\r\n");
+                            TncPort.Write("PA HP\r\n");
+                            TncPort.Write("PWR 22\r\n");
+                            TncPort.Write("STATUS\r\n");
+                        }
+                        catch { }
+                    }
 
                 }
                 else

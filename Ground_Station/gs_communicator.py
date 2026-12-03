@@ -1883,7 +1883,7 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
     cam_down_hex, cam_down_raw = build_telecommand_hex(
         MCU_ID_OBC, OPCODE_CAM_DOWN, 0x0000, 0x00000000, 69)
     adcs_hex, adcs_raw = build_telecommand_hex(
-        MCU_ID_CAM, OPCODE_ADCS, 0x0000, 0x00000000, 0)
+        MCU_ID_ADCS, OPCODE_ADCS, 0x0000, 0x00000000, 0)
     epdm_hex, epdm_raw = build_telecommand_hex(
         MCU_ID_EPDM, OPCODE_EPDM, 0x0000, 0x00000000, 0)
     ant_deploy_hex, ant_deploy_raw = build_telecommand_hex(

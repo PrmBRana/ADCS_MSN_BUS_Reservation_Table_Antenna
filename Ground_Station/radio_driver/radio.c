@@ -1536,8 +1536,10 @@ static void RadioRxBoosted( uint32_t timeout )
     }
     else
     {
-        SUBGRF_SetDioIrqParams( IRQ_RX_DONE | IRQ_RX_TX_TIMEOUT | IRQ_CRC_ERROR | IRQ_HEADER_ERROR | IRQ_RX_DBG,
-                                IRQ_RX_DONE | IRQ_RX_TX_TIMEOUT | IRQ_CRC_ERROR | IRQ_HEADER_ERROR | IRQ_RX_DBG,
+        SUBGRF_SetDioIrqParams( IRQ_RX_DONE | IRQ_RX_TX_TIMEOUT | IRQ_CRC_ERROR | IRQ_HEADER_ERROR | IRQ_RX_DBG
+                                    | IRQ_PREAMBLE_DETECTED | IRQ_SYNCWORD_VALID,
+                                IRQ_RX_DONE | IRQ_RX_TX_TIMEOUT | IRQ_CRC_ERROR | IRQ_HEADER_ERROR | IRQ_RX_DBG
+                                    | IRQ_PREAMBLE_DETECTED | IRQ_SYNCWORD_VALID,
                                 IRQ_RADIO_NONE,
                                 IRQ_RADIO_NONE );
     }

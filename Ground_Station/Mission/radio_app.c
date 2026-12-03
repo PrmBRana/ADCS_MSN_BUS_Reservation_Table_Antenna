@@ -447,6 +447,7 @@ void RadioApp_RearmRxFast(void)
     SUBGRF_SetStandby(STDBY_XOSC);
     SUBGRF_SetBufferBaseAddress(SUBGHZ_TX_BUFFER_BASE, SUBGHZ_RX_BUFFER_BASE);
     SUBGRF_ClearIrqStatus(IRQ_RADIO_ALL);
+    SUBGRF_SetSwitch(s_radio_pa_select, RFSWITCH_RX);
     SUBGRF_SetRxBoosted(0xFFFFFF);
 }
 

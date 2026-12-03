@@ -1000,6 +1000,7 @@ void GS_Init_IPCC_Isolation(void)
 void GS_Hardware_Init(void)
 {
     SystemInit();
+    SystemCoreClockUpdate();
     GS_Init_VectorTable();
     HAL_Init();
     SysTick_Init_CPU2(HAL_RCC_GetHCLK2Freq());
@@ -1030,7 +1031,7 @@ void GS_Init(const GroundStationConfig_t *config)
 
     RadioApp_Init(&s_config.radio, &s_RadioEvents);
 
-    /* GS is STM32WL55JC2 → RFO_HP (+22 dBm) for uplink TX */
+    /* GS is STM32WL55JC2 -> RFO_HP (+22 dBm) for uplink TX */
     RadioApp_SetPaSelect(RFO_HP);
     RadioApp_SetTxPower(22);
     GS_SetRFSwitch(RBI_SWITCH_RFO_HP);
@@ -1041,7 +1042,7 @@ void GS_Init(const GroundStationConfig_t *config)
     CwRx_Init(GS_CW_Event, GS_GetTimeMs());
 
     uart2_puts("\r\n========================================================================\r\n");
-    uart2_puts("  ANTARIKCHYA PRATISTHAN NEPAL (APN)  —  S2S-2 GROUND STATION\r\n");
+    uart2_puts("  ANTARIKCHYA PRATISTHAN NEPAL (APN)  -  S2S-2 GROUND STATION\r\n");
     uart2_puts("  FW-ID: GS-G3RUH-20261006 | RFO_HP +22 dBm | FULL DOWNLINK DECODE\r\n");
     uart2_puts("========================================================================\r\n");
     uart2_printf("  Uplink TX       : %lu Hz  (435.313 MHz, RFO_HP, +22 dBm)\r\n",
@@ -1049,7 +1050,7 @@ void GS_Init(const GroundStationConfig_t *config)
     uart2_printf("  Downlink RX     : %lu Hz  (437.375 MHz, CW + GMSK 4800 bps)\r\n",
                  (unsigned long)s_config.radio.rxFrequency);
     uart2_puts(  "  Downlink framing: 128-bit preamble + sync word 93 0B 51 DE + 200 B\r\n");
-    uart2_puts(  "  Decode pipeline : G3RUH descramble → AX.25 FCS → payload dispatch\r\n");
+    uart2_puts(  "  Decode pipeline : G3RUH descramble -> AX.25 FCS -> payload dispatch\r\n");
     uart2_puts(  "  Payloads        : ACK/NACK, HK 128B, Camera chunks (JPEG reasm.), Flash\r\n");
     uart2_printf("  Packets/command : %u  (single-shot uplink)\r\n", (unsigned)GS_SEND_COUNT);
     uart2_puts("========================================================================\r\n\r\n");
@@ -1131,7 +1132,7 @@ bool GS_Send_Burst_Packet(const uint8_t *payload, uint16_t len, uint8_t burst_co
         if (b + 1 < burst_count) CPU2_Delay_Ms(120);
     }
 
-    uart2_puts(">>> UPLINK COMPLETE — arming downlink RX <<<\r\n");
+    uart2_puts(">>> UPLINK COMPLETE - arming downlink RX <<<\r\n");
 
     /* Re-arm receiver on downlink frequency immediately after TX */
     GS_StartRx();
