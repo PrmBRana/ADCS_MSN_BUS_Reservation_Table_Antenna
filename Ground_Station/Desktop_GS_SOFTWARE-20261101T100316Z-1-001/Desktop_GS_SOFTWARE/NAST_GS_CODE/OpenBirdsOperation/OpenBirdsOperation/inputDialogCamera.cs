@@ -106,6 +106,23 @@ namespace OpenBirdsOperation
             catch { }
         }
 
+        public void ResetForNewDownload()
+        {
+            if (this.IsDisposed) return;
+            if (this.InvokeRequired)
+            {
+                try { this.BeginInvoke(new Action(ResetForNewDownload)); } catch { }
+                return;
+            }
+            rTBox_cam_raw_data.Text = "";
+            decodedImages.Clear();
+            currentImageIdx = 0;
+            imageBytes = null;
+            if (btnPrevImg != null) btnPrevImg.Visible = false;
+            if (btnNextImg != null) btnNextImg.Visible = false;
+            groupBox1.Text = "Image Parser — Waiting for Camera Download Chunks...";
+        }
+
         public void SyncCameraLines(List<string> lines)
         {
             if (lines == null || lines.Count == 0) return;

@@ -915,6 +915,10 @@ namespace OpenBirdsOperation
                             cleanHex.StartsWith("53 01 1D D2 F6"))
                         {
                             camHistoryLines.Clear();
+                            if (inputDialogCamera != null && !inputDialogCamera.IsDisposed)
+                            {
+                                inputDialogCamera.ResetForNewDownload();
+                            }
                         }
                         string hexPayloadStr = cleanHex.StartsWith("HEX ") ? cleanHex.Substring(4).Trim() : cleanHex;
                         string[] hexTokens = hexPayloadStr.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
@@ -971,6 +975,10 @@ namespace OpenBirdsOperation
                                 cleanHex.StartsWith("53 01 1D D2 F6"))
                             {
                                 camHistoryLines.Clear();
+                                if (inputDialogCamera != null && !inputDialogCamera.IsDisposed)
+                                {
+                                    inputDialogCamera.ResetForNewDownload();
+                                }
                             }
                             uplinkCommand = cleanHex.StartsWith("HEX ") ? cleanHex : "HEX " + cleanHex;
                         }
