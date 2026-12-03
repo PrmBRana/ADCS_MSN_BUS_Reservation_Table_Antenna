@@ -205,7 +205,7 @@ namespace OpenBirdsOperation
                 currentImageIdx = 0;
                 if (btnPrevImg != null) btnPrevImg.Visible = false;
                 if (btnNextImg != null) btnNextImg.Visible = false;
-                groupBox1.Text = "Image Parser — Downlinking ALL Stored Images from Flash CAM...";
+                groupBox1.Text = "Image Parser — Downlinking Camera Packets from Flash CAM...";
                 formMain.TransmitRealCameraCommand();
             }
         }

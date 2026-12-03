@@ -895,6 +895,22 @@ namespace OpenBirdsOperation
                 return;
             }
 
+            // Require explicit non-zero packet count on flash/partition download commands
+            // (so downloads always strictly follow Start Address + No. of Packets instead of dumping ALL)
+            bool isFlashDownloadCmd =
+                cmdBytes[1] == "01" && cmdBytes[2] == "1D" &&
+                ((cmdBytes[3] == "D1" && (cmdBytes[4] == "F2" || cmdBytes[4] == "F3" || cmdBytes[4] == "F4" || cmdBytes[4] == "F8")) ||
+                 (cmdBytes[3] == "D2" && (cmdBytes[4] == "F5" || cmdBytes[4] == "F6" || cmdBytes[4] == "F7" || cmdBytes[4] == "F8")));
+            if (isFlashDownloadCmd && cmdBytes[11] == "00" && cmdBytes[12] == "00")
+            {
+                MessageBox.Show(
+                    "Packet count cannot be 0 for a download command.\nPlease set the Start Address and No. of Packets (e.g. 69 for Camera, 5 for ADCS/EPDM/HK).",
+                    "Packet Count Required",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+
             if (!TncPortConnected)
             {
                 Console.WriteLine("TX aborted: TNC / Pluto+ SDR is not connected.");
@@ -1072,8 +1088,37 @@ namespace OpenBirdsOperation
 
         public void TransmitRealCameraCommand()
         {
-            Command_HEX.Text = "53 01 1D D2 F5 00 00 04 80 00 00 00 00";
-            Comments.Text = "Camera RGB Data Downlink from Flash (0x04800000, ALL Stored Images)";
+            uint addr = 0x04800000u;
+            ushort pkts = 69;
+            byte op3 = 0xF5; // CAM RGB default
+
+            // Respect user-entered CAM RGB / CAM NIR start address and packet count if already configured
+            if (txtStartAddr != null && TryParseHexAddress(txtStartAddr.Text, out uint enteredAddr))
+            {
+                if (enteredAddr >= 0x05800000u && enteredAddr < 0x06800000u)
+                {
+                    addr = enteredAddr;
+                    op3 = 0xF6; // CAM NIR
+                }
+                else if (enteredAddr >= 0x04800000u && enteredAddr < 0x05800000u)
+                {
+                    addr = enteredAddr;
+                    op3 = 0xF5; // CAM RGB
+                }
+            }
+            if (numPacketCount != null && numPacketCount.Value > 0)
+            {
+                pkts = (ushort)Math.Min(65535, (int)numPacketCount.Value);
+            }
+
+            Command_HEX.Text = string.Format(
+                "53 01 1D D2 {0:X2} 00 00 {1:X2} {2:X2} {3:X2} {4:X2} {5:X2} {6:X2}",
+                op3,
+                (addr >> 24) & 0xFF, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF,
+                (pkts >> 8) & 0xFF, pkts & 0xFF);
+            Comments.Text = string.Format(
+                "Download CAM {0} MSN (@ 0x{1:X8} - {2} Pkts)",
+                op3 == 0xF6 ? "NIR" : "RGB", addr, pkts);
             var _ = Transmit_async();
         }
 

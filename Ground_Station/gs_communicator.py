@@ -1732,13 +1732,13 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
             addr = int(a_str, 16) if (a_str.startswith("0x") or a_str.startswith("0X")) \
                 else int(a_str)
             pkts = int(pkts_var.get().strip())
-            if pkts < 0:
-                pkts = 0
+            if pkts < 1:
+                pkts = 1
             if pkts > 65535:
                 pkts = 65535
-            total_bytes = pkts * 128 if pkts > 0 else 128
-            end_addr = addr + (pkts * 128 if pkts > 0 else 128)
-            pkt_desc = f"{pkts} Packets" if pkts > 0 else "All Packets (to EOF)"
+            total_bytes = pkts * 128
+            end_addr = addr + (pkts * 128)
+            pkt_desc = f"{pkts} Packets"
             calc_info_var.set(
                 f"Size: {pkt_desc} × 128 B ≈ {total_bytes} Bytes "
                 f"({total_bytes/1024:.2f} KB) | "
@@ -1772,8 +1772,11 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
             addr = int(a_str, 16) if (a_str.startswith("0x") or a_str.startswith("0X")) \
                 else int(a_str)
             pkts = int(pkts_var.get().strip())
-            if pkts < 0:
-                pkts = 0
+            if pkts < 1:
+                messagebox.showwarning(
+                    "Packet Count Required",
+                    "Number of Packets must be >= 1.\nPlease specify the Start Address and exact packet count to download.")
+                return
             if pkts > 65535:
                 pkts = 65535
 
