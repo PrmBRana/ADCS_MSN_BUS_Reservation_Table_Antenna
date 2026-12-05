@@ -276,21 +276,24 @@ The same codebase can be compiled into dedicated Ground Station firmware (`gs_m0
 
 ## 9. Build and Flash Guide
 
+> [!TIP]
+> **Full step-by-step flashing instructions for every board** (**OBC M4**, **Satellite M0+**, **Ground Station M0+ & GUI**, **ADCS / `MSN_BUS`**, **EPDM**, and **Camera `camera_MSN2`**) — including pinouts, watchdog-safe flashing, and troubleshooting — are in **[FLASH_GUIDE.md](FLASH_GUIDE.md)**.
+
 ### Prerequisites
 - ARM GNU Toolchain (`arm-none-eabi-gcc`), `make`, `kconfig-frontends` (for `configure.sh`)
-- STMicroelectronics `STM32_Programmer_CLI` (or OpenOCD)
+- `openocd` and `stlink-tools` (`st-flash`) — and optionally STMicroelectronics `STM32_Programmer_CLI`
 - Internet access on the first M4 build (NuttX downloads the LittleFS sources)
 
 ### Getting the Code
 
 ```bash
-git clone https://github.com/PrmBRana/5V_14dBM_tx_stm32wl55_GMSK.git nuttxspace
-cd nuttxspace
+git clone https://github.com/PrmBRana/EPDM_ADCS_MANBUS_Mission-Code.git
+cd EPDM_ADCS_MANBUS_Mission-Code
 ```
 
 All commands below are run from the repository root.
 
-### Building
+### Building (STM32WL55JC OBC & Ground Station)
 
 ```bash
 # CPU1 Cortex-M4 (NuttX OBC). Runs configure.sh with nucleo-wl55jc:nsh on the first build.
@@ -301,6 +304,9 @@ make build_sat_m0      # -> Satellite_M0+/Com_sat/satellite.bin
 
 # CPU2 Cortex-M0+ Ground Station firmware (JC2 board)
 make build_gs          # -> Ground_Station/gs_m0plus.bin
+
+# Build all three STM32WL55 targets in one command
+make build_all
 ```
 
 To reset the M4 configuration to the project defaults (USART1 console, `launcher_main` entry point):
@@ -311,18 +317,18 @@ make configure_m4
 ```
 
 The NuttX entry point is `launcher_main` (`apps/examples/camera_launcher`). It starts the
-`obc_main` and `littlefs` tasks and then the NSH shell on the USART1 console.
+`littlefs` (priority 90) and `obc_main` (priority 110) tasks and then the NSH shell on the USART1 console.
 
-### Flashing (Independent Core Flashing)
+### Flashing STM32WL55JC (Independent Core Flashing, WDT-Safe)
 
-Each core is flashed independently, in any order. Flashing CPU1 writes only sectors 0–99
-(CPU2 at `0x08032000` is preserved); flashing CPU2 writes only sectors 100–127.
+Each core is flashed independently, in any order. `make flash_M4` and `make flash_M0` run
+`flash_wdt_safe.sh`, which keeps the external 1.6 s watchdog (`PB8`) alive and preserves
+Sector 99 internal flags (`0x08031800`) and CPU2 (`0x08032000`):
 
 ```bash
-make flash_M4        # CPU1 (M4 NuttX), same image for both boards
-make flashsatM0      # CPU2 Satellite firmware   (JC1 board only)
-make flash_GS        # CPU2 Ground Station firmware (JC2 board only)
-make flash_all_sat   # CPU1 + CPU2 Satellite
+make flash_M4        # CPU1 (M4 NuttX, sectors 0..74), same image for both WL55 boards
+make flash_M0        # CPU2 Satellite firmware   (JC1 board only, sectors 100..127)
+make flash_GS        # CPU2 Ground Station firmware (JC2 board only, sectors 100..127)
 ```
 
 > [!IMPORTANT]
@@ -463,7 +469,7 @@ Communication between **OBC** (`LPUART1` `/dev/ttyS1`) and **MSN_BUS** (`UART7` 
 
 | Mission | Command Bytes from OBC | Duration / Completion | OBC NOR Flash Storage |
 |:---|:---|:---|:---|
-| **Camera** | `0xCA`, ASCII `"CAM"`, or 13-byte frame `53 04 CC (5E/58) (BD/BC/BE) ...` | 28 s max, or stops early after 2 complete JPEGs + 800 ms idle | `/mnt/cam_rgb/capture_01.raw` & `/mnt/cam_nir/capture_02.raw` |
+| **Camera** | `0xCA`, ASCII `"CAM"`, or 13-byte frame `53 04 CC (5E/58) (BD/BC/BE) ...` | 70 s max, or stops early after 2 complete JPEGs + 1.5 s idle (paced 3.2 KB/s + 2.5 s inter-image pause) | `/mnt/cam_rgb/capture_01.raw` & `/mnt/cam_nir/capture_02.raw` |
 | **EPDM** | `0xEA`, ASCII `"EPDM"`, or 13-byte frame `53 05 ...` | 60 s continuous 5 Hz stream | `/mnt/epdm/epdm.bin` (+ `0xFF 0xD9` footer) |
 | **ADCS** | ASCII `"ADCS"`, or 13-byte frame `53 03 ...` | 60 samples @ 1 Hz (60 s) | `/mnt/adcs/adcs.bin` (`"ADCS"` + 60×16 B + `0xFF 0xD9`) |
 
@@ -490,16 +496,16 @@ sequenceDiagram
     MSN->>CAM: 0xCA (retries every 1.5 s until first RX byte)
     CAM-->>MSN: "CAM_OK\n" (filtered as non-JPEG by MSN_BUS)
 
-    loop RGB (USART3), 200 ms gap, then NIR (UART7)
-        CAM->>OMV: "SNAP" (up to 8 retries, 1.0 s each)
+    loop RGB (USART3), 2.0 s gap (2.5 s MSN_BUS pause), then NIR (UART7)
+        CAM->>OMV: "SNAP" (up to 12 retries, 1.0 s each)
         OMV-->>CAM: "<size>\n" (ASCII decimal JPEG byte count)
         CAM->>OMV: "READY"
         OMV-->>CAM: Raw JPEG payload (<size> bytes over UART)
         CAM->>MSN: Aligned JPEG (FF D8 ... FF D9) on UART4 & USART6
-        MSN->>OBC: JPEG-only stream (128 B chunks from 16 KB ring buffer)
+        MSN->>OBC: JPEG-only stream (128 B chunks @ 40 ms pace from 32 KB ring buffer)
     end
 
-    MSN->>CAM: PB12 = LOW (after 2 JPEGs + 800 ms idle, or 28 s timeout)
+    MSN->>CAM: PB12 = LOW (after 2 JPEGs + 1.5 s idle, or 70 s timeout)
 ```
 
 - **`MSN_BUS` JPEG Filter**: Discards any text/noise before `0xFF 0xD8` (SOI) and after `0xFF 0xD9` (EOI) so only clean JPEG frames reach the OBC.
