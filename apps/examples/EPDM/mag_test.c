@@ -360,10 +360,12 @@ static meas_res_t mag_measure(const mag_t *m, int32_t c[3], meas_info_t *mi)
     }
 
   uint32_t t0 = DWT_CYCCNT;
+  uint32_t t0_ms = epdm_get_tick_ms();
   uint32_t timeout_cyc = (STM32_SYSCLK_FREQUENCY / 1000u) * DRDY_TIMEOUT_MS;
   bool pin = false;
 
-  while ((uint32_t)(DWT_CYCCNT - t0) < timeout_cyc)
+  while ((uint32_t)(DWT_CYCCNT - t0) < timeout_cyc &&
+         (uint32_t)(epdm_get_tick_ms() - t0_ms) < (DRDY_TIMEOUT_MS + 5u))
     {
       if (drdy_pin(m))
         {

@@ -85,6 +85,7 @@ typedef enum
 #define CAM_COMMAND                 0xCAu
 #define CMD_SAT_ID                  0x53u
 #define CMD_FRAME_LEN               13u
+#define CMD_FRAME_TIMEOUT_MS        250u
 #define MCU_ID_ADCS                 0x03u
 #define MCU_ID_CAM                  0x04u
 #define MCU_ID_EPDM                 0x05u
@@ -92,6 +93,7 @@ typedef enum
 #define EPDM_DURATION_MS            60000u
 #define EPDM_BOOT_DELAY_MS          200u
 #define EPDM_HS_RETRY_MS            500u
+#define EPDM_START_RETRY_MS         1000u
 #define EPDM_RX_BUFFER_SIZE         4096u
 #define EPDM_RX_BUFFER_MASK         (EPDM_RX_BUFFER_SIZE - 1u)
 #define EPDM_TX_CHUNK_PACE_MS       20u     /* 128 B / 20 ms = 6.4 KB/s */
@@ -152,10 +154,16 @@ static uint8_t  epdm_active            = 0;
 static uint8_t  epdm_hs_done           = 0;
 static uint8_t  epdm_start_cmd_pending = 0;
 static uint8_t  epdm_hs_rx_idx         = 0;
-static uint32_t epdm_start_tick        = 0;
-static uint32_t epdm_last_hs_tick      = 0;
-static uint32_t epdm_forwarded_bytes   = 0;
-static uint32_t epdm_next_tx_tick      = 0;
+static uint32_t epdm_start_tick          = 0;
+static uint32_t epdm_last_hs_tick        = 0;
+static uint32_t epdm_last_start_tick     = 0;
+static uint32_t epdm_start_retry_count   = 0;
+static uint32_t epdm_rx_bytes            = 0;
+static uint32_t epdm_data_rx_bytes       = 0;
+static uint32_t epdm_forwarded_bytes     = 0;
+static uint32_t epdm_next_tx_tick        = 0;
+static uint8_t  epdm_rx_activity_pending = 0;
+static uint8_t  epdm_first_byte          = 0;
 
 /* ADCS 1-min mission state (Gyro SPI4 PE4 + Mag SPI1 PA4) */
 static uint8_t  adcs_msn_active      = 0;
@@ -167,6 +175,7 @@ static uint8_t  adcs_spi_inited      = 0;
 
 static uint8_t  cmd_frame[CMD_FRAME_LEN];
 static uint8_t  cmd_frame_idx        = 0;
+static uint32_t cmd_frame_last_tick  = 0;
 static uint32_t last_cmd_start_addr  = 0;
 static uint16_t last_cmd_num_packets = 0;
 static uint32_t cam_trigger_count    = 0;
@@ -890,16 +899,22 @@ static void EPDM_StartMission(void)
       return;
     }
 
-  epdm_head              = 0;
-  epdm_tail              = 0;
-  epdm_hs_done           = 0;
-  epdm_start_cmd_pending = 0;
-  epdm_hs_rx_idx         = 0;
-  epdm_forwarded_bytes   = 0;
-  epdm_next_tx_tick      = 0;
-  epdm_active            = 1;
-  epdm_start_tick        = get_tick_ms();
-  epdm_last_hs_tick      = epdm_start_tick;
+  epdm_head                = 0;
+  epdm_tail                = 0;
+  epdm_hs_done             = 0;
+  epdm_start_cmd_pending   = 0;
+  epdm_hs_rx_idx           = 0;
+  epdm_rx_bytes            = 0;
+  epdm_data_rx_bytes       = 0;
+  epdm_forwarded_bytes     = 0;
+  epdm_next_tx_tick        = 0;
+  epdm_last_start_tick     = 0;
+  epdm_start_retry_count   = 0;
+  epdm_rx_activity_pending = 0;
+  epdm_first_byte          = 0;
+  epdm_active              = 1;
+  epdm_start_tick          = get_tick_ms();
+  epdm_last_hs_tick        = epdm_start_tick;
 
   uart_flush_rx(g_fd_uart4);
 
@@ -1200,6 +1215,14 @@ static void drain_uart4_epdm(void)
       for (ssize_t i = 0; i < n; i++)
         {
           uint8_t b = buf[i];
+
+          if (epdm_rx_bytes == 0u)
+            {
+              epdm_first_byte          = b;
+              epdm_rx_activity_pending = 1u;
+            }
+          epdm_rx_bytes++;
+
           if (!epdm_hs_done)
             {
               if ((epdm_hs_rx_idx == 0u && b == 'M') ||
@@ -1220,6 +1243,7 @@ static void drain_uart4_epdm(void)
             }
           else
             {
+              epdm_data_rx_bytes++;
               EPDM_BufferPush(b);
             }
         }
@@ -1312,6 +1336,9 @@ static void drain_uart8_cam(void)
 int main(int argc, FAR char *argv[])
 {
   char devpath[16];
+  char path_uart7[16] = "none";
+  char path_uart8[16] = "none";
+  char path_uart4[16] = "none";
 
   (void)argc;
   (void)argv;
@@ -1336,14 +1363,17 @@ int main(int argc, FAR char *argv[])
   /* Open UART7 (OBC), UART8 (Camera), UART4 (EPDM) */
   if (get_stm32_uart_devpath(7, devpath, sizeof(devpath)) == 0)
     {
+      snprintf(path_uart7, sizeof(path_uart7), "%s", devpath);
       g_fd_uart7 = uart_open_raw_115200(devpath);
     }
   if (get_stm32_uart_devpath(8, devpath, sizeof(devpath)) == 0)
     {
+      snprintf(path_uart8, sizeof(path_uart8), "%s", devpath);
       g_fd_uart8 = uart_open_raw_115200(devpath);
     }
   if (get_stm32_uart_devpath(4, devpath, sizeof(devpath)) == 0)
     {
+      snprintf(path_uart4, sizeof(path_uart4), "%s", devpath);
       g_fd_uart4 = uart_open_raw_115200(devpath);
     }
 
@@ -1353,8 +1383,10 @@ int main(int argc, FAR char *argv[])
   Debug_Printf("================================\r\n");
   Debug_Printf("[BOOT] STM32F427 initialized\r\n");
   Debug_Printf("[GPIO] PB12 EN_CAM = LOW\r\n");
-  Debug_Printf("[UART] UART7 OBC interface initialized\r\n");
-  Debug_Printf("[UART] UART8 Camera interface initialized\r\n");
+  Debug_Printf("[UART] UART7(OBC) %s fd=%d | UART8(CAM) %s fd=%d | UART4(EPDM) %s fd=%d\r\n",
+               path_uart7, g_fd_uart7,
+               path_uart8, g_fd_uart8,
+               path_uart4, g_fd_uart4);
   Debug_Printf("[UART] USART2 Debug interface initialized\r\n");
 
   if (g_fd_uart7 < 0)
@@ -1421,13 +1453,20 @@ int main(int argc, FAR char *argv[])
                 continue;
               }
 
+            if (epdm_active || adcs_msn_active)
+              {
+                continue;
+              }
+
             if (adcs_state == ADCS_STATE_WAIT_HANDSHAKE)
               {
                 if (rx_b == CAM_COMMAND)
                   {
-                    handshake_match_idx = 0;
-                    cam_ascii_match_idx = 0;
-                    cmd_frame_idx       = 0;
+                    handshake_match_idx  = 0;
+                    cam_ascii_match_idx  = 0;
+                    epdm_ascii_match_idx = 0;
+                    adcs_ascii_match_idx = 0;
+                    cmd_frame_idx        = 0;
                     Camera_StartCapture();
                     continue;
                   }
@@ -1442,10 +1481,12 @@ int main(int argc, FAR char *argv[])
                   }
                 else if (handshake_match_idx == 2u && rx_b == 'N')
                   {
-                    handshake_match_idx = 0;
-                    cam_ascii_match_idx = 0;
-                    cmd_frame_idx       = 0;
-                    adcs_state          = ADCS_STATE_WAIT_COMMAND;
+                    handshake_match_idx  = 0;
+                    cam_ascii_match_idx  = 0;
+                    epdm_ascii_match_idx = 0;
+                    adcs_ascii_match_idx = 0;
+                    cmd_frame_idx        = 0;
+                    adcs_state           = ADCS_STATE_WAIT_COMMAND;
                     Debug_Printf("[OBC] Handshake 'MSN' OK -> Waiting for command (0xCA / 'CAM' / 13B 0x53)\r\n");
                   }
                 else
@@ -1453,153 +1494,183 @@ int main(int argc, FAR char *argv[])
                     handshake_match_idx = (rx_b == 'M') ? 1u : 0u;
                   }
               }
-            else if (cmd_frame_idx > 0u)
-              {
-                cmd_frame[cmd_frame_idx++] = rx_b;
-                if (cmd_frame_idx >= CMD_FRAME_LEN)
-                  {
-                    cmd_frame_idx = 0;
-                    uint8_t mcu_id = cmd_frame[1];
-                    uint8_t op0    = cmd_frame[2];
-                    uint8_t op1    = cmd_frame[3];
-                    uint8_t op2    = cmd_frame[4];
-                    last_cmd_start_addr = ((uint32_t)cmd_frame[7] << 24) |
-                                          ((uint32_t)cmd_frame[8] << 16) |
-                                          ((uint32_t)cmd_frame[9] << 8)  |
-                                          (uint32_t)cmd_frame[10];
-                    last_cmd_num_packets = ((uint16_t)cmd_frame[11] << 8) |
-                                           (uint16_t)cmd_frame[12];
-
-                    Debug_Printf("[OBC] 13B CMD: MCU=0x%02X OP=%02X %02X %02X ADDR=0x%08lX PKTS=%u\r\n",
-                                 mcu_id, op0, op1, op2,
-                                 (unsigned long)last_cmd_start_addr,
-                                 (unsigned)last_cmd_num_packets);
-
-                    if (mcu_id == MCU_ID_CAM && op0 == 0xCCu &&
-                        (op1 == 0x5Eu || op1 == 0x58u) &&
-                        (op2 == 0xBDu || op2 == 0xBCu || op2 == 0xBEu))
-                      {
-                        Camera_StartCapture();
-                      }
-                    else if (mcu_id == MCU_ID_EPDM)
-                      {
-                        Debug_Printf("[MSN] EPDM mission command accepted\r\n");
-                        EPDM_StartMission();
-                      }
-                    else if (mcu_id == MCU_ID_ADCS)
-                      {
-                        Debug_Printf("[MSN] ADCS mission command accepted\r\n");
-                        ADCS_StartMission();
-                      }
-                    else
-                      {
-                        unknown_command_value   = mcu_id;
-                        unknown_command_pending = 1;
-                      }
-                  }
-              }
-            else if (adcs_ascii_match_idx == 3u && rx_b == 'S')
-              {
-                adcs_ascii_match_idx = 0;
-                cam_ascii_match_idx  = 0;
-                epdm_ascii_match_idx = 0;
-                Debug_Printf("[OBC] Command 'ADCS' RECEIVED\r\n");
-                ADCS_StartMission();
-              }
-            else if (rx_b == CMD_SAT_ID)
-              {
-                cam_ascii_match_idx  = 0;
-                adcs_ascii_match_idx = 0;
-                cmd_frame[0]         = rx_b;
-                cmd_frame_idx        = 1;
-              }
-            else if (rx_b == CAM_COMMAND)
-              {
-                cam_ascii_match_idx  = 0;
-                epdm_ascii_match_idx = 0;
-                Camera_StartCapture();
-              }
-            else if (rx_b == EPDM_COMMAND)
-              {
-                cam_ascii_match_idx  = 0;
-                epdm_ascii_match_idx = 0;
-                EPDM_StartMission();
-              }
             else
               {
-                /* Independent ASCII matchers for CAM, EPDM, ADCS, and MSN */
-                uint8_t matched_cmd = 0;
-
-                if ((adcs_ascii_match_idx == 0u && rx_b == 'A') ||
-                    (adcs_ascii_match_idx == 1u && rx_b == 'D') ||
-                    (adcs_ascii_match_idx == 2u && rx_b == 'C'))
+                if (cmd_frame_idx > 0u &&
+                    (uint32_t)(get_tick_ms() - cmd_frame_last_tick) >= CMD_FRAME_TIMEOUT_MS)
                   {
-                    adcs_ascii_match_idx++;
-                  }
-                else
-                  {
-                    adcs_ascii_match_idx = (rx_b == 'A') ? 1u : 0u;
+                    cmd_frame_idx = 0u;
                   }
 
-                if ((epdm_ascii_match_idx == 0u && rx_b == 'E') ||
-                    (epdm_ascii_match_idx == 1u && rx_b == 'P') ||
-                    (epdm_ascii_match_idx == 2u && rx_b == 'D'))
+                if (cmd_frame_idx > 0u)
                   {
-                    epdm_ascii_match_idx++;
+                    cmd_frame[cmd_frame_idx++] = rx_b;
+                    cmd_frame_last_tick        = get_tick_ms();
+                    if (cmd_frame_idx >= CMD_FRAME_LEN)
+                      {
+                        cmd_frame_idx = 0;
+                        uint8_t mcu_id = cmd_frame[1];
+                        uint8_t op0    = cmd_frame[2];
+                        uint8_t op1    = cmd_frame[3];
+                        uint8_t op2    = cmd_frame[4];
+                        last_cmd_start_addr = ((uint32_t)cmd_frame[7] << 24) |
+                                              ((uint32_t)cmd_frame[8] << 16) |
+                                              ((uint32_t)cmd_frame[9] << 8)  |
+                                              (uint32_t)cmd_frame[10];
+                        last_cmd_num_packets = ((uint16_t)cmd_frame[11] << 8) |
+                                               (uint16_t)cmd_frame[12];
+
+                        Debug_Printf("[OBC] 13B CMD: MCU=0x%02X OP=%02X %02X %02X ADDR=0x%08lX PKTS=%u\r\n",
+                                     mcu_id, op0, op1, op2,
+                                     (unsigned long)last_cmd_start_addr,
+                                     (unsigned)last_cmd_num_packets);
+
+                        if (mcu_id == MCU_ID_CAM && op0 == 0xCCu &&
+                            (op1 == 0x5Eu || op1 == 0x58u) &&
+                            (op2 == 0xBDu || op2 == 0xBCu || op2 == 0xBEu))
+                          {
+                            Camera_StartCapture();
+                          }
+                        else if (mcu_id == MCU_ID_EPDM)
+                          {
+                            Debug_Printf("[MSN] EPDM mission command accepted\r\n");
+                            EPDM_StartMission();
+                          }
+                        else if (mcu_id == MCU_ID_ADCS)
+                          {
+                            Debug_Printf("[MSN] ADCS mission command accepted\r\n");
+                            ADCS_StartMission();
+                          }
+                        else
+                          {
+                            unknown_command_value   = mcu_id;
+                            unknown_command_pending = 1;
+                          }
+                      }
                   }
-                else if (epdm_ascii_match_idx == 3u && rx_b == 'M')
+                else if (adcs_ascii_match_idx == 3u && rx_b == 'S')
                   {
-                    epdm_ascii_match_idx = 0;
-                    cam_ascii_match_idx  = 0;
                     adcs_ascii_match_idx = 0;
-                    matched_cmd          = 1;
-                    Debug_Printf("[OBC] Command 'EPDM' RECEIVED\r\n");
+                    cam_ascii_match_idx  = 0;
+                    epdm_ascii_match_idx = 0;
+                    handshake_match_idx  = 0;
+                    Debug_Printf("[OBC] Command 'ADCS' RECEIVED\r\n");
+                    ADCS_StartMission();
+                  }
+                else if (handshake_match_idx == 1u && rx_b == 'S')
+                  {
+                    handshake_match_idx  = 2u;
+                    cam_ascii_match_idx  = 0;
+                    epdm_ascii_match_idx = 0;
+                    adcs_ascii_match_idx = 0;
+                  }
+                else if (rx_b == CMD_SAT_ID)
+                  {
+                    cam_ascii_match_idx  = 0;
+                    epdm_ascii_match_idx = 0;
+                    adcs_ascii_match_idx = 0;
+                    handshake_match_idx  = 0;
+                    cmd_frame[0]         = rx_b;
+                    cmd_frame_idx        = 1;
+                    cmd_frame_last_tick  = get_tick_ms();
+                  }
+                else if (rx_b == CAM_COMMAND)
+                  {
+                    cam_ascii_match_idx  = 0;
+                    epdm_ascii_match_idx = 0;
+                    adcs_ascii_match_idx = 0;
+                    handshake_match_idx  = 0;
+                    Camera_StartCapture();
+                  }
+                else if (rx_b == EPDM_COMMAND)
+                  {
+                    cam_ascii_match_idx  = 0;
+                    epdm_ascii_match_idx = 0;
+                    adcs_ascii_match_idx = 0;
+                    handshake_match_idx  = 0;
                     EPDM_StartMission();
                   }
                 else
                   {
-                    epdm_ascii_match_idx = (rx_b == 'E') ? 1u : 0u;
-                  }
+                    /* Independent ASCII matchers for CAM, EPDM, ADCS, and MSN */
+                    uint8_t matched_cmd = 0;
 
-                if (!matched_cmd)
-                  {
-                    if ((cam_ascii_match_idx == 0u && rx_b == 'C') ||
-                        (cam_ascii_match_idx == 1u && rx_b == 'A'))
+                    if ((adcs_ascii_match_idx == 0u && rx_b == 'A') ||
+                        (adcs_ascii_match_idx == 1u && rx_b == 'D') ||
+                        (adcs_ascii_match_idx == 2u && rx_b == 'C'))
                       {
-                        cam_ascii_match_idx++;
+                        adcs_ascii_match_idx++;
                       }
-                    else if (cam_ascii_match_idx == 2u && rx_b == 'M')
+                    else
                       {
-                        cam_ascii_match_idx  = 0;
+                        adcs_ascii_match_idx = (rx_b == 'A') ? 1u : 0u;
+                      }
+
+                    if ((epdm_ascii_match_idx == 0u && rx_b == 'E') ||
+                        (epdm_ascii_match_idx == 1u && rx_b == 'P') ||
+                        (epdm_ascii_match_idx == 2u && rx_b == 'D'))
+                      {
+                        epdm_ascii_match_idx++;
+                      }
+                    else if (epdm_ascii_match_idx == 3u && rx_b == 'M')
+                      {
                         epdm_ascii_match_idx = 0;
+                        cam_ascii_match_idx  = 0;
                         adcs_ascii_match_idx = 0;
+                        handshake_match_idx  = 0;
                         matched_cmd          = 1;
-                        Debug_Printf("[OBC] Command 'CAM' RECEIVED\r\n");
-                        Camera_StartCapture();
+                        Debug_Printf("[OBC] Command 'EPDM' RECEIVED\r\n");
+                        EPDM_StartMission();
                       }
                     else
                       {
-                        cam_ascii_match_idx = (rx_b == 'C') ? 1u : 0u;
+                        epdm_ascii_match_idx = (rx_b == 'E') ? 1u : 0u;
                       }
-                  }
 
-                if (!matched_cmd)
-                  {
-                    if ((handshake_match_idx == 0u && rx_b == 'M') ||
-                        (handshake_match_idx == 1u && rx_b == 'S'))
+                    if (!matched_cmd)
                       {
-                        handshake_match_idx++;
+                        if ((cam_ascii_match_idx == 0u && rx_b == 'C') ||
+                            (cam_ascii_match_idx == 1u && rx_b == 'A'))
+                          {
+                            cam_ascii_match_idx++;
+                          }
+                        else if (cam_ascii_match_idx == 2u && rx_b == 'M')
+                          {
+                            cam_ascii_match_idx  = 0;
+                            epdm_ascii_match_idx = 0;
+                            adcs_ascii_match_idx = 0;
+                            handshake_match_idx  = 0;
+                            matched_cmd          = 1;
+                            Debug_Printf("[OBC] Command 'CAM' RECEIVED\r\n");
+                            Camera_StartCapture();
+                          }
+                        else
+                          {
+                            cam_ascii_match_idx = (rx_b == 'C') ? 1u : 0u;
+                          }
                       }
-                    else if (handshake_match_idx == 2u && rx_b == 'N')
+
+                    if (!matched_cmd)
                       {
-                        handshake_match_idx = 0;
-                        uart_write_all(g_fd_uart7, (const uint8_t *)"MSN",
-                                       3u, 50u);
-                        Debug_Printf("[OBC] Re-handshake 'MSN' OK\r\n");
-                      }
-                    else
-                      {
-                        handshake_match_idx = (rx_b == 'M') ? 1u : 0u;
+                        if ((handshake_match_idx == 0u && rx_b == 'M') ||
+                            (handshake_match_idx == 1u && rx_b == 'S'))
+                          {
+                            handshake_match_idx++;
+                          }
+                        else if (handshake_match_idx == 2u && rx_b == 'N')
+                          {
+                            handshake_match_idx  = 0;
+                            cam_ascii_match_idx  = 0;
+                            epdm_ascii_match_idx = 0;
+                            adcs_ascii_match_idx = 0;
+                            uart_write_all(g_fd_uart7, (const uint8_t *)"MSN",
+                                           3u, 50u);
+                            Debug_Printf("[OBC] Re-handshake 'MSN' OK\r\n");
+                          }
+                        else
+                          {
+                            handshake_match_idx = (rx_b == 'M') ? 1u : 0u;
+                          }
                       }
                   }
               }
@@ -1673,6 +1744,13 @@ int main(int argc, FAR char *argv[])
           cam_rx_activity_pending = 0;
           Debug_Printf("[UART8] First raw byte received: 0x%02X\r\n",
                        cam_first_byte);
+        }
+
+      if (epdm_rx_activity_pending)
+        {
+          epdm_rx_activity_pending = 0;
+          Debug_Printf("[UART4] First raw byte received from EPDM: 0x%02X\r\n",
+                       epdm_first_byte);
         }
 
       /* =========================================
@@ -1761,9 +1839,24 @@ int main(int argc, FAR char *argv[])
               if (epdm_start_cmd_pending)
                 {
                   epdm_start_cmd_pending = 0;
+                  epdm_head              = 0;
+                  epdm_tail              = 0;
+                  epdm_data_rx_bytes     = 0;
                   uart_write_all(g_fd_uart4, (const uint8_t *)"START\r\n",
                                  7u, 50u);
+                  epdm_last_start_tick   = now_epdm;
+                  epdm_start_retry_count = 1u;
                   Debug_Printf("[EPDM] Handshake 'MSN' OK -> Sent 'START' command on UART4\r\n");
+                }
+              else if (epdm_data_rx_bytes == 0u &&
+                       (uint32_t)(now_epdm - epdm_last_start_tick) >= EPDM_START_RETRY_MS)
+                {
+                  uart_write_all(g_fd_uart4, (const uint8_t *)"START\r\n",
+                                 7u, 50u);
+                  epdm_last_start_tick = now_epdm;
+                  epdm_start_retry_count++;
+                  Debug_Printf("[EPDM] No data yet -> re-sent 'START' on UART4 (#%lu)\r\n",
+                               (unsigned long)epdm_start_retry_count);
                 }
               EPDM_ForwardData(false);
             }

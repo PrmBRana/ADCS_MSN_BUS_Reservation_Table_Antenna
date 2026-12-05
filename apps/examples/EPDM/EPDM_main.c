@@ -170,15 +170,40 @@ static int uart_open_raw_115200(const char *devpath)
 /*  UART4 Handshake & Command State (matches bare-metal main.c)       */
 /* ================================================================== */
 
-static char    uart4_cmd_buffer[5];
-static uint8_t uart4_cmd_length       = 0u;
-static uint8_t uart4_cmd_overflow     = 0u;
+static char    uart4_ascii[8];
+static uint8_t uart4_ascii_len        = 0u;
 
 static uint8_t mag_stream_enabled     = 0u;
 static uint8_t uart4_ack_pending      = 0u;
 static uint8_t uart4_hs_done          = 0u;
 static uint8_t uart4_hs_reply_pending = 0u;
+static uint8_t uart4_stop_log_pending = 0u;
 static uint8_t uart4_hs_idx           = 0u;
+
+static void epdm_diag_log(int fd_uart7, const char *msg)
+{
+  size_t len = strlen(msg);
+  if (len == 0u)
+    {
+      return;
+    }
+
+  if (fd_uart7 >= 0)
+    {
+      epdm_uart_write_all(fd_uart7, (const uint8_t *)msg, (uint16_t)len, 100u);
+    }
+  else
+    {
+      fwrite(msg, 1, len, stdout);
+      fflush(stdout);
+    }
+}
+
+static void epdm_ascii_reset(void)
+{
+  uart4_ascii_len = 0u;
+  memset(uart4_ascii, 0, sizeof(uart4_ascii));
+}
 
 static void epdm_process_uart4_byte(uint8_t rx_byte)
 {
@@ -196,8 +221,7 @@ static void epdm_process_uart4_byte(uint8_t rx_byte)
       uart4_hs_idx           = 0u;
       uart4_hs_done          = 1u;
       uart4_hs_reply_pending = 1u;
-      uart4_cmd_length       = 0u;
-      uart4_cmd_overflow     = 0u;
+      epdm_ascii_reset();
       hs_just_completed      = 1u;
     }
   else
@@ -207,52 +231,56 @@ static void epdm_process_uart4_byte(uint8_t rx_byte)
 
   if (hs_just_completed != 0u)
     {
-      /* Do not feed the 'N' of "MSN" into uart4_cmd_buffer */
+      /* Do not feed the 'N' of "MSN" into uart4_ascii */
+      return;
     }
-  else if (rx_byte == 0xEAu)
+
+  if (rx_byte == 0xEAu)
     {
       mag_stream_enabled = 1u;
       uart4_ack_pending  = 1u;
-      uart4_cmd_length   = 0u;
-      uart4_cmd_overflow = 0u;
+      epdm_ascii_reset();
+      return;
     }
-  /* CR or LF terminates the ASCII command (START / STOP) */
-  else if ((received_char == '\r') || (received_char == '\n'))
-    {
-      if ((uart4_cmd_length == 5u) &&
-          (uart4_cmd_overflow == 0u) &&
-          (memcmp(uart4_cmd_buffer, "START", 5u) == 0))
-        {
-          mag_stream_enabled = 1u;
-          uart4_ack_pending  = 1u;
-        }
-      else if ((uart4_cmd_length == 4u) &&
-               (uart4_cmd_overflow == 0u) &&
-               (memcmp(uart4_cmd_buffer, "STOP", 4u) == 0))
-        {
-          mag_stream_enabled = 0u;
-        }
 
-      /* Reset parser for the next command */
-      uart4_cmd_length   = 0u;
-      uart4_cmd_overflow = 0u;
-    }
-  else if (uart4_cmd_overflow == 0u)
+  /* CR or LF clears the sliding ASCII command window */
+  if ((received_char == '\r') || (received_char == '\n'))
     {
-      if (uart4_cmd_length < sizeof(uart4_cmd_buffer))
+      epdm_ascii_reset();
+      return;
+    }
+
+  /* Push printable/ASCII bytes into sliding 7-char command window */
+  if (uart4_ascii_len < (sizeof(uart4_ascii) - 1u))
+    {
+      uart4_ascii[uart4_ascii_len++] = received_char;
+      uart4_ascii[uart4_ascii_len]   = '\0';
+    }
+  else
+    {
+      memmove(uart4_ascii, uart4_ascii + 1, sizeof(uart4_ascii) - 2u);
+      uart4_ascii[sizeof(uart4_ascii) - 2u] = received_char;
+      uart4_ascii[sizeof(uart4_ascii) - 1u] = '\0';
+    }
+
+  if (strstr(uart4_ascii, "START") != NULL)
+    {
+      mag_stream_enabled = 1u;
+      uart4_ack_pending  = 1u;
+      epdm_ascii_reset();
+    }
+  else if (strstr(uart4_ascii, "STOP") != NULL)
+    {
+      if (mag_stream_enabled != 0u)
         {
-          uart4_cmd_buffer[uart4_cmd_length] = received_char;
-          uart4_cmd_length++;
+          uart4_stop_log_pending = 1u;
         }
-      else
-        {
-          /* Discard oversized command until CR or LF */
-          uart4_cmd_overflow = 1u;
-        }
+      mag_stream_enabled = 0u;
+      epdm_ascii_reset();
     }
 }
 
-static void epdm_service_uart4(int fd_uart4)
+static void epdm_service_uart4(int fd_uart4, int fd_uart7)
 {
   uint8_t rx_chunk[32];
   ssize_t n;
@@ -262,23 +290,35 @@ static void epdm_service_uart4(int fd_uart4)
       for (ssize_t i = 0; i < n; i++)
         {
           epdm_process_uart4_byte(rx_chunk[i]);
-
-          /* Reply immediately on "MSN" handshake */
-          if (uart4_hs_reply_pending != 0u)
-            {
-              static const uint8_t hs_reply[3] = { 'M', 'S', 'N' };
-              uart4_hs_reply_pending = 0u;
-              epdm_uart_write_all(fd_uart4, hs_reply, 3u, 50u);
-            }
-
-          /* Send single 4-byte EPDM header (45 50 44 4D) at start of stream */
-          if (uart4_ack_pending != 0u)
-            {
-              static const uint8_t epdm_hdr[4] = { 'E', 'P', 'D', 'M' };
-              uart4_ack_pending = 0u;
-              epdm_uart_write_all(fd_uart4, epdm_hdr, 4u, 100u);
-            }
         }
+    }
+
+  /* Reply once per drained burst so duplicate "MSN" retries during init coalesce cleanly */
+  if (uart4_hs_reply_pending != 0u)
+    {
+      static const uint8_t hs_reply[3] = { 'M', 'S', 'N' };
+      uart4_hs_reply_pending = 0u;
+      epdm_uart_write_all(fd_uart4, hs_reply, 3u, 50u);
+      epdm_diag_log(fd_uart7, "[EPDM] UART4 RX 'MSN' -> replied 'MSN'\r\n");
+    }
+
+  /* Send single 4-byte EPDM header (45 50 44 4D) at start of stream */
+  if (uart4_ack_pending != 0u)
+    {
+      uart4_ack_pending = 0u;
+      if (mag_stream_enabled != 0u)
+        {
+          static const uint8_t epdm_hdr[4] = { 'E', 'P', 'D', 'M' };
+          epdm_uart_write_all(fd_uart4, epdm_hdr, 4u, 100u);
+          epdm_diag_log(fd_uart7,
+                        "[EPDM] UART4 RX START -> streaming 'EPDM' + 48B samples\r\n");
+        }
+    }
+
+  if (uart4_stop_log_pending != 0u)
+    {
+      uart4_stop_log_pending = 0u;
+      epdm_diag_log(fd_uart7, "[EPDM] UART4 RX STOP -> streaming paused\r\n");
     }
 }
 
@@ -298,12 +338,12 @@ int main(int argc, FAR char *argv[])
   (void)uart4_hs_done;
 
   /* Reset state in case app is restarted */
-  uart4_cmd_length       = 0u;
-  uart4_cmd_overflow     = 0u;
+  epdm_ascii_reset();
   mag_stream_enabled     = 0u;
   uart4_ack_pending      = 0u;
   uart4_hs_done          = 0u;
   uart4_hs_reply_pending = 0u;
+  uart4_stop_log_pending = 0u;
   uart4_hs_idx           = 0u;
 
   /* Open UART7 for diagnostics unless UART7 is already the serial console */
@@ -319,21 +359,32 @@ int main(int argc, FAR char *argv[])
   /* Open UART4 for MSN_BUS commands and binary telemetry stream */
   if (get_stm32_uart_devpath(4, uart4_path, sizeof(uart4_path)) < 0)
     {
-      printf("[EPDM] FATAL: UART4 is not enabled in NuttX config!\r\n");
+      epdm_diag_log(fd_uart7, "[EPDM] FATAL: UART4 is not enabled in NuttX config!\r\n");
       return -1;
     }
 
   fd_uart4 = uart_open_raw_115200(uart4_path);
   if (fd_uart4 < 0)
     {
-      printf("[EPDM] FATAL: open(%s) failed: %d (%s)\r\n",
-             uart4_path, errno, strerror(errno));
+      char err_msg[96];
+      snprintf(err_msg, sizeof(err_msg),
+               "[EPDM] FATAL: open(%s) failed: %d (%s)\r\n",
+               uart4_path, errno, strerror(errno));
+      epdm_diag_log(fd_uart7, err_msg);
       if (fd_uart7 >= 0)
         {
           close(fd_uart7);
         }
       return -1;
     }
+
+  {
+    char open_msg[96];
+    snprintf(open_msg, sizeof(open_msg),
+             "[EPDM] UART4 opened on %s (fd=%d) @ 115200\r\n",
+             uart4_path, fd_uart4);
+    epdm_diag_log(fd_uart7, open_msg);
+  }
 
   /* Initialize the RM3100 quad-mag driver (startup diagnostics via UART7) */
   if (MagTest_Init(fd_uart4, fd_uart7) < 0)
@@ -349,7 +400,7 @@ int main(int argc, FAR char *argv[])
   /* Infinite loop — mirrors bare-metal main() */
   while (1)
     {
-      epdm_service_uart4(fd_uart4);
+      epdm_service_uart4(fd_uart4, fd_uart7);
 
       if (mag_stream_enabled != 0u)
         {
@@ -376,7 +427,7 @@ int main(int argc, FAR char *argv[])
               int pret = poll(&pfd, 1, rem > 20 ? 20 : rem);
               if (pret > 0 && (pfd.revents & POLLIN))
                 {
-                  epdm_service_uart4(fd_uart4);
+                  epdm_service_uart4(fd_uart4, fd_uart7);
                 }
             }
         }
