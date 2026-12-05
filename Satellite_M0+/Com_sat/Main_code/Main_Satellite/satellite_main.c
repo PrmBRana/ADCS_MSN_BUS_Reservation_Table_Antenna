@@ -49,10 +49,10 @@ const RadioConfig_t SatelliteProfile = {
 #define SAT_CMD_HOLD_TIME_MS    (60UL * 1000UL)  /* 60 seconds minimum hold after command */
 /* Timeout for M4 to send first flash/camera chunk via ring buffer */
 #define SAT_M4_RESPONSE_TIMEOUT_MS  (8000UL)     /* 8 seconds max wait for M4 ack */
-/* Real/Dummy camera: M4 performs "CAM" handshake, sends 0xCA or "DUM", and waits up to 30s
- * per photo for FFD8..FFD9 to store in Flash CAM partition.
+/* Real/Dummy camera: M4 performs "MSN" handshake, sends 0xCA or "CAM", and waits up to 45s
+ * per photo for FFD8..FFD9 to store in Flash CAM partition (paced at 3.2 KB/s + 2.5s RGB->NIR pause).
  * If nothing arrives -> NACK (0xEE 0x05) */
-#define SAT_CAM_CAPTURE_WAIT_MS     (80000UL)
+#define SAT_CAM_CAPTURE_WAIT_MS     (115000UL)
 
 /* Strict command validation:
  *   0 = accept ONLY a standard AX.25 FCS (CRC-16/X.25, residue 0xF0B8)
@@ -1237,7 +1237,7 @@ int main(void) {
                                     /* 4. Send ACK Completed to GS */
                                     Satellite_Send_Ack_Completed(SAT_MISSION_CAM_RGB);
                                 } else {
-                                    uart1_puts("[M0+] Camera data NOT arrived in 30s -> NACK (0xEE 0x05)\r\n");
+                                    uart1_puts("[M0+] Camera data NOT arrived (timeout) -> NACK (0xEE 0x05)\r\n");
                                     Satellite_Send_Nack(SAT_ERR_DATA_MISSING, SAT_MISSION_CAM_RGB);
                                 }
                                 m4_ack_already_handled = true;
@@ -1275,7 +1275,7 @@ int main(void) {
                             SHARED_FLASH_REQ->seq = 0;
                             Sat_Forward_Command_To_M4(payload_ptr, payload_len);
                             {
-                                uint32_t wait_ms = 75000UL; /* Both ADCS & EPDM run 1 min (60 s + margin) */
+                                uint32_t wait_ms = 95000UL; /* Both ADCS & EPDM run 1 min (60 s + handshake/flush margin) */
                                 uint32_t wait_start = HAL_GetTick();
                                 bool m4_done = false;
                                 while ((HAL_GetTick() - wait_start) < wait_ms) {

@@ -300,26 +300,54 @@ static void storage_write_item_locked(const struct storage_item_s *item)
                   uint8_t pad[128];
                   uint32_t pad_len = 128U - rem;
                   memset(pad, 0x00, pad_len);
-                  (void)write(g_active_fd, pad, pad_len);
+                  size_t pad_done = 0;
+                  while (pad_done < pad_len)
+                    {
+                      ssize_t pw = write(g_active_fd, &pad[pad_done], pad_len - pad_done);
+                      if (pw <= 0)
+                        {
+                          break;
+                        }
+                      pad_done += (size_t)pw;
+                    }
                 }
             }
         }
 
-      ssize_t w = write(g_active_fd, item->data, item->len);
-      if (w > 0)
+      size_t done = 0;
+      while (done < item->len)
         {
-          g_active_written += (size_t)w;
+          ssize_t w = write(g_active_fd, &item->data[done], item->len - done);
+          if (w < 0)
+            {
+              if (errno == EINTR)
+                {
+                  continue;
+                }
+              break;
+            }
+          if (w == 0)
+            {
+              break;
+            }
+          done += (size_t)w;
+        }
+
+      if (done > 0)
+        {
+          g_active_written += done;
           /* Avoid mid-stream console printf during high-speed camera LPUART1 capture */
           if (item->part == STORAGE_PART_ADCS)
             {
-              printf("[STORAGE %s] Stored +%zd B -> %s (total=%u B)\n",
-                     p->name, w, p->file_path, (unsigned)g_active_written);
+              printf("[STORAGE %s] Stored +%u B -> %s (total=%u B)\n",
+                     p->name, (unsigned)done, p->file_path, (unsigned)g_active_written);
             }
         }
-      else
+
+      if (done < item->len)
         {
-          printf("[STORAGE] ERROR: write(%s, %u B) failed (errno=%d)\n",
-                 p->file_path, (unsigned)item->len, errno);
+          printf("[STORAGE] ERROR: write(%s, %u B) incomplete (%u B written, errno=%d)\n",
+                 p->file_path, (unsigned)item->len, (unsigned)done, errno);
         }
     }
 
@@ -432,7 +460,7 @@ int storage_rb_push(storage_part_t part, uint8_t flags,
     {
       struct timespec ts;
       clock_gettime(CLOCK_REALTIME, &ts);
-      ts.tv_sec += 2;
+      ts.tv_sec += 5;
       if (sem_timedwait(&g_storage_space_sem, &ts) < 0)
         {
           return -ETIMEDOUT;
@@ -494,7 +522,7 @@ int storage_prepare_partition(storage_part_t part, bool align128,
           return ret;
         }
 
-      int retries = 2500; /* up to 5 seconds (2 ms poll) for daemon to flush prior part & mount */
+      int retries = 5000; /* up to 10 seconds (2 ms poll) for daemon to flush prior part & mount */
       while (retries-- > 0)
         {
           if (align128)
@@ -578,7 +606,7 @@ void storage_rb_flush(void)
       uint32_t target_seq = g_flush_seq + 1U;
       if (storage_rb_push(STORAGE_PART_NONE, STORAGE_FLAG_UNMOUNT, NULL, 0) == 0)
         {
-          int retries = 2500; /* up to 5 seconds (2 ms poll) */
+          int retries = 5000; /* up to 10 seconds (2 ms poll) */
           while (retries-- > 0)
             {
               if (g_flush_seq >= target_seq &&
@@ -594,7 +622,7 @@ void storage_rb_flush(void)
         {
           /* Queue push timed out; still wait for daemon to drain */
           sem_post(&g_storage_items_sem);
-          int retries = 500;
+          int retries = 1000;
           while ((storage_rb_count() > 0 || g_consumer_busy) && retries-- > 0)
             {
               usleep(10000);

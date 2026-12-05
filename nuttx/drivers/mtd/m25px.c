@@ -40,6 +40,7 @@
 #include <nuttx/debug.h>
 
 #include <nuttx/kmalloc.h>
+#include <nuttx/arch.h>
 #include <nuttx/signal.h>
 #include <nuttx/fs/ioctl.h>
 #include <nuttx/spi/spi.h>
@@ -536,7 +537,8 @@ static inline int m25p_readid(struct m25p_dev_s *priv)
 static void m25p_waitwritecomplete(struct m25p_dev_s *priv)
 {
   uint8_t status;
-  int retries = 5000; /* Max 5 seconds timeout */
+  int fast_polls = 200; /* ~3 ms @ 15 us: covers 256B page program without 10ms tick sleep */
+  int retries = 5000;   /* Max 5 seconds timeout for sector/subsector erase */
 
   /* Loop as long as the memory is busy with a write cycle */
 
@@ -568,14 +570,22 @@ static void m25p_waitwritecomplete(struct m25p_dev_s *priv)
 
       if ((status & M25P_SR_WIP) != 0)
         {
-          m25p_unlock(priv->dev);
-          nxsched_usleep(1000);
-          m25p_lock(priv->dev);
-
-          if (--retries <= 0)
+          if (fast_polls > 0)
             {
-              ferr("ERROR: Timeout waiting for write complete (status: 0x%02x)\n", status);
-              break;
+              fast_polls--;
+              up_udelay(15);
+            }
+          else
+            {
+              m25p_unlock(priv->dev);
+              nxsched_usleep(1000);
+              m25p_lock(priv->dev);
+
+              if (--retries <= 0)
+                {
+                  ferr("ERROR: Timeout waiting for write complete (status: 0x%02x)\n", status);
+                  break;
+                }
             }
         }
     }

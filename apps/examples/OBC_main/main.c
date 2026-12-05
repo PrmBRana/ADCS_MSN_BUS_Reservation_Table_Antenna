@@ -1515,20 +1515,19 @@ static bool check_camera_data_available(void)
 #define CAM_FLASH_STORAGE_PATH2   "/mnt/cam_nir/capture_02.raw"
 
 /* Real camera timing on LPUART1 (PC0 RX / PC1 TX):
- * 1. Send handshake command "CAM" and receive "CAM" back (handshake success).
- * 2. Send 0xCA command byte.
- * 3. First image wait: 30 seconds (CAM_SOI_WAIT_MS = 30000) for Image 1 SOI (0xFFD8).
- *    If nothing received in 30 seconds -> stop immediately.
- * 4. Second image wait: 30 seconds (CAM_SOI_WAIT_MS = 30000) AFTER Image 1 is received
- *    for Image 2 SOI (0xFFD8). If nothing received in 30 seconds -> stop.
- * 5. Post-EOI silence window: 500 ms to absorb repeated trailing 0xFFD9 markers
- *    (camera sends FFD9 multiple times, e.g., ~5 times) when Photo 2 does not
- *    immediately follow in the same burst.
+ * 1. Send handshake command "MSN" and receive "MSN" back (handshake success).
+ * 2. Send 0xCA (or "CAM") command.
+ * 3. First image wait: 45 seconds (CAM_SOI_WAIT_MS = 45000) for Image 1 SOI (0xFFD8).
+ *    If nothing received in 45 seconds -> stop immediately.
+ * 4. Second image wait: 45 seconds (CAM_SOI_WAIT_MS = 45000) AFTER Image 1 is received
+ *    for Image 2 SOI (0xFFD8). If nothing received in 45 seconds -> stop.
+ * 5. Post-EOI silence window: 300 ms to absorb repeated trailing 0xFFD9 markers
+ *    while staying well below MSN_BUS's 2500 ms inter-image pause.
  */
-#define CAM_SOI_WAIT_MS           30000
-#define CAM_POST_EOI_SILENCE_MS   100
-#define CAM_IDLE_TIMEOUT_MS       30000
-#define CAM_TOTAL_TIMEOUT_MS      75000
+#define CAM_SOI_WAIT_MS           45000
+#define CAM_POST_EOI_SILENCE_MS   300
+#define CAM_IDLE_TIMEOUT_MS       45000
+#define CAM_TOTAL_TIMEOUT_MS      95000
 
 static uint32_t g_cam_rb_drops = 0;
 
@@ -1966,7 +1965,7 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
       /* 2. Handshake: Send "MSN" command and verify "MSN" response */
       bool handshake_ok = false;
       const char msn_handshake_cmd[] = "MSN";
-      int hs_attempts = 10; /* Up to 10 attempts, 500 ms each = 5s total */
+      int hs_attempts = 16; /* Up to 16 attempts, 500 ms each = 8s total */
 
       while (hs_attempts-- > 0 && !handshake_ok)
         {
@@ -2055,6 +2054,7 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
       size_t photo1_len = 0;
       size_t photo2_len = 0;
       size_t total_lpuart_rx = 0;
+      uint32_t lpuart_ore_cnt = 0;
       uint32_t photo1_soi_ms = 0;
       uint32_t photo2_soi_ms = 0;
       bool rgb_prep_queued = (rgb_prep_ret == 0);
@@ -2094,12 +2094,17 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
 
       while (current_photo <= max_photos && !adcs_nack)
         {
-          if (WL55_LPUART1_ISR & 0x0FUL)
+          uint32_t isr_err = WL55_LPUART1_ISR & 0x0FUL;
+          if (isr_err)
             {
+              if (isr_err & (1UL << 3))
+                {
+                  lpuart_ore_cnt++;
+                }
               WL55_LPUART1_ICR = 0x0FUL;
             }
 
-          /* Overall session timeout (75s) */
+          /* Overall session timeout */
           if (cam_elapsed_ms(&t_total_start) >= CAM_TOTAL_TIMEOUT_MS)
             {
               printf("[OBC_MAIN] [CAMERA LPUART1] Timeout: %d ms total capture window elapsed\n",
@@ -2108,26 +2113,26 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
             }
 
           /* Waiting for SOI (0xFF 0xD8):
-           * - Image 1: wait 30 seconds (CAM_SOI_WAIT_MS) after sending command.
-           * - Image 2: wait 30 seconds (CAM_SOI_WAIT_MS) AFTER Image 1 was received.
-           * If nothing is received within 30 seconds, stop immediately. */
+           * - Image 1: wait CAM_SOI_WAIT_MS after sending command.
+           * - Image 2: wait CAM_SOI_WAIT_MS AFTER Image 1 was received.
+           * If nothing is received within CAM_SOI_WAIT_MS, stop immediately. */
           if (!in_photo && cam_elapsed_ms(&t_photo_start) >= CAM_SOI_WAIT_MS)
             {
               if (current_photo == 1)
                 {
-                  printf("[OBC_MAIN] [CAMERA LPUART1] Timeout: nothing received in %d ms (30s) for Image 1 -> Stopping!\n",
+                  printf("[OBC_MAIN] [CAMERA LPUART1] Timeout: nothing received in %d ms for Image 1 -> Stopping!\n",
                          CAM_SOI_WAIT_MS);
                 }
               else
                 {
-                  printf("[OBC_MAIN] [CAMERA LPUART1] Timeout: nothing received in %d ms (30s) after Image 1 for Image 2 -> Stopping!\n",
+                  printf("[OBC_MAIN] [CAMERA LPUART1] Timeout: nothing received in %d ms after Image 1 for Image 2 -> Stopping!\n",
                          CAM_SOI_WAIT_MS);
                 }
               break;
             }
 
           /* Post-EOI silence check: after seeing FFD9, if no new FFD8 or
-           * non-padding bytes arrive within 50 ms, finalize this photo. */
+           * non-padding bytes arrive within CAM_POST_EOI_SILENCE_MS, finalize this photo. */
           if (in_photo && seen_eoi && non_pad_after_eoi == 0 &&
               cam_elapsed_ms(&t_last_eoi) >= CAM_POST_EOI_SILENCE_MS)
             {
@@ -2153,13 +2158,13 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
                   prev_b = 0;
                   /* Queue CAM NIR mount/align NON-BLOCKING so obc_main returns to
                    * poll(LPUART1) immediately (<0.1 ms) and NEVER drops NIR's FFD8
-                   * even if NIR starts right after camera_MSN2's 200 ms inter-cam gap!
+                   * during MSN_BUS's 2500 ms inter-image pause (camera_MSN2's 2000 ms gap).
                    * Also avoid blocking printf() here between Photo 1 and Photo 2. */
                   if (storage_rb_push(STORAGE_PART_CAM_NIR, STORAGE_FLAG_ALIGN128, NULL, 0) == 0)
                     {
                       nir_prep_queued = true;
                     }
-                  /* Start fresh 30-second wait timer for Image 2 AFTER Image 1 is received */
+                  /* Start fresh wait timer for Image 2 AFTER Image 1 is received */
                   clock_gettime(CLOCK_MONOTONIC, &t_photo_start);
                   t_last = t_photo_start;
                   continue;
@@ -2387,7 +2392,7 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
       /* Ensure all ring buffer chunks are drained and synced to Flash CAM partition */
       storage_set_hold_mount(false);
       sem_post(&g_telemetry_sem);
-      for (int wait_rb = 0; wait_rb < 500 && !rb_empty(); wait_rb++)
+      for (int wait_rb = 0; wait_rb < 1000 && !rb_empty(); wait_rb++)
         {
           usleep(10000);
         }
@@ -2400,10 +2405,11 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
       long   nir_file_sz = storage_get_last_final_filesize(STORAGE_PART_CAM_NIR);
 
       printf("[OBC] Power OFF: PC13(MSN), PA12(3V3), PA0(5V)\n");
-      printf("[OBC_MAIN] [CAMERA SUMMARY] LPUART1 RX=%u B | rb_drops=%lu | "
+      printf("[OBC_MAIN] [CAMERA SUMMARY] LPUART1 RX=%u B | ore=%lu | rb_drops=%lu | "
              "RGB rx=%u B flash=+%u B (file=%ld B, SOI@%lu ms) | "
              "NIR rx=%u B flash=+%u B (file=%ld B, SOI@%lu ms)\n",
-             (unsigned)total_lpuart_rx, (unsigned long)g_cam_rb_drops,
+             (unsigned)total_lpuart_rx, (unsigned long)lpuart_ore_cnt,
+             (unsigned long)g_cam_rb_drops,
              (unsigned)photo1_len, (unsigned)rgb_written, rgb_file_sz, (unsigned long)photo1_soi_ms,
              (unsigned)photo2_len, (unsigned)nir_written, nir_file_sz, (unsigned long)photo2_soi_ms);
       obc_msn_power(false);
@@ -3215,7 +3221,7 @@ static size_t epdm_capture_via_lpuart1(void)
 
   /* Handshake "MSN" with MSN BUS */
   bool hs_ok = false;
-  for (int attempt = 0; attempt < 10 && !hs_ok; attempt++)
+  for (int attempt = 0; attempt < 16 && !hs_ok; attempt++)
     {
       if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
       tcflush(fd, TCIOFLUSH);
@@ -3268,7 +3274,7 @@ static size_t epdm_capture_via_lpuart1(void)
 
   printf("[OBC] EPDM Capture started -> waiting for data from MSN BUS...\n");
 
-  while (cam_elapsed_ms(&t_start) < 65000)
+  while (cam_elapsed_ms(&t_start) < 80000)
     {
       if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
       struct pollfd pfd = { .fd = fd, .events = POLLIN };
@@ -3289,10 +3295,26 @@ static size_t epdm_capture_via_lpuart1(void)
                   printf("\n");
                 }
 
-              if (storage_rb_push(STORAGE_PART_EPDM, STORAGE_FLAG_APPEND,
-                                  rx_buf, (uint16_t)n) == 0)
+              int push_ret = -1;
+              for (int pr = 0; pr < 3; pr++)
+                {
+                  push_ret = storage_rb_push(STORAGE_PART_EPDM, STORAGE_FLAG_APPEND,
+                                             rx_buf, (uint16_t)n);
+                  if (push_ret == 0)
+                    {
+                      break;
+                    }
+                  sem_post(&g_telemetry_sem);
+                  usleep(10000);
+                }
+              if (push_ret == 0)
                 {
                   total_queued += (size_t)n;
+                }
+              else
+                {
+                  printf("[OBC] EPDM WARNING: dropped %zd B (storage_rb_push ret=%d)\n",
+                         n, push_ret);
                 }
               total_rx += (size_t)n;
               if (total_rx >= next_log_at)
@@ -3304,7 +3326,7 @@ static size_t epdm_capture_via_lpuart1(void)
               clock_gettime(CLOCK_MONOTONIC, &t_last);
             }
         }
-      if (total_rx > 0 && cam_elapsed_ms(&t_last) >= 4000)
+      if (total_rx > 0 && cam_elapsed_ms(&t_last) >= 6000)
         {
           break;
         }
@@ -3382,7 +3404,7 @@ static size_t adcs_capture_via_lpuart1(void)
 
   /* Handshake "MSN" with MSN BUS */
   bool hs_ok = false;
-  for (int attempt = 0; attempt < 10 && !hs_ok; attempt++)
+  for (int attempt = 0; attempt < 16 && !hs_ok; attempt++)
     {
       if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
       tcflush(fd, TCIOFLUSH);
@@ -3434,7 +3456,7 @@ static size_t adcs_capture_via_lpuart1(void)
 
   printf("[OBC] ADCS Capture started (1 min @ 1 Hz) -> waiting for data from MSN BUS...\n");
 
-  while (cam_elapsed_ms(&t_start) < 66000)
+  while (cam_elapsed_ms(&t_start) < 80000)
     {
       if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
       struct pollfd pfd = { .fd = fd, .events = POLLIN };
@@ -3452,10 +3474,26 @@ static size_t adcs_capture_via_lpuart1(void)
                   printf("\n");
                 }
 
-              if (storage_rb_push(STORAGE_PART_ADCS, STORAGE_FLAG_APPEND,
-                                  rx_buf, (uint16_t)n) == 0)
+              int push_ret = -1;
+              for (int pr = 0; pr < 3; pr++)
+                {
+                  push_ret = storage_rb_push(STORAGE_PART_ADCS, STORAGE_FLAG_APPEND,
+                                             rx_buf, (uint16_t)n);
+                  if (push_ret == 0)
+                    {
+                      break;
+                    }
+                  sem_post(&g_telemetry_sem);
+                  usleep(10000);
+                }
+              if (push_ret == 0)
                 {
                   total_queued += (size_t)n;
+                }
+              else
+                {
+                  printf("[OBC] ADCS WARNING: dropped %zd B (storage_rb_push ret=%d)\n",
+                         n, push_ret);
                 }
               total_rx += (size_t)n;
               printf("[OBC] ADCS Received +%zd B (total=%u B -> queued to flash)\n",
@@ -3463,7 +3501,7 @@ static size_t adcs_capture_via_lpuart1(void)
               clock_gettime(CLOCK_MONOTONIC, &t_last);
             }
         }
-      if (total_rx > 0 && cam_elapsed_ms(&t_last) >= 4000)
+      if (total_rx > 0 && cam_elapsed_ms(&t_last) >= 6000)
         {
           break;
         }
