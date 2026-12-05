@@ -68,7 +68,7 @@ extern void stm32_gpiowrite(uint32_t pinset, bool value);
 #define EXTRA_SYNC_PAD        32u
 
 #define SNAP_MAX_ATTEMPTS     12
-#define SNAP_TIMEOUT_MS       1000u
+#define SNAP_TIMEOUT_MS       2000u
 #define IMG_TOTAL_TIMEOUT_MS  20000u
 #define IMG_BYTE_TIMEOUT_MS   3000u
 #define TX_OUT_TIMEOUT_MS     30000u
@@ -306,10 +306,10 @@ static void UART2_Debug_Print(const char *msg)
 
 /* ================================================================== */
 /*  Fetch_Camera_Image (Pure UART Handshake & Transfer)               */
-/*    1. Send "SNAP" (up to 8 retries, 1.0 s each)                    */
-/*    2. Receive ASCII decimal payload_size                           */
+/*    1. Send "SNAP" (up to 12 retries, 2.0 s each)                   */
+/*    2. Receive clean ASCII decimal payload_size (>= 100 B)          */
 /*    3. Send "READY"                                                 */
-/*    4. Receive payload_size bytes over UART                         */
+/*    4. Receive payload_size bytes over UART (retry once if 0 B RX)  */
 /*    5. Align on JPEG SOI (FF D8) & forward to UART4 + USART6        */
 /* ================================================================== */
 
@@ -319,8 +319,7 @@ static void Fetch_Camera_Image(const char *cam_name,
                                int fd_usart6)
 {
   char     uart_rx_buf[16];
-  char     debug_msg[128];
-  uint32_t payload_size = 0;
+  char     debug_msg[160];
   uint8_t  ch = 0;
 
   snprintf(debug_msg, sizeof(debug_msg), "\r\n[%s] Requesting Image...\r\n",
@@ -335,176 +334,233 @@ static void Fetch_Camera_Image(const char *cam_name,
       return;
     }
 
-  /* Retry SNAP up to 8 times (1.0s each) so OpenMV catches it right after PB4/PB12 boot */
-  for (int attempt = 1; attempt <= SNAP_MAX_ATTEMPTS && payload_size == 0; attempt++)
+  for (int xfer_try = 1; xfer_try <= 2; xfer_try++)
     {
+      uint32_t payload_size = 0;
+
+      /* Retry SNAP up to SNAP_MAX_ATTEMPTS times so OpenMV catches it right after PB4/PB12 boot */
+      for (int attempt = 1; attempt <= SNAP_MAX_ATTEMPTS && payload_size == 0; attempt++)
+        {
+          uart_flush_rx(fd_cam);
+
+          /* 1. HANDSHAKE: Send "SNAP" command over UART to OpenMV */
+          uart_write_all(fd_cam, (const uint8_t *)"SNAP", 4u, 1000u);
+
+          /* 2. HANDSHAKE: Receive a clean digits-only payload size line over UART */
+          memset(uart_rx_buf, 0, sizeof(uart_rx_buf));
+          int idx = 0;
+          bool line_has_bad = false;
+          uint32_t line_start = get_tick_ms();
+
+          while ((uint32_t)(get_tick_ms() - line_start) < SNAP_TIMEOUT_MS)
+            {
+              struct pollfd pfd;
+              pfd.fd      = fd_cam;
+              pfd.events  = POLLIN;
+              pfd.revents = 0;
+
+              int pret = poll(&pfd, 1, 20);
+              if (pret > 0 && (pfd.revents & POLLIN))
+                {
+                  while (read(fd_cam, &ch, 1) == 1)
+                    {
+                      if (ch == '\n' || ch == '\r')
+                        {
+                          if (idx > 0 && !line_has_bad)
+                            {
+                              uart_rx_buf[idx] = '\0';
+                              uint32_t sz = (uint32_t)atoi(uart_rx_buf);
+                              if (sz >= 100u && sz < MAX_IMAGE_SIZE)
+                                {
+                                  payload_size = sz;
+                                  goto line_done;
+                                }
+                            }
+                          /* Reject noisy/boot lines and reset for the next line */
+                          idx = 0;
+                          line_has_bad = false;
+                          memset(uart_rx_buf, 0, sizeof(uart_rx_buf));
+                        }
+                      else if (ch >= '0' && ch <= '9')
+                        {
+                          if (idx < (int)(sizeof(uart_rx_buf) - 1u))
+                            {
+                              uart_rx_buf[idx++] = (char)ch;
+                            }
+                          else
+                            {
+                              line_has_bad = true;
+                            }
+                        }
+                      else if (ch != ' ' && ch != '\t')
+                        {
+                          line_has_bad = true;
+                        }
+                    }
+                }
+            }
+
+line_done:
+          if (payload_size == 0)
+            {
+              snprintf(debug_msg, sizeof(debug_msg),
+                       "[%s] No size response yet (attempt %d/%d)...\r\n",
+                       cam_name, attempt, SNAP_MAX_ATTEMPTS);
+              UART2_Debug_Print(debug_msg);
+            }
+        }
+
+      /* Safety check against buffer overflow or timeout */
+      if (payload_size == 0 || payload_size >= MAX_IMAGE_SIZE)
+        {
+          snprintf(debug_msg, sizeof(debug_msg),
+                   "[%s] Error: Invalid size %lu bytes.\r\n",
+                   cam_name, (unsigned long)payload_size);
+          UART2_Debug_Print(debug_msg);
+          return;
+        }
+
+      snprintf(debug_msg, sizeof(debug_msg),
+               "[%s] Expecting %lu bytes via UART ring buffer (try %d/2). Sending READY...\r\n",
+               cam_name, (unsigned long)payload_size, xfer_try);
+      UART2_Debug_Print(debug_msg);
+
+      /* 3. HANDSHAKE: Clear buffer and send "READY" via UART */
+      memset(uart_rx_image_buffer, 0, payload_size + EXTRA_SYNC_PAD);
       uart_flush_rx(fd_cam);
+      uart_write_all(fd_cam, (const uint8_t *)"READY", 5u, 1000u);
 
-      /* 1. HANDSHAKE: Send "SNAP" command over UART to OpenMV */
-      uart_write_all(fd_cam, (const uint8_t *)"SNAP", 4u, 1000u);
+      /* 4. DATA TRANSFER: Read full JPEG payload from UART driver RX buffer */
+      uint32_t rx_count = 0;
+      uint32_t rx_start = get_tick_ms();
+      uint32_t last_rx  = rx_start;
 
-      /* 2. HANDSHAKE: Receive the payload size string over UART */
-      memset(uart_rx_buf, 0, sizeof(uart_rx_buf));
-      int idx = 0;
-      uint32_t line_start = get_tick_ms();
-
-      while (idx < 15 &&
-             (uint32_t)(get_tick_ms() - line_start) < SNAP_TIMEOUT_MS)
+      while (rx_count < payload_size &&
+             (uint32_t)(get_tick_ms() - rx_start) < IMG_TOTAL_TIMEOUT_MS)
         {
           struct pollfd pfd;
           pfd.fd      = fd_cam;
           pfd.events  = POLLIN;
           pfd.revents = 0;
 
-          int pret = poll(&pfd, 1, 20);
+          int pret = poll(&pfd, 1, 100);
           if (pret > 0 && (pfd.revents & POLLIN))
             {
-              while (idx < 15 && read(fd_cam, &ch, 1) == 1)
+              ssize_t n = read(fd_cam,
+                               &uart_rx_image_buffer[rx_count],
+                               payload_size - rx_count);
+              if (n > 0)
                 {
-                  if (ch == '\n' || ch == '\r')
-                    {
-                      if (idx > 0)
-                        {
-                          goto line_done;
-                        }
-                    }
-                  else if (ch >= '0' && ch <= '9')
-                    {
-                      uart_rx_buf[idx++] = (char)ch;
-                    }
+                  rx_count += (uint32_t)n;
+                  last_rx   = get_tick_ms();
                 }
             }
-        }
-
-line_done:
-      payload_size = (uint32_t)atoi(uart_rx_buf);
-      if (payload_size == 0)
-        {
-          snprintf(debug_msg, sizeof(debug_msg),
-                   "[%s] No size response yet (attempt %d/%d)...\r\n",
-                   cam_name, attempt, SNAP_MAX_ATTEMPTS);
-          UART2_Debug_Print(debug_msg);
-        }
-    }
-
-  /* Safety check against buffer overflow or timeout */
-  if (payload_size == 0 || payload_size >= MAX_IMAGE_SIZE)
-    {
-      snprintf(debug_msg, sizeof(debug_msg),
-               "[%s] Error: Invalid size %lu bytes.\r\n",
-               cam_name, (unsigned long)payload_size);
-      UART2_Debug_Print(debug_msg);
-      return;
-    }
-
-  snprintf(debug_msg, sizeof(debug_msg),
-           "[%s] Expecting %lu bytes via UART ring buffer. Sending READY...\r\n",
-           cam_name, (unsigned long)payload_size);
-  UART2_Debug_Print(debug_msg);
-
-  /* 3. HANDSHAKE: Clear buffer and send "READY" via UART */
-  memset(uart_rx_image_buffer, 0, payload_size + EXTRA_SYNC_PAD);
-  uart_flush_rx(fd_cam);
-  uart_write_all(fd_cam, (const uint8_t *)"READY", 5u, 1000u);
-
-  /* 4. DATA TRANSFER: Read full JPEG payload from UART driver RX buffer */
-  uint32_t rx_count = 0;
-  uint32_t rx_start = get_tick_ms();
-  uint32_t last_rx  = rx_start;
-
-  while (rx_count < payload_size &&
-         (uint32_t)(get_tick_ms() - rx_start) < IMG_TOTAL_TIMEOUT_MS)
-    {
-      struct pollfd pfd;
-      pfd.fd      = fd_cam;
-      pfd.events  = POLLIN;
-      pfd.revents = 0;
-
-      int pret = poll(&pfd, 1, 100);
-      if (pret > 0 && (pfd.revents & POLLIN))
-        {
-          ssize_t n = read(fd_cam,
-                           &uart_rx_image_buffer[rx_count],
-                           payload_size - rx_count);
-          if (n > 0)
+          else if ((uint32_t)(get_tick_ms() - last_rx) >= IMG_BYTE_TIMEOUT_MS)
             {
-              rx_count += (uint32_t)n;
-              last_rx   = get_tick_ms();
-            }
-        }
-      else if ((uint32_t)(get_tick_ms() - last_rx) >= IMG_BYTE_TIMEOUT_MS)
-        {
-          break;
-        }
-    }
-
-  /* 5. Output Results & Forward JPEG to UART4 & USART6 */
-  if (rx_count == payload_size)
-    {
-      snprintf(debug_msg, sizeof(debug_msg),
-               "[%s] UART Image Transfer Complete (%lu B, dropped=0)!\r\n",
-               cam_name, (unsigned long)rx_count);
-      UART2_Debug_Print(debug_msg);
-
-      /* Dump the first 24 bytes to USART2 debug terminal */
-      UART2_Debug_Print("First 24 bytes: ");
-      for (uint32_t k = 0; k < 24u && k < rx_count; k++)
-        {
-          snprintf(debug_msg, sizeof(debug_msg), "%02X ",
-                   uart_rx_image_buffer[k]);
-          UART2_Debug_Print(debug_msg);
-        }
-      UART2_Debug_Print("\r\n");
-
-      /* Search for JPEG Start-of-Image marker (0xFF 0xD8) */
-      int soi_offset = -1;
-      for (uint32_t k = 0; k + 1u < payload_size; k++)
-        {
-          if (uart_rx_image_buffer[k] == 0xFFu &&
-              uart_rx_image_buffer[k + 1u] == 0xD8u)
-            {
-              soi_offset = (int)k;
               break;
             }
         }
 
-      if (soi_offset >= 0)
+      /* Search received buffer for JPEG SOI (FF D8) and last EOI (FF D9) */
+      int soi_offset = -1;
+      uint32_t eoi_end = 0;
+      for (uint32_t k = 0; k + 1u < rx_count; k++)
         {
-          uint8_t *jpeg_start = &uart_rx_image_buffer[soi_offset];
-          uint32_t valid_len  = payload_size - (uint32_t)soi_offset;
+          if (soi_offset < 0)
+            {
+              if (uart_rx_image_buffer[k] == 0xFFu &&
+                  uart_rx_image_buffer[k + 1u] == 0xD8u)
+                {
+                  soi_offset = (int)k;
+                }
+            }
+          else if (uart_rx_image_buffer[k] == 0xFFu &&
+                   uart_rx_image_buffer[k + 1u] == 0xD9u)
+            {
+              eoi_end = k + 2u;
+            }
+        }
 
+      /* 5. Output Results & Forward JPEG to UART4 & USART6 */
+      if (rx_count == payload_size)
+        {
           snprintf(debug_msg, sizeof(debug_msg),
-                   "Valid JPEG Detected at offset %d! End bytes: %02X %02X. "
-                   "Forwarding via UART4 & UART6...\r\n",
-                   soi_offset,
-                   (valid_len >= 2u) ? jpeg_start[valid_len - 2u] : 0u,
-                   (valid_len >= 1u) ? jpeg_start[valid_len - 1u] : 0u);
+                   "[%s] UART Image Transfer Complete (%lu B, dropped=0)!\r\n",
+                   cam_name, (unsigned long)rx_count);
           UART2_Debug_Print(debug_msg);
 
-          /* TRANSMIT OUT: Clean aligned JPEG payload to UART4 */
+          /* Dump the first 24 bytes to USART2 debug terminal */
+          UART2_Debug_Print("First 24 bytes: ");
+          for (uint32_t k = 0; k < 24u && k < rx_count; k++)
+            {
+              snprintf(debug_msg, sizeof(debug_msg), "%02X ",
+                       uart_rx_image_buffer[k]);
+              UART2_Debug_Print(debug_msg);
+            }
+          UART2_Debug_Print("\r\n");
+
+          if (soi_offset >= 0)
+            {
+              uint8_t *jpeg_start = &uart_rx_image_buffer[soi_offset];
+              uint32_t valid_len  = payload_size - (uint32_t)soi_offset;
+
+              snprintf(debug_msg, sizeof(debug_msg),
+                       "Valid JPEG Detected at offset %d! End bytes: %02X %02X. "
+                       "Forwarding via UART4 & UART6...\r\n",
+                       soi_offset,
+                       (valid_len >= 2u) ? jpeg_start[valid_len - 2u] : 0u,
+                       (valid_len >= 1u) ? jpeg_start[valid_len - 1u] : 0u);
+              UART2_Debug_Print(debug_msg);
+
+              /* TRANSMIT OUT: Clean aligned JPEG payload to UART4 */
+              uart_write_all(fd_uart4, jpeg_start, valid_len, TX_OUT_TIMEOUT_MS);
+
+              /* TRANSMIT OUT: Clean aligned JPEG payload to USART6 */
+              uart_write_all(fd_usart6, jpeg_start, valid_len, TX_OUT_TIMEOUT_MS);
+
+              UART2_Debug_Print("UART4 & UART6 Transfer Complete.\r\n");
+            }
+          else
+            {
+              UART2_Debug_Print(
+                "WARNING: FF D8 not found in UART payload! Forwarding raw buffer anyway...\r\n");
+              uart_write_all(fd_uart4, uart_rx_image_buffer, payload_size,
+                             TX_OUT_TIMEOUT_MS);
+              uart_write_all(fd_usart6, uart_rx_image_buffer, payload_size,
+                             TX_OUT_TIMEOUT_MS);
+            }
+          return;
+        }
+      else if (rx_count > 0u && soi_offset >= 0 && eoi_end > (uint32_t)soi_offset)
+        {
+          uint8_t *jpeg_start = &uart_rx_image_buffer[soi_offset];
+          uint32_t valid_len  = eoi_end - (uint32_t)soi_offset;
+
+          snprintf(debug_msg, sizeof(debug_msg),
+                   "[%s] Recovered complete JPEG (%lu B) despite size mismatch (%lu / %lu bytes). "
+                   "Forwarding via UART4 & UART6...\r\n",
+                   cam_name, (unsigned long)valid_len,
+                   (unsigned long)rx_count, (unsigned long)payload_size);
+          UART2_Debug_Print(debug_msg);
+
           uart_write_all(fd_uart4, jpeg_start, valid_len, TX_OUT_TIMEOUT_MS);
-
-          /* TRANSMIT OUT: Clean aligned JPEG payload to USART6 */
           uart_write_all(fd_usart6, jpeg_start, valid_len, TX_OUT_TIMEOUT_MS);
-
           UART2_Debug_Print("UART4 & UART6 Transfer Complete.\r\n");
+          return;
         }
       else
         {
-          UART2_Debug_Print(
-            "WARNING: FF D8 not found in UART payload! Forwarding raw buffer anyway...\r\n");
-          uart_write_all(fd_uart4, uart_rx_image_buffer, payload_size,
-                         TX_OUT_TIMEOUT_MS);
-          uart_write_all(fd_usart6, uart_rx_image_buffer, payload_size,
-                         TX_OUT_TIMEOUT_MS);
+          snprintf(debug_msg, sizeof(debug_msg),
+                   "[%s] Error: RingBuffer RX Timeout (%lu / %lu bytes).\r\n",
+                   cam_name, (unsigned long)rx_count, (unsigned long)payload_size);
+          UART2_Debug_Print(debug_msg);
+          if (rx_count == 0u && xfer_try < 2)
+            {
+              UART2_Debug_Print("[CAM] 0 bytes after READY -> retrying SNAP once...\r\n");
+              continue;
+            }
+          return;
         }
-    }
-  else
-    {
-      snprintf(debug_msg, sizeof(debug_msg),
-               "[%s] Error: RingBuffer RX Timeout (%lu / %lu bytes).\r\n",
-               cam_name, (unsigned long)rx_count, (unsigned long)payload_size);
-      UART2_Debug_Print(debug_msg);
     }
 }
 
@@ -515,6 +571,10 @@ line_done:
 int main(int argc, FAR char *argv[])
 {
   char devpath[16];
+  char path_rgb[16]    = "none";
+  char path_nir[16]    = "none";
+  char path_uart4[16]  = "none";
+  char path_usart6[16] = "none";
   int  fd_rgb    = -1;
   int  fd_nir    = -1;
   int  fd_uart4  = -1;
@@ -544,18 +604,22 @@ int main(int argc, FAR char *argv[])
   /* Open USART3 (RGB), UART7 (NIR), UART4 (Out1/CMD), USART6 (Out2/CMD) */
   if (get_stm32_uart_devpath(3, devpath, sizeof(devpath)) == 0)
     {
+      snprintf(path_rgb, sizeof(path_rgb), "%s", devpath);
       fd_rgb = uart_open_and_configure(devpath);
     }
   if (get_stm32_uart_devpath(7, devpath, sizeof(devpath)) == 0)
     {
+      snprintf(path_nir, sizeof(path_nir), "%s", devpath);
       fd_nir = uart_open_and_configure(devpath);
     }
   if (get_stm32_uart_devpath(4, devpath, sizeof(devpath)) == 0)
     {
+      snprintf(path_uart4, sizeof(path_uart4), "%s", devpath);
       fd_uart4 = uart_open_and_configure(devpath);
     }
   if (get_stm32_uart_devpath(6, devpath, sizeof(devpath)) == 0)
     {
+      snprintf(path_usart6, sizeof(path_usart6), "%s", devpath);
       fd_usart6 = uart_open_and_configure(devpath);
     }
 
@@ -568,7 +632,16 @@ int main(int argc, FAR char *argv[])
   uart_flush_rx(fd_uart4);
   uart_flush_rx(fd_usart6);
 
-  UART2_Debug_Print("\r\n[CAM_BOARD] Boot OK. Always waiting for command (0xCA / CAM / SNAP)...\r\n");
+  {
+    char boot_msg[160];
+    snprintf(boot_msg, sizeof(boot_msg),
+             "\r\n[CAM_BOARD] UARTs: RGB(%s)=%d NIR(%s)=%d UART4(%s)=%d USART6(%s)=%d\r\n",
+             path_rgb, fd_rgb, path_nir, fd_nir,
+             path_uart4, fd_uart4, path_usart6, fd_usart6);
+    UART2_Debug_Print(boot_msg);
+  }
+
+  UART2_Debug_Print("[CAM_BOARD] Boot OK. Always waiting for command (0xCA / CAM / SNAP)...\r\n");
 
   char    ascii_cmd[8];
   uint8_t ascii_idx = 0;
