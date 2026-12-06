@@ -47,6 +47,14 @@ _script_dir = os.path.dirname(os.path.abspath(__file__))
 _pylibs_dir = os.path.join(_script_dir, "utilities", "pylibs")
 if os.path.isdir(_pylibs_dir) and _pylibs_dir not in sys.path:
     sys.path.insert(0, _pylibs_dir)
+if _script_dir not in sys.path:
+    sys.path.insert(0, _script_dir)
+
+from universal_radio_backend import (
+    scan_all_radios,
+    pick_best_radio,
+    UniversalGnuRadioLink,
+)
 
 try:
     from PIL import Image, ImageTk, ImageFile
@@ -807,6 +815,8 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
 
     # Shared state
     ser = None
+    gr_link = None
+    connecting_sdr = False
     running = False
     reader_thread = None
     rx_queue = queue.Queue()
@@ -1383,43 +1393,77 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
     accent_blue.pack(fill=tk.X)
 
     # =========================================================================
-    # SERIAL CONNECTION BAR
+    # UNIVERSAL RADIO & SERIAL CONNECTION BAR
     # =========================================================================
     conn_bar = tk.Frame(root, bg="#FFFFFF", padx=12, pady=6, relief="groove", bd=1)
     conn_bar.pack(fill=tk.X, padx=8, pady=(6, 2))
 
-    ttk.Label(conn_bar, text="Serial Port:").pack(side=tk.LEFT, padx=4)
+    ttk.Label(conn_bar, text="Radio / Port:").pack(side=tk.LEFT, padx=4)
     port_var = tk.StringVar()
-    port_combo = ttk.Combobox(conn_bar, textvariable=port_var, width=16)
+    port_combo = ttk.Combobox(conn_bar, textvariable=port_var, width=34)
     port_combo.pack(side=tk.LEFT, padx=4)
+    radio_map = {}
 
-    def refresh_ports():
-        dedup_ports = list_serial_ports()
-        if not dedup_ports:
+    def refresh_ports(auto_select=False):
+        radios = scan_all_radios(list_serial_ports())
+        radio_map.clear()
+        labels = []
+        for entry in radios:
+            lbl = entry["label"]
+            radio_map[lbl] = entry
+            labels.append(lbl)
+        if not labels:
             fallback = default_serial_port(default_port)
-            dedup_ports = [fallback]
-        port_combo["values"] = dedup_ports
-        if default_port and default_port in dedup_ports:
-            port_var.set(default_port)
-        elif port_var.get() not in dedup_ports:
-            port_var.set(dedup_ports[0])
+            labels = [fallback]
+        port_combo["values"] = labels
 
-    refresh_ports()
-    ttk.Button(conn_bar, text="⟳ Refresh", command=refresh_ports,
-               width=9).pack(side=tk.LEFT, padx=4)
+        if default_port:
+            matched = next(
+                (r["label"] for r in radios if r.get("port") == default_port),
+                None,
+            )
+            if matched:
+                port_var.set(matched)
+                return radios
 
-    ttk.Label(conn_bar, text="Baud:").pack(side=tk.LEFT, padx=(12, 4))
+        if auto_select or port_var.get() not in radio_map:
+            best = pick_best_radio(radios)
+            if best:
+                port_var.set(best["label"])
+            elif labels:
+                port_var.set(labels[0])
+        return radios
+
+    refresh_ports(auto_select=True)
+    ttk.Button(conn_bar, text="⟳ Refresh", command=lambda: refresh_ports(auto_select=False),
+               width=9).pack(side=tk.LEFT, padx=3)
+
+    def on_autodetect():
+        radios = refresh_ports(auto_select=True)
+        best = pick_best_radio(radios)
+        append_log("[RADIO-SCAN] Detected interfaces:\n", "info")
+        for r in radios:
+            mark = "  <-- SELECTED" if (best and r["label"] == best["label"]) else ""
+            append_log(f"   - {r['label']}{mark}\n", "info")
+
+    ttk.Button(conn_bar, text="🔍 Auto-Detect", command=on_autodetect,
+               width=13).pack(side=tk.LEFT, padx=3)
+
+    ttk.Label(conn_bar, text="Baud:").pack(side=tk.LEFT, padx=(10, 4))
     baud_var = tk.StringVar(value=str(baudrate))
     ttk.Combobox(conn_bar, textvariable=baud_var, width=8,
                  values=["9600", "57600", "115200", "230400"]).pack(side=tk.LEFT)
 
-    ttk.Label(conn_bar, text="Uplink PA:").pack(side=tk.LEFT, padx=(12, 4))
+    ttk.Label(conn_bar, text="Uplink PA:").pack(side=tk.LEFT, padx=(10, 4))
     pa_var = tk.StringVar(value="HP (RFO_HP +22 dBm)" if pa.upper() != "LP" else "LP (RFO_LP +14 dBm)")
     pa_combo = ttk.Combobox(conn_bar, textvariable=pa_var, width=20, state="readonly",
                             values=["HP (RFO_HP +22 dBm)", "LP (RFO_LP +14 dBm)"])
     pa_combo.pack(side=tk.LEFT)
 
     def on_pa_selected(event=None):
+        if gr_link and gr_link.is_open:
+            append_log(">>> [SDR-GS] TX Gain is controlled via GNU Radio GUI sliders.\n", "info")
+            return
         if ser and ser.is_open:
             try:
                 mode = "LP" if pa_var.get().startswith("LP") else "HP"
@@ -1639,12 +1683,20 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
 
     def send_text(text):
         nonlocal ser
-        if not (ser and ser.is_open):
+        if not ((ser and ser.is_open) or (gr_link and gr_link.is_open)):
             try:
                 toggle_conn()
             except Exception:
                 pass
-        if ser and ser.is_open:
+        if gr_link and gr_link.is_open:
+            gr_link.send_command_line(text)
+            try:
+                cmd_hist_list.insert(0, f"{time.strftime('%H:%M:%S')}  {text}")
+                if cmd_hist_list.size() > 200:
+                    cmd_hist_list.delete(200, tk.END)
+            except Exception:
+                pass
+        elif ser and ser.is_open:
             try:
                 ser.write((text.strip() + "\r\n").encode("utf-8"))
                 ser.flush()
@@ -1658,7 +1710,7 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
             except Exception as e:
                 append_log(f"!!! [TX ERROR] {e}\n", "error")
         else:
-            append_log("!!! [ERROR] Serial port not connected! Please click 'Connect' on the connection bar.\n",
+            append_log("!!! [ERROR] Radio not connected yet! Select Radio / Port and click 'Connect'.\n",
                        "error")
 
     def send_hex_bytes(b):
@@ -2560,26 +2612,26 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
     c_row3.pack(fill=tk.X, padx=4, pady=3)
 
     sdr_server = None
-    sdr_status_var = tk.StringVar(value="📡 SDR Listener [Port 8001]: OFF")
+    sdr_status_var = tk.StringVar(value="📡 SDR Listener [Port 8004]: OFF")
 
     def toggle_sdr_server():
         nonlocal sdr_server
         if sdr_server and sdr_server.running:
             sdr_server.stop()
             sdr_server = None
-            sdr_status_var.set("📡 SDR Listener [Port 8001]: OFF")
+            sdr_status_var.set("📡 SDR Listener [Port 8004]: OFF")
             btn_sdr_toggle.config(text="Start SDR Listener", style="Action.TButton")
             append_log("[SDR-SERVER] Stopped.\n", "info")
         else:
             sdr_server = SDRSocketServer(
-                port=8001,
+                port=8004,
                 chunk_callback=lambda idx, tot, off, dat, src: root.after(0, ingest_camera_chunk, idx, tot, off, dat, src),
                 log_callback=lambda msg, tag: root.after(0, append_log, msg, tag)
             )
             sdr_server.start()
-            sdr_status_var.set("📡 SDR Listener [Port 8001]: ACTIVE")
+            sdr_status_var.set("📡 SDR Listener [Port 8004]: ACTIVE")
             btn_sdr_toggle.config(text="Stop SDR Listener", style="Crimson.TButton")
-            append_log("[SDR-SERVER] Listening on 0.0.0.0:8001 (KISS / UDP / TCP)...\n", "info")
+            append_log("[SDR-SERVER] Listening on 0.0.0.0:8004 (KISS / UDP / TCP)...\n", "info")
 
     tk.Label(c_row3, textvariable=sdr_status_var, bg="#FFFFFF", fg=PRIMARY_BLUE,
              font=("Monospace", 9, "bold")).pack(side=tk.LEFT, padx=4)
@@ -3656,7 +3708,22 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
             append_log("--- Serial port disconnected ---\n", "info")
 
     def toggle_conn():
-        nonlocal ser, running, reader_thread
+        nonlocal ser, gr_link, connecting_sdr, running, reader_thread
+        if connecting_sdr:
+            append_log("[SDR-GS] Still starting SDR / GNU Radio flowgraph, please wait...\n", "info")
+            return
+
+        if gr_link and gr_link.is_open:
+            running = False
+            try:
+                gr_link.close()
+            except Exception:
+                pass
+            gr_link = None
+            update_connection_state_ui(False)
+            append_log("--- SDR / GNU Radio link disconnected ---\n", "info")
+            return
+
         if ser and ser.is_open:
             running = False
             try:
@@ -3666,59 +3733,114 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
             ser = None
             update_connection_state_ui(False)
             append_log("--- Serial port disconnected ---\n", "info")
-        else:
-            p = port_var.get()
-            try:
-                ser = serial.Serial(p, int(baud_var.get()), timeout=0.1)
-                ser.reset_input_buffer()
-                ser.reset_output_buffer()
-                state["usb_serial"] = next((x.serial_number for x in serial.tools.list_ports.comports()
-                                            if x.device == p), None)
-                running = True
-                update_connection_state_ui(True, p)
-                append_log(
-                    f"--- Connected to {p} @ {baud_var.get()} 8N1 ---\n",
-                    "info")
-                reader_thread = threading.Thread(target=serial_reader,
-                                                 daemon=True)
-                reader_thread.start()
-                # Reset counters on new connection
-                state["packets_rx"] = 0
-                state["acks_rx"] = 0
-                state["flash_chunks_rx"] = 0
-                quick_link_var.set(
-                    f"RF: ACTIVE | Packets: 0 | ACKs: 0")
-                reset_ack_banner()
+            return
 
-                # HP = RFO_HP +22 dBm (Nucleo-WL55JC2 requires RFO_HP for SMA)
-                def init_gs_link():
-                    time.sleep(0.2)
-                    if ser and ser.is_open:
-                        try:
-                            ser.write(b"\r\n")
-                            ser.flush()
-                            time.sleep(0.05)
-                            ser.write(b"PA HP\r\n")
-                            ser.flush()
-                            time.sleep(0.05)
-                            ser.write(b"PWR 22\r\n")
-                            ser.flush()
-                            time.sleep(0.05)
-                            ser.write(b"STATUS\r\n")
-                            ser.flush()
-                        except Exception:
-                            pass
-                threading.Thread(target=init_gs_link, daemon=True).start()
-            except Exception as e:
-                messagebox.showerror("Connection Failed",
-                                     f"Could not open serial port {p}:\n{e}")
+        sel = port_var.get()
+        entry = radio_map.get(sel)
+
+        if entry and entry.get("kind", "").startswith("gnuradio"):
+            connecting_sdr = True
+            status_var.set("⏳ STARTING SDR...")
+            btn_connect.config(text="Connecting...", state="disabled")
+            link = UniversalGnuRadioLink(entry, rx_queue)
+
+            def connect_sdr_bg():
+                nonlocal gr_link, connecting_sdr, running
+                try:
+                    link.connect()
+
+                    def on_ok():
+                        nonlocal gr_link, connecting_sdr, running
+                        gr_link = link
+                        connecting_sdr = False
+                        running = True
+                        btn_connect.config(state="normal")
+                        update_connection_state_ui(True, entry.get("driver", "SDR").upper())
+                        state["packets_rx"] = 0
+                        state["acks_rx"] = 0
+                        state["flash_chunks_rx"] = 0
+                        quick_link_var.set("RF: ACTIVE | Packets: 0 | ACKs: 0")
+                        reset_ack_banner()
+
+                    root.after(0, on_ok)
+                except Exception as ex:
+                    err_msg = str(ex)
+
+                    def on_fail():
+                        nonlocal connecting_sdr, running
+                        connecting_sdr = False
+                        running = False
+                        btn_connect.config(state="normal")
+                        update_connection_state_ui(False)
+                        append_log(f"!!! [SDR CONNECT ERROR] {err_msg}\n", "error")
+                        messagebox.showerror(
+                            "SDR / GNU Radio Connection Failed",
+                            f"Could not connect to {sel}:\n\n{err_msg}",
+                        )
+
+                    root.after(0, on_fail)
+
+            threading.Thread(target=connect_sdr_bg, daemon=True).start()
+            return
+
+        p = entry["port"] if (entry and entry.get("port")) else sel
+        try:
+            ser = serial.Serial(p, int(baud_var.get()), timeout=0.1)
+            ser.reset_input_buffer()
+            ser.reset_output_buffer()
+            state["usb_serial"] = next((x.serial_number for x in serial.tools.list_ports.comports()
+                                        if x.device == p), None)
+            running = True
+            update_connection_state_ui(True, p)
+            append_log(
+                f"--- Connected to {p} @ {baud_var.get()} 8N1 ---\n",
+                "info")
+            reader_thread = threading.Thread(target=serial_reader,
+                                             daemon=True)
+            reader_thread.start()
+            # Reset counters on new connection
+            state["packets_rx"] = 0
+            state["acks_rx"] = 0
+            state["flash_chunks_rx"] = 0
+            quick_link_var.set(
+                f"RF: ACTIVE | Packets: 0 | ACKs: 0")
+            reset_ack_banner()
+
+            # HP = RFO_HP +22 dBm (Nucleo-WL55JC2 requires RFO_HP for SMA)
+            def init_gs_link():
+                time.sleep(0.2)
+                if ser and ser.is_open:
+                    try:
+                        ser.write(b"\r\n")
+                        ser.flush()
+                        time.sleep(0.05)
+                        ser.write(b"PA HP\r\n")
+                        ser.flush()
+                        time.sleep(0.05)
+                        ser.write(b"PWR 22\r\n")
+                        ser.flush()
+                        time.sleep(0.05)
+                        ser.write(b"STATUS\r\n")
+                        ser.flush()
+                    except Exception:
+                        pass
+            threading.Thread(target=init_gs_link, daemon=True).start()
+        except Exception as e:
+            messagebox.showerror("Connection Failed",
+                                 f"Could not open serial port {p}:\n{e}")
 
     btn_connect.config(command=toggle_conn)
 
     # Watchdog: if the reader thread dies unexpectedly, update UI
     def connection_watchdog():
-        if running and not reconnecting and (ser is None or not ser.is_open):
-            on_serial_disconnect("serial port closed unexpectedly")
+        if (
+            running
+            and not reconnecting
+            and not connecting_sdr
+            and (ser is None or not ser.is_open)
+            and (gr_link is None or not gr_link.is_open)
+        ):
+            on_serial_disconnect("radio link closed unexpectedly")
         root.after(1000, connection_watchdog)
 
     # Initial Welcome Banner
@@ -3727,16 +3849,27 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
     append_log(f" {APP_TITLE} (GMSK Telecommand & Telemetry Segment)\n", "info")
     append_log(f" Downlink RX : {RX_FREQ_STR}\n", "info")
     append_log(f" Uplink TX   : {TX_FREQ_STR}\n", "info")
-    append_log(" STM32WL55JC2 Ground Station Radio Interface Ready (RFO_HP +22 dBm).\n", "info")
-    append_log(f" Auto-detected port: Connect to {default_serial_port(default_port)} to receive live satellite downlink.\n", "info")
+    append_log(" Universal Radio Auto-Detect Ready: Pluto+, HackRF, LimeSDR, USRP, BladeRF, RTL-SDR, Airspy, GNU Radio TCP, or STM32WL55 Serial.\n", "info")
+    append_log(f" Auto-selected Radio / Port: {port_var.get()} (click '🔍 Auto-Detect' to re-scan or 'Connect' to start).\n", "info")
     append_log("=" * 76 + "\n", "info")
 
     def on_closing():
-        nonlocal running
+        nonlocal running, gr_link
         running = False
+        try:
+            if gr_link:
+                gr_link.close()
+                gr_link = None
+        except Exception:
+            pass
         try:
             if ser and ser.is_open:
                 ser.close()
+        except Exception:
+            pass
+        try:
+            if sdr_server and sdr_server.running:
+                sdr_server.stop()
         except Exception:
             pass
         root.destroy()
