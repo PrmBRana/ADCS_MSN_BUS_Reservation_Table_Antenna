@@ -3734,15 +3734,116 @@ static void erase_all_flash_partitions(uint8_t mode)
 }
 
 /****************************************************************************
- * Name: stream_real_camera_from_flash
+ * Name: find_nth_jpeg_range_in_file
+ *
+ * Description:
+ *   Scans a raw camera partition file (/mnt/cam_rgb/capture_01.raw or
+ *   /mnt/cam_nir/capture_02.raw) for the N-th stored JPEG image (1-based)
+ *   delimited by 0xFF 0xD8 (SOI) .. 0xFF 0xD9 (EOI), and outputs its byte
+ *   range [out_soi, out_eoi) and total number of stored images found.
+ ****************************************************************************/
+
+static bool find_nth_jpeg_range_in_file(int fd, off_t file_size,
+                                        uint8_t target_img,
+                                        uint32_t *out_soi,
+                                        uint32_t *out_eoi,
+                                        uint8_t *out_total_imgs)
+{
+  if (fd < 0 || file_size < 4 || target_img == 0)
+    {
+      return false;
+    }
+
+  lseek(fd, 0, SEEK_SET);
+
+  uint8_t buf[256];
+  uint8_t prev = 0;
+  bool have_prev = false;
+  bool in_img = false;
+  bool seen_eoi = false;
+  uint32_t cur_soi = 0;
+  uint32_t cur_eoi = 0;
+  uint8_t img_count = 0;
+  uint32_t pos = 0;
+  bool found = false;
+
+  while (pos < (uint32_t)file_size)
+    {
+      ssize_t n = read(fd, buf, sizeof(buf));
+      if (n <= 0)
+        {
+          break;
+        }
+
+      for (ssize_t i = 0; i < n; i++, pos++)
+        {
+          uint8_t b = buf[i];
+          if (have_prev && prev == 0xFF && b == 0xD8)
+            {
+              if (!in_img)
+                {
+                  in_img   = true;
+                  seen_eoi = false;
+                  cur_soi  = pos - 1U;
+                  cur_eoi  = (uint32_t)file_size;
+                }
+              else if (seen_eoi)
+                {
+                  img_count++;
+                  if (img_count == target_img)
+                    {
+                      *out_soi = cur_soi;
+                      *out_eoi = cur_eoi;
+                      found    = true;
+                    }
+                  cur_soi  = pos - 1U;
+                  seen_eoi = false;
+                  cur_eoi  = (uint32_t)file_size;
+                }
+            }
+          else if (in_img && have_prev && prev == 0xFF && b == 0xD9)
+            {
+              seen_eoi = true;
+              cur_eoi  = pos + 1U;
+            }
+
+          prev      = b;
+          have_prev = true;
+        }
+    }
+
+  if (in_img)
+    {
+      img_count++;
+      if (!found && img_count == target_img)
+        {
+          *out_soi = cur_soi;
+          *out_eoi = cur_eoi;
+          found    = true;
+        }
+    }
+
+  if (out_total_imgs != NULL)
+    {
+      *out_total_imgs = img_count;
+    }
+
+  return found;
+}
+
+/****************************************************************************
+ * Name: stream_real_camera_image_from_flash
  *
  * Description:
  *   Reads the stored JPEG photo (Real or Dummy) from the Flash CAM RGB or
  *   CAM NIR partition chunk-by-chunk (128 bytes per chunk) starting from
- *   start_addr, and sends each chunk to Cortex-M0+ via shared SRAM2.
+ *   start_addr (or from the N-th stored JPEG image when target_img >= 1),
+ *   and sends each chunk to Cortex-M0+ via shared SRAM2.
  ****************************************************************************/
 
-static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts)
+static bool stream_real_camera_image_from_flash(uint32_t start_addr,
+                                                uint16_t num_pkts,
+                                                uint8_t target_img)
 {
   storage_rb_flush();
 
@@ -3799,26 +3900,56 @@ static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts
   int cam_fd = open(selected_path, O_RDONLY);
   off_t file_size = 0;
   bool valid_data = false;
+  uint32_t stream_end = 0;
 
   if (cam_fd >= 0)
     {
       file_size = lseek(cam_fd, 0, SEEK_END);
-      if (file_size >= 4 && (uint32_t)file_size > rel_addr)
+      if (target_img > 0U && file_size >= 4)
+        {
+          uint32_t img_soi = 0;
+          uint32_t img_eoi = 0;
+          uint8_t total_imgs = 0;
+          if (find_nth_jpeg_range_in_file(cam_fd, file_size, target_img,
+                                          &img_soi, &img_eoi, &total_imgs))
+            {
+              uint32_t aligned_soi = (img_soi / CAM_CHUNK_SIZE) * CAM_CHUNK_SIZE;
+              uint32_t eff_rel     = aligned_soi + rel_addr;
+              if (eff_rel < img_eoi)
+                {
+                  rel_addr   = eff_rel;
+                  stream_end = img_eoi;
+                  valid_data = true;
+                  printf("[OBC_MAIN] [CAM IMG #%u/%u] Found JPEG @ off=%lu..%lu (skip=%lu pkts, img_pkts=%lu)\n",
+                         (unsigned)target_img, (unsigned)total_imgs,
+                         (unsigned long)aligned_soi, (unsigned long)img_eoi,
+                         (unsigned long)(aligned_soi / CAM_CHUNK_SIZE),
+                         (unsigned long)((img_eoi - aligned_soi + CAM_CHUNK_SIZE - 1U) / CAM_CHUNK_SIZE));
+                }
+            }
+          else
+            {
+              printf("[OBC_MAIN] [CAM IMG #%u] Not found in %s (only %u image(s) stored, size=%ld B)\n",
+                     (unsigned)target_img, selected_path, (unsigned)total_imgs, (long)file_size);
+            }
+        }
+      else if (file_size >= 4 && (uint32_t)file_size > rel_addr)
         {
           /* Any non-empty file with rel_addr inside [0, file_size) is valid for
            * continuous multi-image storage and mid-image skip-address resumes. */
           valid_data = true;
+          stream_end = (uint32_t)file_size;
         }
       lseek(cam_fd, (off_t)rel_addr, SEEK_SET);
     }
 
   /* Check if photo data in Flash is null / empty / offset out of range */
-  if (cam_fd < 0 || file_size < 4 || !valid_data || (uint32_t)file_size <= rel_addr)
+  if (cam_fd < 0 || file_size < 4 || !valid_data || stream_end <= rel_addr)
     {
       printf("\n[OBC_MAIN] ============================================================\n");
       printf("[OBC_MAIN] >>> [CAMERA FLASH IPC] REJECTED: EMPTY OR OFFSET OUT OF RANGE! <<<\n");
-      printf("[OBC_MAIN]     file=%s, cam_fd=%d, size=%ld B, valid_soi=%d\n",
-             selected_path, cam_fd, (long)file_size, (int)valid_data);
+      printf("[OBC_MAIN]     file=%s, cam_fd=%d, size=%ld B, valid_soi=%d, target_img=%u\n",
+             selected_path, cam_fd, (long)file_size, (int)valid_data, (unsigned)target_img);
       printf("[OBC_MAIN]     req_addr=0x%08lX, rel_off=%lu B (skip=%lu pkts, max_skip=%lu pkts)\n",
              (unsigned long)(part_base + rel_addr),
              (unsigned long)rel_addr,
@@ -3834,7 +3965,7 @@ static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts
       return false;
     }
 
-  uint32_t avail_chunks = (uint32_t)(((uint32_t)file_size - rel_addr + CAM_CHUNK_SIZE - 1U) / CAM_CHUNK_SIZE);
+  uint32_t avail_chunks = (uint32_t)((stream_end - rel_addr + CAM_CHUNK_SIZE - 1U) / CAM_CHUNK_SIZE);
   uint16_t num_chunks = num_pkts;
   if (num_chunks == 0U || (uint32_t)num_chunks > avail_chunks)
     {
@@ -3857,13 +3988,25 @@ static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts
     {
       struct flash_chunk_s chunk;
       memset(&chunk, 0, sizeof(chunk));
-      chunk.flash_addr = part_base + rel_addr + (uint32_t)p * CAM_CHUNK_SIZE;
+      uint32_t cur_rel = rel_addr + (uint32_t)p * CAM_CHUNK_SIZE;
+      if (cur_rel >= stream_end)
+        {
+          break;
+        }
+
+      size_t to_read = CAM_CHUNK_SIZE;
+      if (cur_rel + to_read > stream_end)
+        {
+          to_read = (size_t)(stream_end - cur_rel);
+        }
+
+      chunk.flash_addr = part_base + cur_rel;
       chunk.pkt_idx    = p;
       chunk.total_pkts = num_chunks;
       chunk.data_len   = CAM_CHUNK_SIZE;
       chunk.status     = 0;
 
-      ssize_t n = read(cam_fd, chunk.data, CAM_CHUNK_SIZE);
+      ssize_t n = read(cam_fd, chunk.data, to_read);
       if (n <= 0)
         {
           printf("[OBC_MAIN] [CAMERA FLASH IPC] Read returned %zd B (EOF) on chunk %u -> Stopping!\n",
@@ -3905,6 +4048,11 @@ static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts
   printf("[OBC_MAIN] >>> [CAMERA FLASH IPC] ALL %u CHUNKS STREAMED TO M0+ <<<\n\n",
          (unsigned)num_chunks);
   return true;
+}
+
+static bool stream_real_camera_from_flash(uint32_t start_addr, uint16_t num_pkts)
+{
+  return stream_real_camera_image_from_flash(start_addr, num_pkts, 0U);
 }
 
 /****************************************************************************
@@ -4196,15 +4344,18 @@ static void process_ground_commands(void)
             const struct flash_part_desc_s *part = flash_part_find_by_addr(cam_addr, &rel);
             bool has_data = false;
 
-            printf("[OBC] Command: CAMERA %s DOWNLINK (part=%s addr=0x%08lX rel=0x%08lX pkts=%u)\n",
+            uint8_t target_img = (rx_cmd.cmd[5] == 0xCA && rx_cmd.cmd[6] >= 1) ? rx_cmd.cmd[6] : 0U;
+
+            printf("[OBC] Command: CAMERA %s DOWNLINK (part=%s addr=0x%08lX rel=0x%08lX pkts=%u img=%u)\n",
                    is_cam_nir_down ? "NIR" : "RGB",
                    part ? part->name : "UNKNOWN",
-                   (unsigned long)cam_addr, (unsigned long)rel, (unsigned)cmd_pkts);
+                   (unsigned long)cam_addr, (unsigned long)rel, (unsigned)cmd_pkts,
+                   (unsigned)target_img);
 
             if (part != NULL && (part->base_addr == FLASH_PART_CAM_RGB_ADDR ||
                                  part->base_addr == FLASH_PART_CAM_NIR_ADDR))
               {
-                has_data = stream_real_camera_from_flash(cam_addr, cmd_pkts);
+                has_data = stream_real_camera_image_from_flash(cam_addr, cmd_pkts, target_img);
               }
             else if (part != NULL && (part->base_addr == FLASH_PART_HK1_ADDR ||
                                       part->base_addr == FLASH_PART_HK2_ADDR))
@@ -4328,7 +4479,8 @@ static void process_ground_commands(void)
             else if (part != NULL && (part->base_addr == FLASH_PART_CAM_RGB_ADDR ||
                                       part->base_addr == FLASH_PART_CAM_NIR_ADDR))
               {
-                stream_real_camera_from_flash(addr, num_pkts);
+                uint8_t target_img = (rx_cmd.cmd[5] == 0xCA && rx_cmd.cmd[6] >= 1) ? rx_cmd.cmd[6] : 0U;
+                stream_real_camera_image_from_flash(addr, num_pkts, target_img);
               }
             else if (part != NULL)
               {

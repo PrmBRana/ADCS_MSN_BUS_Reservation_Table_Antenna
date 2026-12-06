@@ -25,9 +25,13 @@ namespace OpenBirdsOperation
 
         byte[] imageBytes;
         List<byte[]> decodedImages = new List<byte[]>();
+        List<Tuple<int, int>> decodedImageRanges = new List<Tuple<int, int>>(); // (relStartPkt, pktCount)
         int currentImageIdx = 0;
         Button btnPrevImg;
         Button btnNextImg;
+        Label lblTargetImg;
+        NumericUpDown numTargetImg;
+        Button btnDlTargetImg;
 
         public inputDialogCamera()
         {
@@ -37,6 +41,48 @@ namespace OpenBirdsOperation
 
         private void InitMultiImageNavButtons()
         {
+            lblTargetImg = new Label
+            {
+                Text = "Img#:",
+                AutoSize = true,
+                Font = new Font("Microsoft Sans Serif", 8F, FontStyle.Bold),
+                Location = new Point(Math.Max(10, groupBox1.Width - 275), 17),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
+            numTargetImg = new NumericUpDown
+            {
+                Minimum = 0,
+                Maximum = 50,
+                Value = 0,
+                Size = new Size(42, 20),
+                Font = new Font("Consolas", 8.5F, FontStyle.Bold),
+                Location = new Point(Math.Max(45, groupBox1.Width - 235), 14),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
+            btnDlTargetImg = new Button
+            {
+                Text = "DL Img",
+                Size = new Size(58, 22),
+                Location = new Point(Math.Max(90, groupBox1.Width - 188), 14),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                BackColor = Color.FromArgb(37, 99, 235),
+                ForeColor = Color.White,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Microsoft Sans Serif", 7.8F, FontStyle.Bold)
+            };
+            btnDlTargetImg.Click += (s, e) =>
+            {
+                if (formMain != null)
+                {
+                    int imgNum = (int)numTargetImg.Value;
+                    ResetForNewDownload();
+                    groupBox1.Text = imgNum > 0
+                        ? $"Image Parser — Downlinking Image #{imgNum} from Flash CAM..."
+                        : "Image Parser — Downlinking Camera Packets from Flash CAM...";
+                    formMain.TransmitRealCameraCommand(imgNum);
+                }
+            };
+
             btnPrevImg = new Button
             {
                 Text = "< Prev",
@@ -71,8 +117,14 @@ namespace OpenBirdsOperation
                 }
             };
 
+            groupBox1.Controls.Add(lblTargetImg);
+            groupBox1.Controls.Add(numTargetImg);
+            groupBox1.Controls.Add(btnDlTargetImg);
             groupBox1.Controls.Add(btnPrevImg);
             groupBox1.Controls.Add(btnNextImg);
+            lblTargetImg.BringToFront();
+            numTargetImg.BringToFront();
+            btnDlTargetImg.BringToFront();
             btnPrevImg.BringToFront();
             btnNextImg.BringToFront();
         }
@@ -88,10 +140,16 @@ namespace OpenBirdsOperation
             if (btnPrevImg != null) btnPrevImg.Visible = multi;
             if (btnNextImg != null) btnNextImg.Visible = multi;
 
-            string chunkTag = (chunksFound > 0) ? $" | {chunksFound}/{totalExpected} Chunks" : "";
+            string spanTag = "";
+            if (currentImageIdx >= 0 && currentImageIdx < decodedImageRanges.Count)
+            {
+                var r = decodedImageRanges[currentImageIdx];
+                spanTag = $" | Skip={r.Item1} Pkts={r.Item2}";
+            }
+            string chunkTag = (chunksFound > 0) ? $" | {chunksFound}/{totalExpected}" : "";
             groupBox1.Text = multi
-                ? $"Image Parser — Image {currentImageIdx + 1}/{decodedImages.Count} ({imageBytes.Length} B){chunkTag}"
-                : $"Image Parser — {chunksFound}/{totalExpected} Chunks ({imageBytes.Length} Bytes)";
+                ? $"Img {currentImageIdx + 1}/{decodedImages.Count} ({imageBytes.Length}B{spanTag}){chunkTag}"
+                : $"Image ({imageBytes.Length}B{spanTag}){chunkTag}";
             button_save_pic.Enabled = true;
             button_cam_paraser_ok.Enabled = true;
 
@@ -116,8 +174,12 @@ namespace OpenBirdsOperation
             }
             rTBox_cam_raw_data.Text = "";
             decodedImages.Clear();
+            decodedImageRanges.Clear();
             currentImageIdx = 0;
             imageBytes = null;
+            if (pictureBox_img != null) pictureBox_img.Image = null;
+            button_save_pic.Enabled = false;
+            button_cam_paraser_ok.Enabled = false;
             if (btnPrevImg != null) btnPrevImg.Visible = false;
             if (btnNextImg != null) btnNextImg.Visible = false;
             groupBox1.Text = "Image Parser — Waiting for Camera Download Chunks...";
@@ -166,10 +228,14 @@ namespace OpenBirdsOperation
                 int chunksFound = 0;
                 int totalExpected = 69;
                 int prevCount = decodedImages.Count;
-                var allImgs = ReassembleAllCameraImagesFromText(rTBox_cam_raw_data.Text, out chunksFound, out totalExpected);
-                if (allImgs != null && allImgs.Count > 0)
+                List<Tuple<int, int>> ranges;
+                bool hasValidJpeg;
+                var allImgs = ReassembleAllCameraImagesFromText(
+                    rTBox_cam_raw_data.Text, out chunksFound, out totalExpected, out ranges, out hasValidJpeg);
+                if (allImgs != null && allImgs.Count > 0 && hasValidJpeg)
                 {
                     decodedImages = allImgs;
+                    decodedImageRanges = ranges;
                     if (decodedImages.Count > prevCount)
                     {
                         currentImageIdx = decodedImages.Count - 1;
@@ -178,7 +244,9 @@ namespace OpenBirdsOperation
                 }
                 else if (chunksFound > 0)
                 {
-                    groupBox1.Text = $"Image Parser — Receiving {chunksFound}/{totalExpected} Chunks...";
+                    groupBox1.Text = (chunksFound >= totalExpected && !hasValidJpeg)
+                        ? $"No 0xFFD8 SOI in {chunksFound}/{totalExpected} pkts — adjust Skip or use Img#"
+                        : $"Image Parser — Receiving {chunksFound}/{totalExpected} Chunks...";
                 }
             }
             catch
@@ -200,13 +268,12 @@ namespace OpenBirdsOperation
         {
             if (formMain != null)
             {
-                rTBox_cam_raw_data.Text = "";
-                decodedImages.Clear();
-                currentImageIdx = 0;
-                if (btnPrevImg != null) btnPrevImg.Visible = false;
-                if (btnNextImg != null) btnNextImg.Visible = false;
-                groupBox1.Text = "Image Parser — Downlinking Camera Packets from Flash CAM...";
-                formMain.TransmitRealCameraCommand();
+                int imgNum = (numTargetImg != null) ? (int)numTargetImg.Value : 0;
+                ResetForNewDownload();
+                groupBox1.Text = imgNum > 0
+                    ? $"Image Parser — Downlinking Image #{imgNum} from Flash CAM..."
+                    : "Image Parser — Downlinking Camera Packets from Flash CAM...";
+                formMain.TransmitRealCameraCommand(imgNum);
             }
         }
 
@@ -229,20 +296,30 @@ namespace OpenBirdsOperation
                     int chunksFound = 0;
                     int totalExpected = 69;
 
-                    var allImgs = ReassembleAllCameraImagesFromText(rawText, out chunksFound, out totalExpected);
+                    List<Tuple<int, int>> ranges;
+                    bool hasValidJpeg;
+                    var allImgs = ReassembleAllCameraImagesFromText(
+                        rawText, out chunksFound, out totalExpected, out ranges, out hasValidJpeg);
 
-                    if (allImgs != null && allImgs.Count > 0)
+                    if (allImgs != null && allImgs.Count > 0 && hasValidJpeg)
                     {
                         decodedImages = allImgs;
+                        decodedImageRanges = ranges;
                         currentImageIdx = decodedImages.Count - 1;
                         ShowCurrentImage(chunksFound, totalExpected);
 
-                        var sizesSummary = string.Join(", ", decodedImages.Select((img, idx) => $"Img{idx + 1}={img.Length} B"));
+                        var sizesSummary = string.Join(", ", decodedImages.Select((img, idx) =>
+                        {
+                            string span = (idx < decodedImageRanges.Count)
+                                ? $" (Skip={decodedImageRanges[idx].Item1}, Pkts={decodedImageRanges[idx].Item2})"
+                                : "";
+                            return $"Img{idx + 1}={img.Length}B{span}";
+                        }));
                         MessageBox.Show(
                             $"Successfully Reassembled {decodedImages.Count} Camera Image(s)!\n" +
                             $"Chunks Decoded : {chunksFound} / {totalExpected}\n" +
                             $"Images         : {sizesSummary}\n" +
-                            $"Tip            : Use '< Prev' / 'Next >' to view all images, and 'Save' saves all.",
+                            $"Tip            : Use '< Prev' / 'Next >' to view all images, or 'Img# + DL Img' to download any single image.",
                             "CubeSat Photo Reassembled",
                             MessageBoxButtons.OK,
                             MessageBoxIcon.Information);
@@ -272,9 +349,10 @@ namespace OpenBirdsOperation
             }
         }
 
-        private static List<byte[]> ExtractAllJpegsFromBuffer(byte[] buf)
+        private static List<byte[]> ExtractAllJpegsFromBuffer(byte[] buf, out List<Tuple<int, int>> ranges, int basePktIdx = 0)
         {
             var images = new List<byte[]>();
+            ranges = new List<Tuple<int, int>>();
             if (buf == null || buf.Length < 4 || IsAllZeroOrAllFf(buf)) return images;
 
             int soi = -1;
@@ -293,6 +371,9 @@ namespace OpenBirdsOperation
                         byte[] img = new byte[eoi - soi];
                         Array.Copy(buf, soi, img, 0, eoi - soi);
                         images.Add(img);
+                        int startPkt = basePktIdx + (soi / 128);
+                        int endPkt = basePktIdx + ((eoi + 127) / 128);
+                        ranges.Add(Tuple.Create(startPkt, Math.Max(1, endPkt - startPkt)));
                         soi = k;
                         eoi = -1;
                     }
@@ -308,6 +389,9 @@ namespace OpenBirdsOperation
                 byte[] img = new byte[eoi - soi];
                 Array.Copy(buf, soi, img, 0, eoi - soi);
                 images.Add(img);
+                int startPkt = basePktIdx + (soi / 128);
+                int endPkt = basePktIdx + ((eoi + 127) / 128);
+                ranges.Add(Tuple.Create(startPkt, Math.Max(1, endPkt - startPkt)));
             }
             else if (soi != -1 && buf.Length - soi >= 4)
             {
@@ -317,6 +401,9 @@ namespace OpenBirdsOperation
                 partial[len] = 0xFF;
                 partial[len + 1] = 0xD9;
                 images.Add(partial);
+                int startPkt = basePktIdx + (soi / 128);
+                int endPkt = basePktIdx + ((buf.Length + 127) / 128);
+                ranges.Add(Tuple.Create(startPkt, Math.Max(1, endPkt - startPkt)));
             }
 
             return images;
@@ -330,8 +417,19 @@ namespace OpenBirdsOperation
 
         public static List<byte[]> ReassembleAllCameraImagesFromText(string rawText, out int chunksFound, out int totalExpected)
         {
+            List<Tuple<int, int>> unusedRanges;
+            bool unusedValid;
+            return ReassembleAllCameraImagesFromText(rawText, out chunksFound, out totalExpected, out unusedRanges, out unusedValid);
+        }
+
+        public static List<byte[]> ReassembleAllCameraImagesFromText(
+            string rawText, out int chunksFound, out int totalExpected,
+            out List<Tuple<int, int>> ranges, out bool hasValidJpeg)
+        {
             chunksFound = 0;
             totalExpected = 69;
+            ranges = new List<Tuple<int, int>>();
+            hasValidJpeg = false;
 
             if (string.IsNullOrWhiteSpace(rawText))
                 return new List<byte[]>();
@@ -499,8 +597,12 @@ namespace OpenBirdsOperation
                         return new List<byte[]>();
                     }
 
-                    var multi = ExtractAllJpegsFromBuffer(assembled);
-                    if (multi.Count > 0) return multi;
+                    var multi = ExtractAllJpegsFromBuffer(assembled, out ranges, minIdx);
+                    if (multi.Count > 0)
+                    {
+                        hasValidJpeg = true;
+                        return multi;
+                    }
                     return new List<byte[]> { assembled };
                 }
             }
@@ -510,9 +612,10 @@ namespace OpenBirdsOperation
             {
                 return new List<byte[]>();
             }
-            var rawImgs = ExtractAllJpegsFromBuffer(allBytes);
+            var rawImgs = ExtractAllJpegsFromBuffer(allBytes, out ranges, 0);
             if (rawImgs.Count > 0)
             {
+                hasValidJpeg = true;
                 chunksFound = (rawImgs.Sum(x => x.Length) + 127) / 128;
                 return rawImgs;
             }

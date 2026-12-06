@@ -1743,30 +1743,53 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
         "🚩 Important Flags [2MB @ 0x07A00000] - 1D D1 F8": (MCU_ID_OBC, OPCODE_FLASH, 0x0000, 0x07A00000),
         "📏 All Partition File Size [2MB @ 0x07C00000] - 1D D1 F8": (MCU_ID_OBC, OPCODE_FLASH, 0x0000, 0x07C00000),
         "📍 Seek_Pointer [2MB @ 0x07E00000] - 1D D1 F8": (MCU_ID_OBC, OPCODE_FLASH, 0x0000, 0x07E00000),
-        "📷 Camera Data Downlink (CAM) - CC 5E BD": (MCU_ID_CAM, OPCODE_CAM_REAL_DOWN, 0x0000, 0x04800000),
+        "📷 Camera Data Downlink (CAM RGB) - 1D D2 F5": (MCU_ID_OBC, OPCODE_CAM_DOWN, 0x0000, 0x04800000),
     }
     target_var = tk.StringVar(value="📊 HK_1 (ADC1 & ADC2) [32MB @ 0x00000000] - 1D D1 F2")
     target_combo = ttk.Combobox(target_row, textvariable=target_var,
                                 values=list(target_options.keys()), state="readonly", width=52)
     target_combo.pack(side=tk.LEFT, padx=4)
 
+    def _parse_addr_value(a_str):
+        s = (a_str or "").strip()
+        if not s:
+            return 0
+        if s.lower().startswith("0x"):
+            return int(s, 16)
+        if any(c in "abcdefABCDEF" for c in s) or len(s) >= 6:
+            return int(s, 16)
+        return int(s, 0)
+
     f_inputs = tk.Frame(flash_cmd_box, bg="#FFFFFF")
     f_inputs.pack(fill=tk.X, padx=10, pady=4)
 
-    tk.Label(f_inputs, text="Start Address:", bg="#FFFFFF", fg=TEXT_MAIN,
+    tk.Label(f_inputs, text="Skip (Pkts):", bg="#FFFFFF", fg=TEXT_MAIN,
              font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=4, pady=4)
-    addr_var = tk.StringVar(value="0x00000000")
-    addr_entry = ttk.Entry(f_inputs, textvariable=addr_var, width=16,
+    skip_var = tk.StringVar(value="0")
+    skip_entry = ttk.Entry(f_inputs, textvariable=skip_var, width=8,
                            font=("Monospace", 9))
-    addr_entry.grid(row=0, column=1, sticky="w", padx=4, pady=4)
+    skip_entry.grid(row=0, column=1, sticky="w", padx=4, pady=4)
 
-    tk.Label(f_inputs, text="Number of Packets (N):", bg="#FFFFFF", fg=TEXT_MAIN,
-             font=("Segoe UI", 9, "bold")).grid(row=0, column=2, sticky="w",
-                                                padx=(16, 4), pady=4)
-    pkts_var = tk.StringVar(value="5")
-    pkts_entry = ttk.Entry(f_inputs, textvariable=pkts_var, width=12,
+    tk.Label(f_inputs, text="Start Address:", bg="#FFFFFF", fg=TEXT_MAIN,
+             font=("Segoe UI", 9, "bold")).grid(row=0, column=2, sticky="w", padx=(10, 4), pady=4)
+    addr_var = tk.StringVar(value="0x00000000")
+    addr_entry = ttk.Entry(f_inputs, textvariable=addr_var, width=14,
                            font=("Monospace", 9))
-    pkts_entry.grid(row=0, column=3, sticky="w", padx=4, pady=4)
+    addr_entry.grid(row=0, column=3, sticky="w", padx=4, pady=4)
+
+    tk.Label(f_inputs, text="Packets (N):", bg="#FFFFFF", fg=TEXT_MAIN,
+             font=("Segoe UI", 9, "bold")).grid(row=0, column=4, sticky="w",
+                                                padx=(10, 4), pady=4)
+    pkts_var = tk.StringVar(value="5")
+    pkts_entry = ttk.Entry(f_inputs, textvariable=pkts_var, width=8,
+                           font=("Monospace", 9))
+    pkts_entry.grid(row=0, column=5, sticky="w", padx=4, pady=4)
+
+    tk.Label(f_inputs, text="Img# (0=Skip):", bg="#FFFFFF", fg=TEXT_MAIN,
+             font=("Segoe UI", 9, "bold")).grid(row=0, column=6, sticky="w", padx=(10, 4), pady=4)
+    flash_img_var = tk.StringVar(value="0")
+    ttk.Entry(f_inputs, textvariable=flash_img_var, width=5,
+              font=("Monospace", 9)).grid(row=0, column=7, sticky="w", padx=4, pady=4)
 
     calc_info_var = tk.StringVar(value="Size: 5 Packets × 128 B = 640 Bytes | "
                                        "Range: 0x00000000 - 0x00000280")
@@ -1778,11 +1801,11 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
              fg=PRIMARY_BLUE, font=("Monospace", 10, "bold"), relief="solid",
              bd=1, padx=8, pady=4).pack(fill=tk.X, padx=10, pady=4)
 
+    _sync_flash_fields = [False]
+
     def update_flash_cmd_preview(*args):
         try:
-            a_str = addr_var.get().strip()
-            addr = int(a_str, 16) if (a_str.startswith("0x") or a_str.startswith("0X")) \
-                else int(a_str)
+            addr = _parse_addr_value(addr_var.get())
             pkts = int(pkts_var.get().strip())
             if pkts < 1:
                 pkts = 1
@@ -1799,6 +1822,12 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
             t_val = target_var.get()
             mcu_id, opcode, data_id, _ = target_options.get(
                 t_val, (MCU_ID_OBC, OPCODE_HK, 0x0000, 0x00000000))
+            try:
+                img_n = int((flash_img_var.get() or "0").strip())
+            except Exception:
+                img_n = 0
+            if "cam" in t_val.lower() and 1 <= img_n <= 255:
+                data_id = 0xCA00 | img_n
             hex_str, _ = build_telecommand_hex(
                 mcu_id, opcode, data_id, addr, pkts)
             hex_preview_var.set(f"HEX: {hex_str}")
@@ -1806,23 +1835,48 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
             calc_info_var.set("Invalid Address or Packet count")
             hex_preview_var.set("HEX: (invalid)")
 
+    def on_skip_changed(*args):
+        if _sync_flash_fields[0]:
+            return
+        try:
+            sk = int((skip_var.get() or "0").strip())
+            if sk < 0:
+                return
+            t_val = target_var.get()
+            _, _, _, base_addr = target_options.get(
+                t_val, (MCU_ID_OBC, OPCODE_HK, 0x0000, 0x00000000))
+            _sync_flash_fields[0] = True
+            addr_var.set(f"0x{base_addr + sk * 128:08X}")
+        except Exception:
+            pass
+        finally:
+            _sync_flash_fields[0] = False
+
     def on_target_selected(event=None):
         t_val = target_var.get()
         if t_val in target_options:
             _, _, _, default_addr = target_options[t_val]
-            addr_var.set(f"0x{default_addr:08X}")
+            try:
+                sk = max(0, int((skip_var.get() or "0").strip()))
+            except Exception:
+                sk = 0
+            _sync_flash_fields[0] = True
+            try:
+                addr_var.set(f"0x{default_addr + sk * 128:08X}")
+            finally:
+                _sync_flash_fields[0] = False
 
     target_combo.bind("<<ComboboxSelected>>", on_target_selected)
     target_var.trace_add("write", update_flash_cmd_preview)
+    skip_var.trace_add("write", on_skip_changed)
     addr_var.trace_add("write", update_flash_cmd_preview)
     pkts_var.trace_add("write", update_flash_cmd_preview)
+    flash_img_var.trace_add("write", update_flash_cmd_preview)
     update_flash_cmd_preview()
 
     def on_send_flash_cmd():
         try:
-            a_str = addr_var.get().strip()
-            addr = int(a_str, 16) if (a_str.startswith("0x") or a_str.startswith("0X")) \
-                else int(a_str)
+            addr = _parse_addr_value(addr_var.get())
             pkts = int(pkts_var.get().strip())
             if pkts < 1:
                 messagebox.showwarning(
@@ -1833,12 +1887,19 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
                 pkts = 65535
 
             t_val = target_var.get()
-            mcu_id, opcode, data_id, _ = target_options.get(
+            mcu_id, opcode, data_id, base_addr = target_options.get(
                 t_val, (MCU_ID_OBC, OPCODE_HK, 0x0000, 0x00000000))
+            try:
+                img_n = int((flash_img_var.get() or "0").strip())
+            except Exception:
+                img_n = 0
+            if "cam" in t_val.lower() and 1 <= img_n <= 255:
+                data_id = 0xCA00 | img_n
+                addr = base_addr
 
             if "cam" in t_val.lower():
                 state["current_mission_type"] = "REAL_CAMERA"
-                state["cam_bytes"] = bytearray()
+                clear_camera_buffer()
             elif "hk" in t_val.lower():
                 state["current_mission_type"] = "HK"
             else:
@@ -2222,6 +2283,53 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
     ttk.Button(cam_left_btns, text="📊 Export Camera & Telemetry to Excel (.xlsx)",
                command=lambda: export_all_to_excel(silent=False),
                style="Success.TButton").pack(side=tk.LEFT, padx=4)
+    cam_img_nav_var = tk.StringVar(value="")
+    def _render_selected_cam_image():
+        imgs = state.get("cam_images", [])
+        if not imgs:
+            return
+        idx = state.get("cam_image_idx", 0)
+        idx = max(0, min(idx, len(imgs) - 1))
+        state["cam_image_idx"] = idx
+        start_p, pkt_cnt, img_data = imgs[idx]
+        if len(imgs) > 1:
+            cam_img_nav_var.set(f"Img {idx + 1}/{len(imgs)} (Skip={start_p}, Pkts={pkt_cnt}, {len(img_data)}B)")
+        else:
+            cam_img_nav_var.set(f"Skip={start_p}, Pkts={pkt_cnt}, {len(img_data)}B")
+        if HAS_PIL:
+            try:
+                pil_img = Image.open(io.BytesIO(img_data))
+                for cv in (cam_canvas, aio_cam_canvas):
+                    if cv is not None:
+                        try:
+                            cw = max(cv.winfo_width(), 320)
+                            ch = max(cv.winfo_height(), 220)
+                            scale = min((cw - 20) / pil_img.width, (ch - 20) / pil_img.height, 2.5)
+                            nw = max(int(pil_img.width * scale), 10)
+                            nh = max(int(pil_img.height * scale), 10)
+                            im_resized = pil_img.resize((nw, nh), Image.Resampling.LANCZOS)
+                            tk_img_cv = ImageTk.PhotoImage(im_resized)
+                            cv.delete("all")
+                            cv.create_image(cw // 2, ch // 2, image=tk_img_cv, anchor=tk.CENTER)
+                            cv.image = tk_img_cv
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+    def _prev_cam_img():
+        imgs = state.get("cam_images", [])
+        if len(imgs) > 1:
+            state["cam_image_idx"] = (state.get("cam_image_idx", 0) - 1) % len(imgs)
+            _render_selected_cam_image()
+    def _next_cam_img():
+        imgs = state.get("cam_images", [])
+        if len(imgs) > 1:
+            state["cam_image_idx"] = (state.get("cam_image_idx", 0) + 1) % len(imgs)
+            _render_selected_cam_image()
+    ttk.Button(cam_left_btns, text="< Prev", width=6, command=_prev_cam_img).pack(side=tk.LEFT, padx=2)
+    ttk.Button(cam_left_btns, text="Next >", width=6, command=_next_cam_img).pack(side=tk.LEFT, padx=2)
+    tk.Label(cam_left_btns, textvariable=cam_img_nav_var, bg="#FFFFFF", fg=PRIMARY_BLUE,
+             font=("Segoe UI", 8, "bold")).pack(side=tk.LEFT, padx=4)
     ttk.Button(cam_left_btns, text="🗑 Clear Photo Buffer",
                command=lambda: clear_camera_buffer()).pack(side=tk.RIGHT, padx=4)
 
@@ -2285,16 +2393,54 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
                                               font=("Monospace", 9), relief="solid", bd=1)
     cam_chunk_log.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
 
+    def _extract_all_jpegs_with_ranges(raw_b, base_pkt=0):
+        imgs = []
+        if not raw_b or len(raw_b) < 4:
+            return imgs
+        soi = -1
+        eoi = -1
+        n = len(raw_b)
+        k = 0
+        while k < n - 1:
+            if raw_b[k] == 0xFF and raw_b[k + 1] == 0xD8:
+                if soi == -1:
+                    soi = k
+                    eoi = -1
+                elif eoi != -1 and eoi > soi:
+                    s_pkt = base_pkt + (soi // 128)
+                    e_pkt = base_pkt + ((eoi + 127) // 128)
+                    imgs.append((s_pkt, max(1, e_pkt - s_pkt), bytes(raw_b[soi:eoi])))
+                    soi = k
+                    eoi = -1
+            elif soi != -1 and raw_b[k] == 0xFF and raw_b[k + 1] == 0xD9:
+                eoi = k + 2
+            k += 1
+        if soi != -1 and eoi != -1 and eoi > soi:
+            s_pkt = base_pkt + (soi // 128)
+            e_pkt = base_pkt + ((eoi + 127) // 128)
+            imgs.append((s_pkt, max(1, e_pkt - s_pkt), bytes(raw_b[soi:eoi])))
+        elif soi != -1 and n - soi >= 4:
+            s_pkt = base_pkt + (soi // 128)
+            e_pkt = base_pkt + ((n + 127) // 128)
+            imgs.append((s_pkt, max(1, e_pkt - s_pkt), bytes(raw_b[soi:]) + b"\xff\xd9"))
+        return imgs
+
     def update_camera_photo_display():
         chunks = state.get("cam_chunks", {})
         if not chunks:
             return
 
-        tot = max(state.get("cam_total_expected", 69), 69)
-        full_buf = bytearray(tot * 128)
+        min_idx = min(chunks.keys())
+        max_idx = max(chunks.keys())
+        tot = max(state.get("cam_total_expected", 69), max_idx + 1, 69)
+        full_buf = bytearray(max(0, max_idx - min_idx + 1) * 128)
         for p_idx, cdata in chunks.items():
-            if p_idx < tot:
-                full_buf[p_idx * 128 : p_idx * 128 + len(cdata)] = cdata
+            rel_idx = p_idx - min_idx
+            if rel_idx >= 0:
+                end_pos = rel_idx * 128 + len(cdata)
+                if end_pos > len(full_buf):
+                    full_buf.extend(b"\x00" * (end_pos - len(full_buf)))
+                full_buf[rel_idx * 128 : end_pos] = cdata
         state["cam_bytes"] = full_buf
 
         raw_b = full_buf
@@ -2308,41 +2454,28 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
             cam_eoi_var.set("EOI (FFD9): ✔ COMPLETE")
             cam_eoi_lbl.config(bg="#DCFCE7", fg="#15803D")
 
-        if HAS_PIL and has_soi:
-            try:
-                soi_idx = raw_b.find(b"\xff\xd8")
-                img_data = raw_b[soi_idx:]
-                if not has_eoi:
-                    img_data = img_data + b"\xff\xd9"
-                pil_img = Image.open(io.BytesIO(img_data))
-                for cv in (cam_canvas, aio_cam_canvas):
-                    if cv is not None:
-                        try:
-                            cw = max(cv.winfo_width(), 320)
-                            ch = max(cv.winfo_height(), 220)
-                            scale = min((cw - 20) / pil_img.width, (ch - 20) / pil_img.height, 2.5)
-                            nw = max(int(pil_img.width * scale), 10)
-                            nh = max(int(pil_img.height * scale), 10)
-                            im_resized = pil_img.resize((nw, nh), Image.Resampling.LANCZOS)
-                            tk_img_cv = ImageTk.PhotoImage(im_resized)
-                            cv.delete("all")
-                            cv.create_image(cw // 2, ch // 2, image=tk_img_cv, anchor=tk.CENTER)
-                            cv.image = tk_img_cv
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+        prev_cnt = len(state.get("cam_images", []))
+        imgs = _extract_all_jpegs_with_ranges(raw_b, base_pkt=min_idx)
+        if imgs:
+            state["cam_images"] = imgs
+            if len(imgs) > prev_cnt:
+                state["cam_image_idx"] = len(imgs) - 1
+            _render_selected_cam_image()
 
-        if has_soi and (has_eoi or len(chunks) >= tot):
+        if imgs and (has_eoi or len(chunks) >= tot):
             try:
-                soi = raw_b.find(b"\xff\xd8")
-                eoi = raw_b.rfind(b"\xff\xd9") + 2 if b"\xff\xd9" in raw_b else len(raw_b)
-                photo_data = bytes(raw_b[soi:eoi])
+                cur_idx = max(0, min(state.get("cam_image_idx", len(imgs) - 1), len(imgs) - 1))
+                photo_data = imgs[cur_idx][2]
                 photo_path = os.path.join(os.path.dirname(__file__), "gs_downloaded_photo.jpg")
                 with open(photo_path, "wb") as pf:
                     pf.write(photo_data)
-                set_ack_received("Camera Photo Saved", f"{len(photo_data)} B saved to gs_downloaded_photo.jpg", is_ok=True)
-                cam_info_var.set(f"Photo Complete & Saved! {len(photo_data)} Bytes -> gs_downloaded_photo.jpg")
+                if len(imgs) > 1:
+                    for idx_i, (_, _, idata) in enumerate(imgs, start=1):
+                        p_i = os.path.join(os.path.dirname(__file__), f"gs_downloaded_photo_{idx_i:02d}.jpg")
+                        with open(p_i, "wb") as pfi:
+                            pfi.write(idata)
+                set_ack_received("Camera Photo Saved", f"{len(imgs)} image(s) saved ({len(photo_data)} B)", is_ok=True)
+                cam_info_var.set(f"Complete! {len(imgs)} image(s) decoded | Active={len(photo_data)} B -> gs_downloaded_photo.jpg")
             except Exception:
                 pass
 
@@ -2518,23 +2651,32 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
             messagebox.showinfo("Not Found", "No photo saved yet. Downlink chunks or ingest SDR data first.")
 
     def save_camera_photo():
+        imgs = state.get("cam_images", [])
         raw_b = state.get("cam_bytes", bytearray())
-        if len(raw_b) == 0:
+        if not imgs and len(raw_b) == 0:
             messagebox.showinfo("Empty", "No camera data downloaded yet.")
             return
-        soi = raw_b.find(b"\xff\xd8") if b"\xff\xd8" in raw_b else 0
-        eoi = raw_b.rfind(b"\xff\xd9") + 2 if b"\xff\xd9" in raw_b else len(raw_b)
+        if imgs:
+            idx = max(0, min(state.get("cam_image_idx", len(imgs) - 1), len(imgs) - 1))
+            data_to_save = imgs[idx][2]
+        else:
+            soi = raw_b.find(b"\xff\xd8") if b"\xff\xd8" in raw_b else 0
+            eoi = raw_b.rfind(b"\xff\xd9") + 2 if b"\xff\xd9" in raw_b else len(raw_b)
+            data_to_save = raw_b[soi:eoi]
         path = filedialog.asksaveasfilename(
             defaultextension=".jpg",
             filetypes=[("JPEG files", "*.jpg *.jpeg"), ("All files", "*.*")])
         if path:
             with open(path, "wb") as f:
-                f.write(raw_b[soi:eoi])
-            messagebox.showinfo("Saved", f"Photo successfully saved ({eoi-soi} bytes):\n{path}")
+                f.write(data_to_save)
+            messagebox.showinfo("Saved", f"Photo successfully saved ({len(data_to_save)} bytes):\n{path}")
 
     def clear_camera_buffer():
         state["cam_chunks"] = {}
         state["cam_bytes"] = bytearray()
+        state["cam_images"] = []
+        state["cam_image_idx"] = 0
+        cam_img_nav_var.set("")
         cam_info_var.set("Camera Downlink Status: Cleared | Chunks: 0/69 | 0 Bytes")
         cam_matrix_status_var.set("Received: 0/69 chunks (0%) | Missing: 69 chunks (All)")
         cam_soi_var.set("SOI (FFD8): [WAITING]")
@@ -2557,37 +2699,71 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
     c_row1 = tk.Frame(cam_ctrl_frame, bg="#FFFFFF")
     c_row1.pack(fill=tk.X, padx=4, pady=3)
 
-    tk.Label(c_row1, text="Start Addr:", bg="#FFFFFF", fg=TEXT_MAIN,
+    tk.Label(c_row1, text="Skip:", bg="#FFFFFF", fg=TEXT_MAIN,
              font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=2)
-    cam_addr_var = tk.StringVar(value="0x00000000")
-    ttk.Entry(c_row1, textvariable=cam_addr_var, width=12,
-              font=("Monospace", 9)).pack(side=tk.LEFT, padx=4)
+    cam_skip_var = tk.StringVar(value="0")
+    ttk.Entry(c_row1, textvariable=cam_skip_var, width=6,
+              font=("Monospace", 9)).pack(side=tk.LEFT, padx=2)
 
-    tk.Label(c_row1, text="Packets (0=All/69):", bg="#FFFFFF", fg=TEXT_MAIN,
-             font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(10, 2))
+    tk.Label(c_row1, text="Addr:", bg="#FFFFFF", fg=TEXT_MAIN,
+             font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(6, 2))
+    cam_addr_var = tk.StringVar(value="0x04800000")
+    ttk.Entry(c_row1, textvariable=cam_addr_var, width=11,
+              font=("Monospace", 9)).pack(side=tk.LEFT, padx=2)
+
+    tk.Label(c_row1, text="Pkts:", bg="#FFFFFF", fg=TEXT_MAIN,
+             font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(6, 2))
     cam_pkts_var = tk.StringVar(value="69")
-    ttk.Entry(c_row1, textvariable=cam_pkts_var, width=8,
-              font=("Monospace", 9)).pack(side=tk.LEFT, padx=4)
+    ttk.Entry(c_row1, textvariable=cam_pkts_var, width=6,
+              font=("Monospace", 9)).pack(side=tk.LEFT, padx=2)
+
+    tk.Label(c_row1, text="Img#:", bg="#FFFFFF", fg=TEXT_MAIN,
+             font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(6, 2))
+    cam_img_var = tk.StringVar(value="0")
+    ttk.Entry(c_row1, textvariable=cam_img_var, width=4,
+              font=("Monospace", 9)).pack(side=tk.LEFT, padx=2)
+
+    def _on_cam_skip_changed(*args):
+        try:
+            sk = max(0, int((cam_skip_var.get() or "0").strip()))
+            cur = _parse_addr_value(cam_addr_var.get())
+            base = 0x05800000 if (0x05800000 <= cur < 0x06800000) else 0x04800000
+            cam_addr_var.set(f"0x{base + sk * 128:08X}")
+        except Exception:
+            pass
+    cam_skip_var.trace_add("write", _on_cam_skip_changed)
 
     def on_cam_downlink_btn():
         try:
-            a_str = cam_addr_var.get().strip()
-            c_addr = int(a_str, 16) if (a_str.startswith("0x") or a_str.startswith("0X")) else int(a_str)
+            c_addr = _parse_addr_value(cam_addr_var.get())
+            if c_addr < 0x01000000:
+                c_addr = 0x04800000 + c_addr
             c_pkts = int(cam_pkts_var.get().strip())
             if c_pkts < 0: c_pkts = 0
             if c_pkts > 65535: c_pkts = 65535
-            state["cam_bytes"] = bytearray()
-            _, raw = build_telecommand_hex(MCU_ID_OBC, OPCODE_CAM_DOWN, 0x0000, c_addr, c_pkts)
+            try:
+                img_n = int((cam_img_var.get() or "0").strip())
+            except Exception:
+                img_n = 0
+            opcode = OPCODE_CAM_NIR_DOWN if (0x05800000 <= c_addr < 0x06800000) else OPCODE_CAM_DOWN
+            data_id = 0x0000
+            if 1 <= img_n <= 255:
+                data_id = 0xCA00 | img_n
+                c_addr = 0x05800000 if opcode == OPCODE_CAM_NIR_DOWN else 0x04800000
+            clear_camera_buffer()
+            _, raw = build_telecommand_hex(MCU_ID_OBC, opcode, data_id, c_addr, c_pkts)
             send_hex_bytes(raw)
-            set_ack_state("await", "Camera Photo Download",
-                          f"Downlinking {c_pkts if c_pkts > 0 else 69} chunks from 0x{c_addr:08X}")
+            msg_desc = (f"Downlinking Image #{img_n} (max {c_pkts if c_pkts > 0 else 69} pkts) @ 0x{c_addr:08X}"
+                        if 1 <= img_n <= 255
+                        else f"Downlinking {c_pkts if c_pkts > 0 else 69} chunks from 0x{c_addr:08X}")
+            set_ack_state("await", "Camera Photo Download", msg_desc)
         except Exception as e:
             messagebox.showerror("Error", f"Failed to build camera download command: {e}")
 
     ttk.Button(c_row1, text="📥 Downlink Photo (1D D2 F5)", command=on_cam_downlink_btn,
-               style="Action.TButton").pack(side=tk.LEFT, padx=6)
+               style="Action.TButton").pack(side=tk.LEFT, padx=4)
     ttk.Button(c_row1, text="📥 Request Missing Chunks", command=retransmit_missing_chunks,
-               style="Primary.TButton").pack(side=tk.LEFT, padx=4)
+               style="Primary.TButton").pack(side=tk.LEFT, padx=2)
 
     c_row2 = tk.Frame(cam_ctrl_frame, bg="#FFFFFF")
     c_row2.pack(fill=tk.X, padx=4, pady=3)

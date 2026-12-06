@@ -61,6 +61,7 @@ namespace OpenBirdsOperation
         private List<string> epdmHistoryLines = new List<string>();
         private List<string> adcsHistoryLines = new List<string>();
         private ulong lastFlashAddr = 0;
+        private ulong activeCamStartAddr = 0x04800000UL;
         private string dlMissionName = "";
         private int dlTotalPkts = 0;
         private ulong dlTransferStartAddr = 0;
@@ -966,6 +967,18 @@ namespace OpenBirdsOperation
                                                ((uint)Convert.ToByte(txToks[9], 16) << 8) |
                                                Convert.ToByte(txToks[10], 16);
                             ushort txPkts = (ushort)((Convert.ToByte(txToks[11], 16) << 8) | Convert.ToByte(txToks[12], 16));
+                            if (txStartAddr >= 0x04800000u && txStartAddr < 0x06800000u)
+                            {
+                                activeCamStartAddr = txStartAddr;
+                            }
+                            else if (cleanHex.StartsWith("53 01 1D D2 F6"))
+                            {
+                                activeCamStartAddr = 0x05800000UL + (txStartAddr < 0x01000000u ? txStartAddr : 0u);
+                            }
+                            else if (cleanHex.StartsWith("53 01 1D D2 F5") || cleanHex.StartsWith("53 04 CC 5E BD"))
+                            {
+                                activeCamStartAddr = 0x04800000UL + (txStartAddr < 0x01000000u ? txStartAddr : 0u);
+                            }
                             sessionExcelLogger.NotifyDownloadCommand(txStartAddr, txPkts);
                         }
                     }
@@ -1086,39 +1099,68 @@ namespace OpenBirdsOperation
             var _ = Transmit_async();
         }
 
-        public void TransmitRealCameraCommand()
+        public void TransmitRealCameraCommand(int targetImageIndex = 0)
         {
-            uint addr = 0x04800000u;
-            ushort pkts = 69;
+            uint partBase = 0x04800000u;
             byte op3 = 0xF5; // CAM RGB default
 
-            // Respect user-entered CAM RGB / CAM NIR start address and packet count if already configured
+            if (cmbAddrPreset != null && cmbAddrPreset.SelectedIndex == 5)
+            {
+                partBase = 0x05800000u;
+                op3 = 0xF6; // CAM NIR
+            }
+
+            uint addr = partBase;
             if (txtStartAddr != null && TryParseHexAddress(txtStartAddr.Text, out uint enteredAddr))
             {
                 if (enteredAddr >= 0x05800000u && enteredAddr < 0x06800000u)
                 {
+                    partBase = 0x05800000u;
                     addr = enteredAddr;
                     op3 = 0xF6; // CAM NIR
                 }
                 else if (enteredAddr >= 0x04800000u && enteredAddr < 0x05800000u)
                 {
+                    partBase = 0x04800000u;
                     addr = enteredAddr;
                     op3 = 0xF5; // CAM RGB
                 }
+                else if (enteredAddr > 0u && enteredAddr < 0x01000000u)
+                {
+                    // Relative byte offset entered (e.g. via Skip when HK_1 was selected)
+                    addr = partBase + enteredAddr;
+                }
             }
+
+            uint skipVal = ReadCurrentSkipPackets();
+            if (targetImageIndex > 0)
+            {
+                addr = partBase;
+            }
+            else if (addr == partBase && skipVal > 0u)
+            {
+                addr = ComputeStartAddressFromSkip(partBase, skipVal);
+            }
+
+            ushort pkts = (targetImageIndex > 0) ? (ushort)200 : (ushort)69;
             if (numPacketCount != null && numPacketCount.Value > 0)
             {
                 pkts = (ushort)Math.Min(65535, (int)numPacketCount.Value);
             }
 
+            byte dataIdHi = (targetImageIndex > 0 && targetImageIndex <= 255) ? (byte)0xCA : (byte)0x00;
+            byte dataIdLo = (targetImageIndex > 0 && targetImageIndex <= 255) ? (byte)targetImageIndex : (byte)0x00;
+
             Command_HEX.Text = string.Format(
-                "53 01 1D D2 {0:X2} 00 00 {1:X2} {2:X2} {3:X2} {4:X2} {5:X2} {6:X2}",
-                op3,
+                "53 01 1D D2 {0:X2} {1:X2} {2:X2} {3:X2} {4:X2} {5:X2} {6:X2} {7:X2} {8:X2}",
+                op3, dataIdHi, dataIdLo,
                 (addr >> 24) & 0xFF, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF,
                 (pkts >> 8) & 0xFF, pkts & 0xFF);
-            Comments.Text = string.Format(
-                "Download CAM {0} MSN (@ 0x{1:X8} - {2} Pkts)",
-                op3 == 0xF6 ? "NIR" : "RGB", addr, pkts);
+            Comments.Text = (targetImageIndex > 0)
+                ? string.Format("Download CAM {0} Image #{1} (@ 0x{2:X8}, max {3} Pkts)",
+                    op3 == 0xF6 ? "NIR" : "RGB", targetImageIndex, addr, pkts)
+                : string.Format("Download CAM {0} MSN (@ 0x{1:X8} - Skip {2}, {3} Pkts)",
+                    op3 == 0xF6 ? "NIR" : "RGB", addr, (addr >= partBase ? (addr - partBase) / PacketByteStride : 0u), pkts);
             var _ = Transmit_async();
         }
 
@@ -3038,7 +3080,9 @@ namespace OpenBirdsOperation
                 }
                 else if (isCamJson && mOff.Success && uint.TryParse(mOff.Groups[1].Value, out uint parsedOff))
                 {
-                    lastFlashAddr = GsExcelLogger.ResolveCameraFlashAddress(parsedOff, sessionExcelLogger.ActiveCameraPartitionBase);
+                    lastFlashAddr = (activeCamStartAddr >= 0x04800000UL && activeCamStartAddr < 0x06800000UL)
+                        ? (activeCamStartAddr + parsedOff)
+                        : GsExcelLogger.ResolveCameraFlashAddress(parsedOff, sessionExcelLogger.ActiveCameraPartitionBase);
                 }
                 Match mPkt = Regex.Match(line, "\"pkt\"\\s*:\\s*(\\d+)");
                 Match mTot = Regex.Match(line, "\"total\"\\s*:\\s*(\\d+)");
@@ -3429,6 +3473,72 @@ namespace OpenBirdsOperation
             SyncQuickEditFieldsFromCommandHex(false);
         }
 
+        private void EnsurePartitionDownloadCommand(uint addr, bool forcePartitionOpcode)
+        {
+            byte[] bytes = ParseCommandHexBytes() ?? new byte[13];
+            uint baseAddr;
+            int matchIdx = FindPartitionForAddress(addr, out baseAddr);
+            if (matchIdx <= 0) return;
+
+            bool alreadyFlashDl =
+                bytes[0] == 0x53 && bytes[1] == 0x01 && bytes[2] == 0x1D &&
+                ((bytes[3] == 0xD1 && (bytes[4] == 0xF2 || bytes[4] == 0xF3 || bytes[4] == 0xF4 || bytes[4] == 0xF8)) ||
+                 (bytes[3] == 0xD2 && (bytes[4] == 0xF5 || bytes[4] == 0xF6 || bytes[4] == 0xF7 || bytes[4] == 0xF8)));
+            bool keepRawF8 = alreadyFlashDl && bytes[3] == 0xD1 && bytes[4] == 0xF8 && !forcePartitionOpcode;
+
+            if (!alreadyFlashDl || (forcePartitionOpcode && !keepRawF8))
+            {
+                bytes[0] = 0x53;
+                bytes[1] = 0x01;
+                bytes[2] = 0x1D;
+                switch (matchIdx)
+                {
+                    case 1: bytes[3] = 0xD1; bytes[4] = 0xF2; bytes[5] = 0x00; bytes[6] = 0xF2; break; // HK_1
+                    case 2: bytes[3] = 0xD1; bytes[4] = 0xF3; bytes[5] = 0x00; bytes[6] = 0x00; break; // HK_2
+                    case 3: bytes[3] = 0xD2; bytes[4] = 0xF8; bytes[5] = 0x00; bytes[6] = 0x00; break; // ADCS
+                    case 4: // CAM_RGB
+                        bytes[3] = 0xD2; bytes[4] = 0xF5;
+                        if (bytes[5] != 0xCA) { bytes[5] = 0x00; bytes[6] = 0x00; }
+                        break;
+                    case 5: // CAM_NIR
+                        bytes[3] = 0xD2; bytes[4] = 0xF6;
+                        if (bytes[5] != 0xCA) { bytes[5] = 0x00; bytes[6] = 0x00; }
+                        break;
+                    case 6: bytes[3] = 0xD2; bytes[4] = 0xF7; bytes[5] = 0x00; bytes[6] = 0x00; break; // EPDM
+                    case 8: bytes[3] = 0xD1; bytes[4] = 0xF4; bytes[5] = 0x00; bytes[6] = 0x00; break; // RSV
+                    default: bytes[3] = 0xD1; bytes[4] = 0xF8; bytes[5] = 0x00; bytes[6] = 0x00; break;
+                }
+            }
+
+            bytes[7] = (byte)((addr >> 24) & 0xFF);
+            bytes[8] = (byte)((addr >> 16) & 0xFF);
+            bytes[9] = (byte)((addr >> 8) & 0xFF);
+            bytes[10] = (byte)(addr & 0xFF);
+
+            ushort curPkts = (ushort)((bytes[11] << 8) | bytes[12]);
+            if (curPkts == 0)
+            {
+                curPkts = (ushort)((matchIdx == 4 || matchIdx == 5) ? 69 : 5);
+                bytes[11] = (byte)((curPkts >> 8) & 0xFF);
+                bytes[12] = (byte)(curPkts & 0xFF);
+                if (numPacketCount != null)
+                {
+                    numPacketCount.Value = curPkts;
+                }
+                if (lblPktHexPreview != null)
+                {
+                    lblPktHexPreview.Text = $"{curPkts} [{bytes[11]:X2} {bytes[12]:X2}]";
+                }
+            }
+
+            WriteCommandHexBytes(bytes);
+            if (Comments != null)
+            {
+                uint skip = (addr >= baseAddr) ? ((addr - baseAddr) / PacketByteStride) : 0u;
+                Comments.Text = $"Download {AddressPresets[matchIdx].Item1} (@ 0x{addr:X8} - Skip {skip}, {curPkts} Pkts)";
+            }
+        }
+
         private void txtStartAddr_TextChanged(object sender, EventArgs e)
         {
             if (syncingCmdFields || txtStartAddr == null) return;
@@ -3438,8 +3548,18 @@ namespace OpenBirdsOperation
                 syncingCmdFields = true;
                 try
                 {
-                    SetCommandAddress(addr);
-                    SelectMatchingAddressPresetAndSkip(addr, true);
+                    string cleanHex = (txtStartAddr.Text ?? "").Trim();
+                    if (cleanHex.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) cleanHex = cleanHex.Substring(2);
+                    cleanHex = cleanHex.Replace(" ", "").Replace("_", "").Replace("-", "");
+                    if (!txtStartAddr.Focused || cleanHex.Length >= 8)
+                    {
+                        EnsurePartitionDownloadCommand(addr, false);
+                        SelectMatchingAddressPresetAndSkip(addr, true);
+                    }
+                    else
+                    {
+                        SetCommandAddress(addr);
+                    }
                 }
                 finally
                 {
@@ -3462,7 +3582,7 @@ namespace OpenBirdsOperation
                 {
                     txtStartAddr.Text = addr.ToString("X8");
                     txtStartAddr.BackColor = SystemColors.Window;
-                    SetCommandAddress(addr);
+                    EnsurePartitionDownloadCommand(addr, false);
                     SelectMatchingAddressPresetAndSkip(addr, true);
                 }
                 finally
@@ -3489,7 +3609,7 @@ namespace OpenBirdsOperation
                     txtStartAddr.Text = addr.ToString("X8");
                     txtStartAddr.BackColor = SystemColors.Window;
                 }
-                SetCommandAddress(addr);
+                EnsurePartitionDownloadCommand(addr, true);
             }
             finally
             {
@@ -3509,7 +3629,7 @@ namespace OpenBirdsOperation
                     txtStartAddr.Text = addr.ToString("X8");
                     txtStartAddr.BackColor = SystemColors.Window;
                 }
-                SetCommandAddress(addr);
+                EnsurePartitionDownloadCommand(addr, false);
             }
             finally
             {
@@ -3587,7 +3707,7 @@ namespace OpenBirdsOperation
                 {
                     txtStartAddr.Text = addr.ToString("X8");
                     txtStartAddr.BackColor = SystemColors.Window;
-                    SetCommandAddress(addr);
+                    EnsurePartitionDownloadCommand(addr, false);
                     SelectMatchingAddressPresetAndSkip(addr, true);
                 }
                 finally
@@ -3611,7 +3731,7 @@ namespace OpenBirdsOperation
                     SetCommandPacketNumber((ushort)val);
                     if (lblPktHexPreview != null)
                     {
-                        lblPktHexPreview.Text = $"({(val >> 8) & 0xFF:X2} {val & 0xFF:X2})";
+                        lblPktHexPreview.Text = $"{val} [{(val >> 8) & 0xFF:X2} {val & 0xFF:X2}]";
                     }
                 }
                 finally

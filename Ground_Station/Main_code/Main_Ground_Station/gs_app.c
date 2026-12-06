@@ -671,8 +671,8 @@ static void GS_Handle_Camera_Chunk(const uint8_t *pkt, uint16_t plen)
         uart2_puts("\r\n");
     }
 
-    /* Transfer complete */
-    if (pkt_idx + 1 >= total_p || gs_cam_jpeg_eoi) {
+    /* Transfer complete (only finalize after the final packet of the burst, so multi-image streams stay intact) */
+    if (pkt_idx + 1 >= total_p) {
         uart2_puts("\r\n=======================================================\r\n");
         uart2_printf(">>> [GS CAM] DOWNLOAD COMPLETE: %u/%u pkts | %lu bytes <<<\r\n",
                      gs_cam_pkt_recv, gs_cam_total, (unsigned long)gs_cam_bytes);
