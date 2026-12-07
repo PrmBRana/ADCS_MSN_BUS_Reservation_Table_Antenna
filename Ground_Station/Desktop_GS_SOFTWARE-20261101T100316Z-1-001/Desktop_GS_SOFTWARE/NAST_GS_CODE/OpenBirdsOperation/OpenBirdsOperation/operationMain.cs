@@ -1688,6 +1688,27 @@ namespace OpenBirdsOperation
             }
         }
 
+        public void TransmitDigipeaterMessage(string message)
+        {
+            if (string.IsNullOrEmpty(message)) return;
+            byte[] msgBytes = Encoding.UTF8.GetBytes(message);
+            if (msgBytes.Length > 128)
+            {
+                Array.Resize(ref msgBytes, 128);
+            }
+
+            if (plutoSdrConnected && plutoSdrLink != null && plutoSdrLink.IsConnected)
+            {
+                plutoSdrLink.TransmitPayload(msgBytes, "DPM: " + message);
+                sessionExcelLogger.RecordLinkEvent("DPM_TX", message);
+            }
+            else if (TncPort != null && TncPort.IsOpen)
+            {
+                TncPort.WriteLine(message);
+                sessionExcelLogger.RecordLinkEvent("DPM_TX", message);
+            }
+        }
+
         public void ReceiveData(string data)
         {
             if (TncPort.IsOpen)

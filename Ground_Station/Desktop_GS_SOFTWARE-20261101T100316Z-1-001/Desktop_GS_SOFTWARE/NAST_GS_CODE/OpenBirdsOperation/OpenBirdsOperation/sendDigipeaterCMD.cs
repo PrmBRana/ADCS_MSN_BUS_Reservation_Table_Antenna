@@ -291,38 +291,39 @@ namespace OpenBirdsOperation
                 await Task.Delay(777);
             });
 
-            string source_call_sign = mTBoxDpSourceCallSign.Text;
-            string destination_call_sign = mTBoxDpDestiCallSign.Text;
-            string call_sign_path = mTBoxDpPathCallSign.Text;
-            string message = mTDpMessageBox.Text;
+            string source_call_sign = (mTBoxDpSourceCallSign.Text ?? "").Trim();
+            string destination_call_sign = (mTBoxDpDestiCallSign.Text ?? "").Trim();
+            string call_sign_path = (mTBoxDpPathCallSign.Text ?? "").Trim();
+            string message = (mTDpMessageBox.Text ?? "").Trim();
 
-            if (!string.IsNullOrEmpty(source_call_sign) && !string.IsNullOrEmpty(call_sign_path) && !string.IsNullOrEmpty(message))
+            if (string.IsNullOrEmpty(source_call_sign)) source_call_sign = "NOCALL";
+            if (string.IsNullOrEmpty(destination_call_sign)) destination_call_sign = "ALL";
+            if (string.IsNullOrEmpty(call_sign_path)) call_sign_path = "WIDE1-1";
+
+            byte[] msgBytes = Encoding.UTF8.GetBytes(message);
+            if (msgBytes.Length > 128)
             {
+                message = Encoding.UTF8.GetString(msgBytes, 0, 128);
+            }
 
-                if (string.IsNullOrEmpty(destination_call_sign))
-                {
-                    destination_call_sign = "NOCALL ";
-                }
-
-                //var send_to_radio = System.IO.Path.Combine(destination_call_sign, source_call_sign, call_sign_path, message);
-                //  var send_to_radio = source_call_sign + ">" + destination_call_sign + "," + call_sign_path + ":" + message;
-                var send_to_radio = "S2S" + destination_call_sign + ">" + source_call_sign + "," + call_sign_path + ":" + message;
+            if (!string.IsNullOrEmpty(message))
+            {
+                // Open Digipeater message payload (up to 128 bytes) for any station worldwide
+                string send_to_radio = message;
 
                 _mainForm.ChangeUplinkFrequency();
                 await Task.Delay(750);
 
-                _mainForm.ReceiveData(send_to_radio);
-
+                _mainForm.TransmitDigipeaterMessage(send_to_radio);
 
                 await Task.Delay(750);
-                _mainForm.ChangeDownlinkFrequency(); 
+                _mainForm.ChangeDownlinkFrequency();
 
                 DateTime dt = DateTime.Now;
                 string time = dt.ToString("yyyy/MM/dd HH:mm:ss");
 
                 this.rTBox_digipeater_raw_data.Focus();
-                this.rTBox_digipeater_raw_data.AppendText("#(" + time + ")" + " DP-CMD:\n" + source_call_sign + ">" + destination_call_sign + "," + call_sign_path + ":" + message + "\n\n");
-
+                this.rTBox_digipeater_raw_data.AppendText($"#({time}) DP-TX [{Encoding.UTF8.GetByteCount(message)}/128 B] {source_call_sign}>{destination_call_sign},{call_sign_path}: {message}\n\n");
             }
             else
             {
@@ -505,6 +506,47 @@ namespace OpenBirdsOperation
         private void sendDialogDigipeaterCMD_Load_1(object sender, EventArgs e)
         {
             mTBoxDpSourceCallSign.Text = Properties.Settings.Default.callsign;
+            if (mTDpMessageBox != null)
+            {
+                mTDpMessageBox.MaxLength = 128;
+                mTDpMessageBox.Mask = "";
+            }
+            if (label1 != null)
+            {
+                label1.Text = "Message (max 128B)";
+            }
+
+            if (this.Controls["btnDpmOn"] == null)
+            {
+                var btnOn = new Button
+                {
+                    Name = "btnDpmOn",
+                    Text = "DPM ON",
+                    Location = new Point(392, 92),
+                    Size = new Size(46, 24),
+                    BackColor = Color.LightGreen
+                };
+                btnOn.Click += (s, ev) =>
+                {
+                    _mainForm.CommandString = "53 02 DF AB D1 00 00 00 00 00 00 00 00";
+                    _mainForm.Transmit(s, ev);
+                };
+                var btnOff = new Button
+                {
+                    Name = "btnDpmOff",
+                    Text = "DPM OFF",
+                    Location = new Point(440, 92),
+                    Size = new Size(46, 24),
+                    BackColor = Color.MistyRose
+                };
+                btnOff.Click += (s, ev) =>
+                {
+                    _mainForm.CommandString = "53 02 FD BA D0 00 00 00 00 00 00 00 00";
+                    _mainForm.Transmit(s, ev);
+                };
+                this.Controls.Add(btnOn);
+                this.Controls.Add(btnOff);
+            }
         }
     }
 }

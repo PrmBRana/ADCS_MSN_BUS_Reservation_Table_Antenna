@@ -5221,6 +5221,34 @@ static void process_ground_commands(void)
             pthread_mutex_unlock(&g_beacon_mutex);
             ipcc_m4_send(IPCC_CH_COMMAND); /* Signal M0+ task complete */
           }
+        else if (rx_cmd.cmd[1] == 0x02U &&
+                 rx_cmd.cmd[2] == 0xD1U &&
+                 rx_cmd.cmd[3] == 0x61U)
+          {
+            bool dpm_ok = false;
+            if (SHARED_DPM_MSG->magic == DPM_MSG_MAGIC &&
+                SHARED_DPM_MSG->len > 0U &&
+                SHARED_DPM_MSG->len <= DPM_MSG_MAX_LEN)
+              {
+                uint8_t dpm_buf[DPM_MSG_MAX_LEN];
+                uint16_t dlen = SHARED_DPM_MSG->len;
+                for (uint16_t di = 0; di < dlen; di++)
+                  {
+                    dpm_buf[di] = SHARED_DPM_MSG->data[di];
+                  }
+                if (storage_rb_push(STORAGE_PART_DPM,
+                                    STORAGE_FLAG_APPEND | STORAGE_FLAG_FINAL,
+                                    dpm_buf, dlen) == 0)
+                  {
+                    storage_rb_flush();
+                    dpm_ok = true;
+                  }
+                printf("[OBC_MAIN] [DIGIPEATER] Stored %u B in /dev/dpm (%s)\n",
+                       (unsigned)dlen, dpm_ok ? "OK" : "FAIL");
+              }
+            SHARED_FLASH_REQ->seq = dpm_ok ? 1 : 0;
+            ipcc_m4_send(IPCC_CH_COMMAND);
+          }
         else if (rx_cmd.cmd[1] == CMD_TYPE_EPDM &&
                  ((rx_cmd.cmd[2] == 0xCC && rx_cmd.cmd[3] == 0x5E && rx_cmd.cmd[4] == 0xBD) ||
                   (rx_cmd.cmd[2] == 0xEC && rx_cmd.cmd[3] == 0xCF && rx_cmd.cmd[4] == 0xCF)))

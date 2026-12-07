@@ -247,6 +247,22 @@ struct flash_req_s
 #define SHARED_FLASH_REQ \
   ((volatile struct flash_req_s *)IPC_FLASH_REQ_BASE)
 
+/* M0+ -> M4: Digipeater message buffer (up to 128 bytes) */
+#define IPC_DPM_MSG_BASE      0x20008200UL
+#define DPM_MSG_MAGIC         0x44504D31UL  /* "DPM1" */
+#define DPM_MSG_MAX_LEN       128U
+
+struct dpm_msg_ipc_s
+{
+  uint32_t magic;
+  uint16_t len;
+  uint16_t seq;
+  uint8_t  data[DPM_MSG_MAX_LEN];
+};
+
+#define SHARED_DPM_MSG \
+  ((volatile struct dpm_msg_ipc_s *)IPC_DPM_MSG_BASE)
+
 /* M4 -> M0+: ring of flash data chunks */
 #define IPC_FLASH_DATA_BASE   0x20008840UL
 #define FLASH_DATA_MAGIC      0x46445442UL  /* "FDTB" */

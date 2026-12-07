@@ -2193,6 +2193,50 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
     ttk.Button(fm_row, text="Erase FM2 (ADCS)",
                command=lambda: _send_fm_erase(True)).pack(side=tk.LEFT, padx=3)
 
+    # --- Digipeater Mode & 128-Byte Message Box ---
+    dpm_box = ttk.LabelFrame(
+        cmd_right, text=" 📡 Digipeater Mode (Max 128B Message -> M4 Flash & Relay) ")
+    dpm_box.pack(fill=tk.X, padx=6, pady=6)
+
+    dpm_top = tk.Frame(dpm_box, bg="#FFFFFF")
+    dpm_top.pack(fill=tk.X, padx=8, pady=(6, 2))
+    ttk.Button(
+        dpm_top, text="Digipeater ON (53 02 DF AB D1)",
+        command=lambda: send_hex_bytes(bytes([0x53, 0x02, 0xDF, 0xAB, 0xD1, 0, 0, 0, 0, 0, 0, 0, 0]))
+    ).pack(side=tk.LEFT, padx=(0, 6))
+    ttk.Button(
+        dpm_top, text="Digipeater OFF (53 02 FD BA D0)",
+        command=lambda: send_hex_bytes(bytes([0x53, 0x02, 0xFD, 0xBA, 0xD0, 0, 0, 0, 0, 0, 0, 0, 0]))
+    ).pack(side=tk.LEFT)
+
+    dpm_msg_var = tk.StringVar(value="")
+    dpm_cnt_var = tk.StringVar(value="0 / 128 B")
+    dpm_row2 = tk.Frame(dpm_box, bg="#FFFFFF")
+    dpm_row2.pack(fill=tk.X, padx=8, pady=4)
+    dpm_entry = ttk.Entry(dpm_row2, textvariable=dpm_msg_var, font=("Monospace", 10))
+    dpm_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+    tk.Label(dpm_row2, textvariable=dpm_cnt_var, bg="#FFFFFF", fg=TEXT_MUTED,
+             font=("Segoe UI", 8, "bold")).pack(side=tk.RIGHT)
+
+    def _on_dpm_msg_edit(*_args):
+        raw_b = dpm_msg_var.get().encode("utf-8", errors="ignore")
+        if len(raw_b) > 128:
+            dpm_msg_var.set(raw_b[:128].decode("utf-8", errors="ignore"))
+            raw_b = dpm_msg_var.get().encode("utf-8", errors="ignore")
+        dpm_cnt_var.set(f"{len(raw_b)} / 128 B")
+
+    dpm_msg_var.trace_add("write", _on_dpm_msg_edit)
+
+    def on_send_dpm_msg():
+        msg = dpm_msg_var.get().strip()
+        if not msg:
+            return
+        send_text(msg[:128])
+        set_ack_state("await", "Digipeater Message", f"Sent {len(msg.encode('utf-8'))} B")
+
+    ttk.Button(dpm_box, text="📨 Transmit Digipeater Message (<=128B)",
+               command=on_send_dpm_msg, style="Action.TButton").pack(fill=tk.X, padx=8, pady=(2, 6))
+
     custom_box = ttk.LabelFrame(cmd_right, text=" Custom Telecommand / Raw HEX Uplink ")
     custom_box.pack(fill=tk.X, padx=6, pady=6)
 

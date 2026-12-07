@@ -31,6 +31,7 @@
 #include <termios.h>
 #include <poll.h>
 #include <time.h>
+#include <math.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 
@@ -53,7 +54,26 @@ extern struct spi_dev_s *stm32_spibus_initialize(int bus);
 
 #define MSN_GPIO_PORTA         (0u << 4)
 #define MSN_GPIO_PORTB         (1u << 4)
+#define MSN_GPIO_PORTC         (2u << 4)
+#define MSN_GPIO_PORTD         (3u << 4)
 #define MSN_GPIO_PORTE         (4u << 4)
+#define MSN_GPIO_ALT           (2u << 18)
+#define MSN_GPIO_AF2           (2u << 14)
+
+/* MTQ 5V Enable (PB3), MTQ1 PWM (PC8=TIM3_CH3, PC9=TIM3_CH4), MTQ2 (PD10, PD11) */
+#define GPIO_MTQ_EN_5V         (MSN_GPIO_OUTPUT | MSN_GPIO_PUSHPULL | \
+                                MSN_GPIO_SPEED_2MHz | MSN_GPIO_OUTPUT_CLEAR | \
+                                MSN_GPIO_PORTB | 3u)
+#define GPIO_MTQ1_PC8_PWM      (MSN_GPIO_ALT | MSN_GPIO_AF2 | MSN_GPIO_PUSHPULL | \
+                                MSN_GPIO_SPEED_50MHz | MSN_GPIO_PORTC | 8u)
+#define GPIO_MTQ1_PC9_PWM      (MSN_GPIO_ALT | MSN_GPIO_AF2 | MSN_GPIO_PUSHPULL | \
+                                MSN_GPIO_SPEED_50MHz | MSN_GPIO_PORTC | 9u)
+#define GPIO_MTQ2_PD10         (MSN_GPIO_OUTPUT | MSN_GPIO_PUSHPULL | \
+                                MSN_GPIO_SPEED_50MHz | MSN_GPIO_OUTPUT_CLEAR | \
+                                MSN_GPIO_PORTD | 10u)
+#define GPIO_MTQ2_PD11         (MSN_GPIO_OUTPUT | MSN_GPIO_PUSHPULL | \
+                                MSN_GPIO_SPEED_50MHz | MSN_GPIO_OUTPUT_CLEAR | \
+                                MSN_GPIO_PORTD | 11u)
 
 #define GPIO_EN_CAM            (MSN_GPIO_OUTPUT | MSN_GPIO_PUSHPULL | \
                                 MSN_GPIO_SPEED_2MHz | MSN_GPIO_OUTPUT_CLEAR | \
@@ -182,14 +202,16 @@ static void msn_backup_close(void)
     }
 }
 
+static uint32_t get_tick_ms(void);
+static int      uart_write_all(int fd, const uint8_t *buf, uint16_t len, uint32_t timeout_ms);
+static void     Debug_Printf(const char *format, ...);
+
 static bool msn_backup_open(const struct msn_flash_part_s *part, bool append)
 {
   if (part == NULL)
     {
       return false;
     }
-  stm32_configgpio(GPIO_FLASH_MUX_PD1);
-  stm32_gpiowrite(GPIO_FLASH_MUX_PD1, true);
   msn_backup_close();
   mkdir("/mnt", 0777);
   mkdir(part->mnt_path, 0777);
@@ -1072,6 +1094,169 @@ static void ADCS_ReadSample(int16_t *gx100, int16_t *gy100, int16_t *gz100,
   *mz100 = (int16_t)((sz * 10000L) / 16384L);
 }
 
+/* ================================================================== */
+/*  B-dot & EKF + MTQ PWM (PB3 5V EN, PC8/PC9 TIM3, PD10/PD11)        */
+/* ================================================================== */
+
+#define STM32_RCC_APB1ENR   (*(volatile uint32_t *)0x40023840u)
+#define STM32_TIM3_CR1      (*(volatile uint32_t *)0x40000400u)
+#define STM32_TIM3_CCMR2    (*(volatile uint32_t *)0x4000041Cu)
+#define STM32_TIM3_CCER     (*(volatile uint32_t *)0x40000420u)
+#define STM32_TIM3_PSC      (*(volatile uint32_t *)0x40000428u)
+#define STM32_TIM3_ARR      (*(volatile uint32_t *)0x4000042Cu)
+#define STM32_TIM3_CCR3     (*(volatile uint32_t *)0x4000043Cu)
+#define STM32_TIM3_CCR4     (*(volatile uint32_t *)0x40000440u)
+
+#define BDOT_KP             500.0f
+#define BDOT_MAX_MOMENT     0.2f
+#define BDOT_MAX_DUTY       100.0f
+#define BDOT_ERR_THRESH     0.05f
+
+struct adcs_ekf_s
+{
+  float phi_r;
+  float theta_r;
+  float P[2][2];
+  float Q[2];
+  float R[3];
+};
+
+static struct adcs_ekf_s g_adcs_ekf;
+static uint8_t g_mtq1_duty = 0u;
+static uint8_t g_mtq2_duty = 0u;
+static bool    g_mtq_active = false;
+static uint8_t g_sunsensor[5];
+
+static void ADCS_MTQ_Init(void)
+{
+  stm32_configgpio(GPIO_MTQ_EN_5V);
+  stm32_gpiowrite(GPIO_MTQ_EN_5V, false);
+  stm32_configgpio(GPIO_MTQ1_PC8_PWM);
+  stm32_configgpio(GPIO_MTQ1_PC9_PWM);
+  stm32_configgpio(GPIO_MTQ2_PD10);
+  stm32_configgpio(GPIO_MTQ2_PD11);
+  stm32_gpiowrite(GPIO_MTQ2_PD10, false);
+  stm32_gpiowrite(GPIO_MTQ2_PD11, false);
+
+  /* Enable TIM3 clock (APB1ENR bit 1) and configure CH3(PC8)/CH4(PC9) PWM */
+  STM32_RCC_APB1ENR |= (1u << 1);
+  STM32_TIM3_CR1   = 0u;
+  STM32_TIM3_PSC   = 599u;    /* ~100 kHz tick */
+  STM32_TIM3_ARR   = 999u;    /* 100 Hz PWM (0..1000) */
+  STM32_TIM3_CCMR2 = (6u << 4) | (1u << 3) | (6u << 12) | (1u << 11); /* PWM1 + preload */
+  STM32_TIM3_CCR3  = 0u;
+  STM32_TIM3_CCR4  = 0u;
+  STM32_TIM3_CCER  = (1u << 8) | (1u << 12); /* CC3E + CC4E */
+  STM32_TIM3_CR1   = (1u << 7) | (1u << 0);  /* ARPE + CEN */
+}
+
+static void ADCS_MTQ_Set(bool enable, uint8_t dy_pct, uint8_t dz_pct, float wy, float wz)
+{
+  g_mtq_active = enable;
+  if (!enable)
+    {
+      g_mtq1_duty = 0u;
+      g_mtq2_duty = 0u;
+      STM32_TIM3_CCR3 = 0u;
+      STM32_TIM3_CCR4 = 0u;
+      stm32_gpiowrite(GPIO_MTQ2_PD10, false);
+      stm32_gpiowrite(GPIO_MTQ2_PD11, false);
+      stm32_gpiowrite(GPIO_MTQ_EN_5V, false);
+      return;
+    }
+
+  stm32_gpiowrite(GPIO_MTQ_EN_5V, true);
+  if (dy_pct > 100u) dy_pct = 100u;
+  if (dz_pct > 100u) dz_pct = 100u;
+  g_mtq1_duty = dy_pct;
+  g_mtq2_duty = dz_pct;
+
+  uint32_t ccr_y = (uint32_t)dy_pct * 10u;
+  if (wy >= 0.0f)
+    {
+      STM32_TIM3_CCR3 = ccr_y;
+      STM32_TIM3_CCR4 = 0u;
+    }
+  else
+    {
+      STM32_TIM3_CCR3 = 0u;
+      STM32_TIM3_CCR4 = ccr_y;
+    }
+
+  /* MTQ2 on PD10 / PD11 */
+  if (dz_pct > 0u)
+    {
+      stm32_gpiowrite(GPIO_MTQ2_PD10, wz >= 0.0f);
+      stm32_gpiowrite(GPIO_MTQ2_PD11, wz < 0.0f);
+    }
+  else
+    {
+      stm32_gpiowrite(GPIO_MTQ2_PD10, false);
+      stm32_gpiowrite(GPIO_MTQ2_PD11, false);
+    }
+}
+
+static void ADCS_EKF_Init(struct adcs_ekf_s *ekf)
+{
+  memset(ekf, 0, sizeof(*ekf));
+  ekf->P[0][0] = 0.1f;
+  ekf->P[1][1] = 0.1f;
+  ekf->Q[0]    = 0.001f;
+  ekf->Q[1]    = 0.001f;
+  ekf->R[0]    = 0.01f;
+  ekf->R[1]    = 0.01f;
+  ekf->R[2]    = 0.01f;
+}
+
+static void ADCS_EKF_Predict_Bdot(int16_t gx100, int16_t gy100, int16_t gz100,
+                                  int16_t mx100, int16_t my100, int16_t mz100)
+{
+  const float dt = 1.0f;
+  float wx = ((float)gx100 / 100.0f) * 0.01745329f;
+  float wy = ((float)gy100 / 100.0f) * 0.01745329f;
+  float wz = ((float)gz100 / 100.0f) * 0.01745329f;
+
+  float sp = sinf(g_adcs_ekf.phi_r);
+  float cp = cosf(g_adcs_ekf.phi_r);
+  float tt = tanf(g_adcs_ekf.theta_r);
+  g_adcs_ekf.phi_r   += dt * (wx + tt * (wy * sp + wz * cp));
+  g_adcs_ekf.theta_r += dt * (wy * cp - wz * sp);
+
+  float bx = (float)mz100 / 100.0f;
+  float by = (float)my100 / 100.0f;
+  float bz = -(float)mx100 / 100.0f;
+
+  float dBy_dt = wz * bx - wx * bz;
+  float dBz_dt = wx * by - wy * bx;
+  float mom_y  = -BDOT_KP * dBy_dt;
+  float mom_z  = -BDOT_KP * dBz_dt;
+
+  float dy = fabsf(mom_y / BDOT_MAX_MOMENT) * BDOT_MAX_DUTY;
+  float dz = fabsf(mom_z / BDOT_MAX_MOMENT) * BDOT_MAX_DUTY;
+  if (dy > BDOT_MAX_DUTY) dy = BDOT_MAX_DUTY;
+  if (dz > BDOT_MAX_DUTY) dz = BDOT_MAX_DUTY;
+
+  bool active = (fabsf(wx) > BDOT_ERR_THRESH ||
+                 fabsf(wy) > BDOT_ERR_THRESH ||
+                 fabsf(wz) > BDOT_ERR_THRESH ||
+                 fabsf(g_adcs_ekf.phi_r) > BDOT_ERR_THRESH ||
+                 fabsf(g_adcs_ekf.theta_r) > BDOT_ERR_THRESH);
+  ADCS_MTQ_Set(active, (uint8_t)dy, (uint8_t)dz, wy, wz);
+}
+
+static void ADCS_ReadSunSensor(void)
+{
+  memset(g_sunsensor, 0, sizeof(g_sunsensor));
+  if (g_fd_usart2 >= 0)
+    {
+      struct pollfd pfd = { .fd = g_fd_usart2, .events = POLLIN };
+      if (poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLIN))
+        {
+          read(g_fd_usart2, g_sunsensor, sizeof(g_sunsensor));
+        }
+    }
+}
+
 static void ADCS_StartMission(void)
 {
   if (adcs_msn_active || epdm_active || cam_active || cam_draining)
@@ -1081,6 +1266,9 @@ static void ADCS_StartMission(void)
     }
 
   ADCS_SPI_Init();
+  ADCS_MTQ_Init();
+  ADCS_EKF_Init(&g_adcs_ekf);
+  stm32_gpiowrite(GPIO_MTQ_EN_5V, true); /* First enable PB3 5V MTQ */
 
   uint8_t gyro_id = ADCS_Gyro_ReadReg(0x75u);
   ADCS_Gyro_WriteReg(0x6Bu, 0x01u);
@@ -1090,7 +1278,7 @@ static void ADCS_StartMission(void)
   ADCS_Mag_WriteReg(0x09u, 0x08u);
   usleep(5000u);
 
-  Debug_Printf("[ADCS] Mission started (1 min @ 1 Hz) | Gyro SPI4(PE4) WHO_AM_I=0x%02X | Mag SPI1(PA4) ID=0x%02X\r\n",
+  Debug_Printf("[ADCS] Mission started (1 min @ 1 Hz, PB3 5V MTQ=ON) | Gyro=0x%02X | Mag=0x%02X\r\n",
                gyro_id, mag_id);
 
   static const uint8_t adcs_hdr[4] = { 'A', 'D', 'C', 'S' };
@@ -1121,8 +1309,10 @@ static void ADCS_Service(void)
 
   int16_t gx, gy, gz, gt, mx, my, mz;
   ADCS_ReadSample(&gx, &gy, &gz, &gt, &mx, &my, &mz);
+  ADCS_ReadSunSensor();
+  ADCS_EKF_Predict_Bdot(gx, gy, gz, mx, my, mz);
 
-  uint8_t pkt[16];
+  uint8_t pkt[24];
   pkt[0]  = (uint8_t)(adcs_sample_count >> 8);
   pkt[1]  = (uint8_t)(adcs_sample_count & 0xFFu);
   pkt[2]  = (uint8_t)((uint16_t)gx >> 8); pkt[3]  = (uint8_t)(gx & 0xFF);
@@ -1132,6 +1322,10 @@ static void ADCS_Service(void)
   pkt[10] = (uint8_t)((uint16_t)mx >> 8); pkt[11] = (uint8_t)(mx & 0xFF);
   pkt[12] = (uint8_t)((uint16_t)my >> 8); pkt[13] = (uint8_t)(my & 0xFF);
   pkt[14] = (uint8_t)((uint16_t)mz >> 8); pkt[15] = (uint8_t)(mz & 0xFF);
+  memcpy(&pkt[16], g_sunsensor, 5u);
+  pkt[21] = g_mtq1_duty;
+  pkt[22] = g_mtq2_duty;
+  pkt[23] = g_mtq_active ? 1u : 0u;
 
   if (uart_write_all(g_fd_uart7, pkt, sizeof(pkt), CAM_UART_TIMEOUT) == 0)
     {
@@ -1139,19 +1333,22 @@ static void ADCS_Service(void)
     }
   msn_backup_write(pkt, sizeof(pkt));
 
-  Debug_Printf("[ADCS] Sample #%u/%u | G(x100)=%d,%d,%d T=%d | M(x100)=%d,%d,%d -> sent to OBC\r\n",
+  Debug_Printf("[ADCS] #%u/%u G=%d,%d,%d M=%d,%d,%d Sun=%02X%02X%02X%02X%02X MTQ=%u%%/%u%%\r\n",
                (unsigned)adcs_sample_count, (unsigned)ADCS_DURATION_SAMPLES,
-               (int)gx, (int)gy, (int)gz, (int)gt, (int)mx, (int)my, (int)mz);
+               (int)gx, (int)gy, (int)gz, (int)mx, (int)my, (int)mz,
+               g_sunsensor[0], g_sunsensor[1], g_sunsensor[2], g_sunsensor[3], g_sunsensor[4],
+               (unsigned)g_mtq1_duty, (unsigned)g_mtq2_duty);
 
   if (adcs_sample_count >= ADCS_DURATION_SAMPLES)
     {
       static const uint8_t adcs_ftr[2] = { 0xFFu, 0xD9u };
+      ADCS_MTQ_Set(false, 0u, 0u, 0.0f, 0.0f);
       uart_write_all(g_fd_uart7, adcs_ftr, 2u, CAM_UART_TIMEOUT);
       msn_backup_write(adcs_ftr, 2u);
       msn_backup_close();
       adcs_sent_bytes += 2u;
       adcs_msn_active = 0;
-      Debug_Printf("[ADCS] 1-min mission complete (%u samples, %lu B sent + FF D9)\r\n",
+      Debug_Printf("[ADCS] 1-min mission complete (%u samples, %lu B + FF D9, MTQ OFF)\r\n",
                    (unsigned)adcs_sample_count, (unsigned long)adcs_sent_bytes);
       adcs_state = ADCS_STATE_WAIT_HANDSHAKE;
       handshake_match_idx = 0;

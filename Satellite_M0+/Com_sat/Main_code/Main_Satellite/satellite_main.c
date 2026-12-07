@@ -143,7 +143,10 @@ static inline __attribute__((unused)) bool Sat_Callsign_Char_OK(uint8_t shifted)
 typedef struct {
     bool flash, erase, real_cam, cam_on, cam_download, ping, adcs, epdm, hk;
     uint8_t ant_cmd; /* 1=DE EF AA (deploy), 2=DE EF AB (reset flag=0), 3=DE EF AC (set flag=1) */
+    uint8_t dpm_cmd; /* 1=DF AB D1 (enable), 2=FD BA D0 (disable), 3=D1 61 (relay) */
 } SatTcClass_t;
+
+static bool g_digipeater_mode = false;
 
 static void Sat_Classify_Telecommand(const uint8_t *p, uint16_t plen, SatTcClass_t *c)
 {
@@ -182,11 +185,16 @@ static void Sat_Classify_Telecommand(const uint8_t *p, uint16_t plen, SatTcClass
         else if (op2 == 0xAB) c->ant_cmd = 2;
         else if (op2 == 0xAC) c->ant_cmd = 3;
     }
+    if (mcu_id == 0x02U) {
+        if (op0 == 0xDFU && op1 == 0xABU && op2 == 0xD1U) c->dpm_cmd = 1;
+        else if (op0 == 0xFDU && op1 == 0xBAU && op2 == 0xD0U) c->dpm_cmd = 2;
+        else if (op0 == 0xD1U && op1 == 0x61U) c->dpm_cmd = 3;
+    }
 }
 
 static bool Sat_Tc_Is_Known(const SatTcClass_t *c)
 {
-    return c->flash || c->erase || c->real_cam || c->cam_on || c->cam_download || c->ping || c->hk || c->adcs || c->epdm || (c->ant_cmd != 0);
+    return c->flash || c->erase || c->real_cam || c->cam_on || c->cam_download || c->ping || c->hk || c->adcs || c->epdm || (c->ant_cmd != 0) || (c->dpm_cmd != 0);
 }
 
 static bool Sat_Tc_Is_Valid(const SatTcClass_t *c, const uint8_t *p, uint16_t plen)
@@ -911,7 +919,23 @@ int main(void) {
                     bool is_burst_req   = (cmd_norm_len == 1 && (cmd_norm[0] == CMD_REQUEST_BURST || cmd_norm[0] == 0x01));
 
                     if (!is_telecommand && !is_burst_req) {
-                        uart1_printf(" *** COMMAND RECEIVED: NO (payload of %u B is not a valid telecommand format; only 0x53 commands allowed) ***\r\n", plen);
+                        if (g_digipeater_mode && plen > 0) {
+                            uint16_t dlen = (plen > DPM_MSG_MAX_LEN) ? DPM_MSG_MAX_LEN : plen;
+                            memcpy((void *)SHARED_DPM_MSG->data, pl, dlen);
+                            SHARED_DPM_MSG->len   = dlen;
+                            SHARED_DPM_MSG->magic = DPM_MSG_MAGIC;
+                            SHARED_DPM_MSG->seq++;
+                            s_pending_cmd[0] = 0x53; s_pending_cmd[1] = 0x02;
+                            s_pending_cmd[2] = 0xD1; s_pending_cmd[3] = 0x61;
+                            memset(&s_pending_cmd[4], 0, 9);
+                            s_pending_cmd_len = 13;
+                            s_cmd_service_active = true;
+                            s_last_cmd_time_ms = HAL_GetTick();
+                            SUBGRF_SetStandby(STDBY_XOSC);
+                            app_state = STATE_DOWNLINK;
+                            break;
+                        }
+                        uart1_printf(" *** INVALID TC (%u B) ***\r\n", plen);
                         SUBGRF_SetStandby(STDBY_XOSC);
                         RadioApp_StartRx();
                         break;
@@ -1108,8 +1132,9 @@ int main(void) {
                     bool is_epdm_cmd         = tcc.epdm;
                     bool is_hk_cmd           = tcc.hk;
                     uint8_t ant_cmd          = tcc.ant_cmd;
+                    uint8_t dpm_cmd          = tcc.dpm_cmd;
 
-                    if (!is_flash_cmd && !is_erase_cmd && !is_cam_on_cmd && !is_cam_download_cmd && !is_ping_cmd && !is_hk_cmd && !is_adcs_cmd && !is_epdm_cmd && ant_cmd == 0) {
+                    if (!is_flash_cmd && !is_erase_cmd && !is_cam_on_cmd && !is_cam_download_cmd && !is_ping_cmd && !is_hk_cmd && !is_adcs_cmd && !is_epdm_cmd && ant_cmd == 0 && dpm_cmd == 0) {
                         uart1_printf("[M0+] COMMAND CHECK: UNRECOGNIZED / INVALID OPCODE (0x%02X 0x%02X 0x%02X) -> SENDING NACK\r\n",
                                      op0, op1, op2);
                         /* CW stays paused during NACK transmission */
@@ -1251,6 +1276,30 @@ int main(void) {
                                 }
                                 m4_ack_already_handled = true;
                             }
+                        } else if (dpm_cmd == 1 || dpm_cmd == 2) {
+                            g_digipeater_mode = (dpm_cmd == 1);
+                            Satellite_Send_Ack_Accepted(SAT_MISSION_DIGIPEATER);
+                            Satellite_Send_Ack_Completed(SAT_MISSION_DIGIPEATER);
+                            m4_ack_already_handled = true;
+                        } else if (dpm_cmd == 3) {
+                            SHARED_FLASH_REQ->seq = 0;
+                            Sat_Forward_Command_To_M4(payload_ptr, payload_len);
+                            uint32_t wait_start = HAL_GetTick();
+                            while ((HAL_GetTick() - wait_start) < 3000UL) {
+                                if (ipcc_m0_received(IPCC_CH_COMMAND)) {
+                                    ipcc_m0_clear(IPCC_CH_COMMAND);
+                                    break;
+                                }
+                                CPU2_Delay_Ms(20);
+                            }
+                            if (SHARED_DPM_MSG->magic == DPM_MSG_MAGIC && SHARED_DPM_MSG->len > 0U) {
+                                char dpm_tx[DPM_MSG_MAX_LEN + 1U];
+                                uint16_t dlen = (SHARED_DPM_MSG->len > DPM_MSG_MAX_LEN) ? DPM_MSG_MAX_LEN : SHARED_DPM_MSG->len;
+                                memcpy(dpm_tx, (const void *)SHARED_DPM_MSG->data, dlen);
+                                dpm_tx[dlen] = '\0';
+                                Satellite_Send_AX25_String(dpm_tx);
+                            }
+                            m4_ack_already_handled = true;
                         } else if (is_adcs_cmd || is_epdm_cmd) {
                             uint8_t mid = is_adcs_cmd ? SAT_MISSION_ADCS : SAT_MISSION_EPDM;
                             const char *cname = is_adcs_cmd ? "ADCS RUN" : "EPDM RUN (3.3V ONLY, 1 MIN)";
