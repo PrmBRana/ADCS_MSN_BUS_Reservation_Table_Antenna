@@ -169,6 +169,7 @@ FAR struct spi_dev_s *stm32wl5_spibus_initialize(int bus);
 #define ANT_DEPLOY_WAIT_SEC         1800UL      /* 30 minutes after boot */
 #define ANT_BURNER_DURATION_SEC     10UL        /* 10 seconds burn wire + EN_UNREG ON */
 #define ANT_UNREG_SETTLE_US         200000U     /* 200 ms settle after EN_UNREG HIGH */
+#define ANT_DEPLOY_MAX_ATTEMPTS     3UL         /* Deploy 3 times (once per 24h) before setting ANT_FLAG=1 */
 /* 32 bytes (4 x 64-bit double-words for STM32WL55 internal flash) */
 struct sat_lifetime_flags_s
 {
@@ -178,7 +179,7 @@ struct sat_lifetime_flags_s
   uint32_t boot_count;       /* Total boot cycles */
   uint32_t global_reset_cnt; /* Total 24h PA11 global resets triggered */
   uint32_t status_flags;     /* Bitmask of SAT_STATUS_* */
-  uint32_t reserved;         /* Reserved */
+  uint32_t ant_deploy_count; /* Antenna deployment burn count (0..3) */
   uint32_t crc32;            /* CRC-32 over first 28 bytes */
 };
 
@@ -1903,9 +1904,9 @@ static void lpuart1_pc0_pc1_hw_setup(void)
  *       CAM partition (/mnt/camera/capture_01.raw).
  ****************************************************************************/
 
-static size_t camera_capture_via_lpuart1(bool is_dummy)
+static size_t camera_capture_via_lpuart1(void)
 {
-  const int max_photos = 2; /* Both real and dummy ADCS modes send 2 JPEG images (FFD8..FFD9 x2) */
+  const int max_photos = 2; /* Capture 2 JPEG images (RGB + NIR, FFD8..FFD9 x2) */
   g_camera_capture_active = true;
   g_cam_rb_drops = 0;
   rb_init();
@@ -1924,8 +1925,7 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
     }
 
   /* 1. First enable PA0 (5V DC/DC) & PA12 (3.3V DC/DC), then trigger PC13 (MSN Board EN) */
-  printf("\n[OBC] Power ON: PA0(5V), PA12(3V3), PC13(MSN) (%s)\n",
-         is_dummy ? "Dummy" : "Real");
+  printf("\n[OBC] Power ON: PA0(5V), PA12(3V3), PC13(MSN) (Camera)\n");
   obc_msn_power(true);
 
   int fd = open(CAM_UART_DEV, O_RDWR | O_NOCTTY);
@@ -2037,19 +2037,10 @@ static size_t camera_capture_via_lpuart1(bool is_dummy)
       usleep(50000);
       tcflush(fd, TCIOFLUSH);
 
-      /* 3. Send "CAM" (for Dummy Camera) or 0xCA (for Real Camera) over LPUART1 and enter receiving mode */
-      if (is_dummy)
-        {
-          const char cam_cmd[3] = { 'C', 'A', 'M' };
-          write(fd, cam_cmd, 3);
-          printf("[OBC] Triggered 'CAM' (Dummy) -> waiting for images...\n");
-        }
-      else
-        {
-          const uint8_t trigger_byte = 0xCA;
-          write(fd, &trigger_byte, 1);
-          printf("[OBC] Triggered 0xCA (Real Camera) -> waiting for images...\n");
-        }
+      /* 3. Send 0xCA (Real Camera) over LPUART1 and enter receiving mode */
+      const uint8_t trigger_byte = 0xCA;
+      write(fd, &trigger_byte, 1);
+      printf("[OBC] Triggered 0xCA (Camera) -> waiting for images...\n");
 
       size_t photo1_len = 0;
       size_t photo2_len = 0;
@@ -2994,12 +2985,26 @@ static void obc_ant_run_burn_and_set_flag(void)
   printf("[T+%02lu:%02lu] [DEPLOY] Step 4: PA8 (EN_UNREG)     -> OFF\n",
          (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
 
-  /* Store flag = 1 in BOTH Internal WL55 Flash & External Micron Flash */
-  printf("[T+%02lu:%02lu] [DEPLOY] Step 5: Saving ANT_FLAG=1 to BOTH flashes...\n",
-         (unsigned long)(up / 60UL), (unsigned long)(up % 60UL));
+  /* Increment deployment count; set ANT_FLAG=1 ONLY after 3 deployments (every 24h) */
+  g_sat_flags.ant_deploy_count++;
+  if (g_sat_flags.ant_deploy_count >= ANT_DEPLOY_MAX_ATTEMPTS)
+    {
+      g_sat_flags.status_flags |= SAT_STATUS_ANT_DEPLOYED;
+      printf("[T+%02lu:%02lu] [DEPLOY] Step 5: Deploy count=%lu/%lu -> Saving ANT_FLAG=1 to BOTH flashes...\n",
+             (unsigned long)(up / 60UL), (unsigned long)(up % 60UL),
+             (unsigned long)g_sat_flags.ant_deploy_count,
+             (unsigned long)ANT_DEPLOY_MAX_ATTEMPTS);
+    }
+  else
+    {
+      g_sat_flags.status_flags &= ~SAT_STATUS_ANT_DEPLOYED;
+      printf("[T+%02lu:%02lu] [DEPLOY] Step 5: Deploy count=%lu/%lu -> Keeping ANT_FLAG=0 until 3rd 24h attempt\n",
+             (unsigned long)(up / 60UL), (unsigned long)(up % 60UL),
+             (unsigned long)g_sat_flags.ant_deploy_count,
+             (unsigned long)ANT_DEPLOY_MAX_ATTEMPTS);
+    }
   fflush(stdout);
 
-  g_sat_flags.status_flags |= SAT_STATUS_ANT_DEPLOYED;
   sat_lifetime_flags_save_both();
   printf("=======================================================\n");
   fflush(stdout);
@@ -3011,10 +3016,12 @@ static void obc_ant_set_flag_both(bool deployed)
   if (deployed)
     {
       g_sat_flags.status_flags |= SAT_STATUS_ANT_DEPLOYED;
+      g_sat_flags.ant_deploy_count = ANT_DEPLOY_MAX_ATTEMPTS;
     }
   else
     {
       g_sat_flags.status_flags &= ~SAT_STATUS_ANT_DEPLOYED;
+      g_sat_flags.ant_deploy_count = 0;
     }
 
   sat_lifetime_flags_save_both();
@@ -3083,6 +3090,18 @@ void obc_ant_deploy_boot_check(void)
     {
       g_sat_flags.status_flags |= SAT_STATUS_ANT_DEPLOYED;
     }
+  if (int_valid && ext_valid)
+    {
+      uint32_t max_cnt = (int_rec.ant_deploy_count > ext_rec.ant_deploy_count)
+                       ? int_rec.ant_deploy_count : ext_rec.ant_deploy_count;
+      if (max_cnt > g_sat_flags.ant_deploy_count)
+        {
+          g_sat_flags.ant_deploy_count = max_cnt;
+        }
+    }
+  printf("  Deploy Attempts          : %lu / %lu\n",
+         (unsigned long)g_sat_flags.ant_deploy_count,
+         (unsigned long)ANT_DEPLOY_MAX_ATTEMPTS);
   g_sat_flags.boot_count++;
   g_sat_flags.status_flags |= (SAT_STATUS_BOOT_OK | SAT_STATUS_WDT_PB8_HIGH);
 
@@ -3734,6 +3753,647 @@ static void erase_all_flash_partitions(uint8_t mode)
 }
 
 /****************************************************************************
+ * FM1 / FM2 Partition Erase (53 01 1E D1/D2/D3/D4 <subcode>)
+ ****************************************************************************/
+
+#define RSV_ENTRY_MAGIC     0x52535631UL  /* "RSV1" */
+#define SEEK_PTR_MAGIC      0x5345454BUL  /* "SEEK" */
+#define RSV_STATE_PENDING   0x01U
+#define RSV_STATE_DONE      0x02U
+
+struct rsv_entry_s
+{
+  uint32_t magic;         /* RSV_ENTRY_MAGIC */
+  uint32_t seq_id;        /* 0-based arrival priority index */
+  uint32_t delay_sec;     /* Delay in seconds from cmd[9..12] */
+  uint32_t target_uptime; /* Target ant_uptime_sec() for execution */
+  uint8_t  cmd[13];       /* Original 13-byte telecommand */
+  uint8_t  state;         /* RSV_STATE_PENDING / RSV_STATE_DONE */
+  uint16_t boot_id;       /* Boot cycle when queued (low 16 bits) */
+};
+
+_Static_assert(sizeof(struct rsv_entry_s) == 32, "rsv_entry_s must be 32 bytes");
+
+struct seek_ptr_s
+{
+  uint32_t magic;         /* SEEK_PTR_MAGIC */
+  uint32_t read_index;    /* Next unread entry index in rsv.bin */
+  uint32_t read_offset;   /* Byte offset = read_index * sizeof(rsv_entry_s) */
+  uint32_t total_entries; /* Total entries written to rsv.bin */
+};
+
+_Static_assert(sizeof(struct seek_ptr_s) == 16, "seek_ptr_s must be 16 bytes");
+
+static struct seek_ptr_s g_seek_ptr =
+{
+  .magic         = SEEK_PTR_MAGIC,
+  .read_index    = 0,
+  .read_offset   = 0,
+  .total_entries = 0
+};
+static bool g_seek_ptr_loaded = false;
+
+static void seek_ptr_reset_ram(void)
+{
+  g_seek_ptr.magic         = SEEK_PTR_MAGIC;
+  g_seek_ptr.read_index    = 0;
+  g_seek_ptr.read_offset   = 0;
+  g_seek_ptr.total_entries = 0;
+  g_seek_ptr_loaded        = true;
+}
+
+static void seek_ptr_save(void)
+{
+  storage_rb_flush();
+  if (ensure_named_partition_mounted("/dev/seek_ptr", "/mnt/seek_ptr") < 0)
+    {
+      return;
+    }
+
+  int fd = open("/mnt/seek_ptr/seek.bin", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  if (fd >= 0)
+    {
+      g_seek_ptr.magic       = SEEK_PTR_MAGIC;
+      g_seek_ptr.read_offset = g_seek_ptr.read_index * (uint32_t)sizeof(struct rsv_entry_s);
+      write(fd, &g_seek_ptr, sizeof(g_seek_ptr));
+      fsync(fd);
+      close(fd);
+    }
+  umount("/mnt/seek_ptr");
+}
+
+static void seek_ptr_load_once(void)
+{
+  if (g_seek_ptr_loaded)
+    {
+      return;
+    }
+  g_seek_ptr_loaded = true;
+
+  storage_rb_flush();
+  if (ensure_named_partition_mounted("/dev/seek_ptr", "/mnt/seek_ptr") >= 0)
+    {
+      int fd = open("/mnt/seek_ptr/seek.bin", O_RDONLY);
+      if (fd >= 0)
+        {
+          struct seek_ptr_s tmp;
+          if (read(fd, &tmp, sizeof(tmp)) == (ssize_t)sizeof(tmp) &&
+              tmp.magic == SEEK_PTR_MAGIC)
+            {
+              g_seek_ptr = tmp;
+              g_seek_ptr.read_offset = g_seek_ptr.read_index * (uint32_t)sizeof(struct rsv_entry_s);
+            }
+          close(fd);
+        }
+      umount("/mnt/seek_ptr");
+    }
+
+  /* Ensure total_entries matches actual rsv.bin size if rsv.bin exists */
+  if (ensure_named_partition_mounted("/dev/rsv_table", "/mnt/rsv_table") >= 0)
+    {
+      int fd = open("/mnt/rsv_table/rsv.bin", O_RDONLY);
+      if (fd >= 0)
+        {
+          off_t fsz = lseek(fd, 0, SEEK_END);
+          if (fsz >= 0)
+            {
+              uint32_t actual = (uint32_t)(fsz / (off_t)sizeof(struct rsv_entry_s));
+              if (actual != g_seek_ptr.total_entries)
+                {
+                  g_seek_ptr.total_entries = actual;
+                }
+              if (g_seek_ptr.read_index > g_seek_ptr.total_entries)
+                {
+                  g_seek_ptr.read_index  = g_seek_ptr.total_entries;
+                  g_seek_ptr.read_offset = g_seek_ptr.read_index * (uint32_t)sizeof(struct rsv_entry_s);
+                }
+            }
+          close(fd);
+        }
+      umount("/mnt/rsv_table");
+    }
+}
+
+static bool rsv_enqueue_command(const uint8_t *cmd13, uint32_t delay_sec)
+{
+  seek_ptr_load_once();
+  storage_rb_flush();
+
+  if (ensure_named_partition_mounted("/dev/rsv_table", "/mnt/rsv_table") < 0)
+    {
+      printf("[OBC_MAIN] [RSV] Failed to mount /dev/rsv_table\n");
+      return false;
+    }
+
+  int fd = open("/mnt/rsv_table/rsv.bin", O_RDWR | O_CREAT | O_APPEND, 0666);
+  if (fd < 0)
+    {
+      printf("[OBC_MAIN] [RSV] Failed to open /mnt/rsv_table/rsv.bin (errno=%d)\n", errno);
+      umount("/mnt/rsv_table");
+      return false;
+    }
+
+  off_t fsz = lseek(fd, 0, SEEK_END);
+  uint32_t seq_id = (fsz > 0) ? (uint32_t)(fsz / (off_t)sizeof(struct rsv_entry_s)) : 0U;
+  uint32_t now_up = ant_uptime_sec();
+
+  struct rsv_entry_s ent;
+  memset(&ent, 0, sizeof(ent));
+  ent.magic         = RSV_ENTRY_MAGIC;
+  ent.seq_id        = seq_id;
+  ent.delay_sec     = delay_sec;
+  ent.target_uptime = now_up + delay_sec;
+  memcpy(ent.cmd, cmd13, CMD_PAYLOAD_LEN);
+  ent.state         = RSV_STATE_PENDING;
+  ent.boot_id       = (uint16_t)(g_sat_flags.boot_count & 0xFFFFU);
+
+  ssize_t wr = write(fd, &ent, sizeof(ent));
+  fsync(fd);
+  close(fd);
+  umount("/mnt/rsv_table");
+
+  if (wr != (ssize_t)sizeof(ent))
+    {
+      printf("[OBC_MAIN] [RSV] Write failed (wr=%zd)\n", wr);
+      return false;
+    }
+
+  g_seek_ptr.total_entries = seq_id + 1U;
+  seek_ptr_save();
+
+  printf("[OBC_MAIN] [RSV] Queued #%lu (priority=%lu) delay=%lu s -> target_up=%lu s | seek_read_idx=%lu/%lu\n",
+         (unsigned long)seq_id, (unsigned long)(seq_id + 1U),
+         (unsigned long)delay_sec, (unsigned long)ent.target_uptime,
+         (unsigned long)g_seek_ptr.read_index, (unsigned long)g_seek_ptr.total_entries);
+  return true;
+}
+
+static bool rsv_execute_mission_cmd(const uint8_t *cmd13, bool send_ipcc_ack)
+{
+  bool ok = false;
+  bool is_real_cam_cap = (cmd13[1] == CMD_TYPE_CAMERA &&
+                          ((cmd13[2] == 0xCC &&
+                            (cmd13[4] == 0xBD || cmd13[4] == 0xBC || cmd13[4] == 0xCA)) ||
+                           cmd13[2] == 0xCA));
+
+  if (is_real_cam_cap)
+    {
+      printf("[OBC] Command: CAMERA CAPTURE\n");
+      size_t cap_len = camera_capture_via_lpuart1();
+      ok = (cap_len > 0);
+      if (send_ipcc_ack)
+        {
+          SHARED_FLASH_REQ->seq = ok ? 1 : 0;
+          printf("[OBC] Submitted capture status to M0+: %s (%u B)\n",
+                 ok ? "OK" : "FAIL", (unsigned)cap_len);
+          fflush(stdout);
+          usleep(25000);
+          ipcc_m4_send(IPCC_CH_COMMAND);
+        }
+    }
+  else if (cmd13[1] == CMD_TYPE_EPDM)
+    {
+      printf("[OBC_MAIN] Command: EPDM RUN MISSION (3.3V only, 1 min)\n");
+      size_t epdm_len = epdm_capture_via_lpuart1();
+      ok = (epdm_len > 0);
+      if (send_ipcc_ack)
+        {
+          SHARED_FLASH_REQ->seq = ok ? 1 : 0;
+          ipcc_m4_send(IPCC_CH_COMMAND);
+        }
+    }
+  else if (cmd13[1] == CMD_TYPE_ADCS)
+    {
+      printf("[OBC_MAIN] Command: ADCS RUN MISSION (5V+3.3V+PC13, 1 min @ 1 Hz)\n");
+      size_t adcs_len = adcs_capture_via_lpuart1();
+      ok = (adcs_len > 0);
+      if (send_ipcc_ack)
+        {
+          SHARED_FLASH_REQ->seq = ok ? 1 : 0;
+          ipcc_m4_send(IPCC_CH_COMMAND);
+        }
+    }
+  return ok;
+}
+
+static void rsv_process_pending(void)
+{
+  seek_ptr_load_once();
+  if (g_seek_ptr.read_index >= g_seek_ptr.total_entries)
+    {
+      return;
+    }
+
+  storage_rb_flush();
+  if (ensure_named_partition_mounted("/dev/rsv_table", "/mnt/rsv_table") < 0)
+    {
+      return;
+    }
+
+  int fd = open("/mnt/rsv_table/rsv.bin", O_RDONLY);
+  if (fd < 0)
+    {
+      umount("/mnt/rsv_table");
+      return;
+    }
+
+  struct rsv_entry_s ent;
+  memset(&ent, 0, sizeof(ent));
+  lseek(fd, (off_t)g_seek_ptr.read_offset, SEEK_SET);
+  ssize_t rd = read(fd, &ent, sizeof(ent));
+  close(fd);
+  umount("/mnt/rsv_table");
+
+  if (rd != (ssize_t)sizeof(ent) || ent.magic != RSV_ENTRY_MAGIC)
+    {
+      /* Skip corrupted/invalid slot so seek pointer never gets stuck */
+      g_seek_ptr.read_index++;
+      seek_ptr_save();
+      return;
+    }
+
+  uint32_t now_up = ant_uptime_sec();
+  bool due = false;
+  if (ent.boot_id == (uint16_t)(g_sat_flags.boot_count & 0xFFFFU))
+    {
+      due = (now_up >= ent.target_uptime);
+    }
+  else
+    {
+      /* Across a reboot/24h reset, run after delay_sec from boot */
+      due = (now_up >= ent.delay_sec);
+    }
+
+  if (!due)
+    {
+      return;
+    }
+
+  /* Shift Seek Pointer BEFORE executing so OBC never re-runs an old command */
+  uint32_t exec_idx = g_seek_ptr.read_index;
+  g_seek_ptr.read_index++;
+  seek_ptr_save();
+
+  printf("\n[OBC_MAIN] [RSV] Executing queued #%lu (MCU=0x%02X OP=%02X %02X %02X) | Seek_Ptr shifted -> %lu\n",
+         (unsigned long)exec_idx, ent.cmd[1], ent.cmd[2], ent.cmd[3], ent.cmd[4],
+         (unsigned long)g_seek_ptr.read_index);
+  rsv_execute_mission_cmd(ent.cmd, false);
+}
+
+static const struct flash_part_desc_s *find_fm1_erase_partition(uint8_t d_byte, uint8_t f_byte)
+{
+  const char *dev = NULL;
+  if (d_byte == 0xD1U)
+    {
+      switch (f_byte)
+        {
+          case 0xF3U: dev = "/dev/hk1";       break; /* HK-1 */
+          case 0xFAU: dev = "/dev/hk2";       break; /* HK-2 */
+          case 0xF1U: dev = "/dev/imp_flags"; break; /* FLAG */
+          case 0xF4U: dev = "/dev/rsv_table"; break; /* RSV-TABLE */
+          case 0xF0U: dev = "/dev/seek_ptr";  break; /* SEEK-POINTER */
+          default: break;
+        }
+    }
+  else if (d_byte == 0xD2U)
+    {
+      switch (f_byte)
+        {
+          case 0xF5U: dev = "/dev/cam_nir";   break; /* CAM-NIR */
+          case 0xF6U: dev = "/dev/cam_rgb";   break; /* CAM-RGB */
+          case 0xF7U: dev = "/dev/epdm";      break; /* EPDM */
+          case 0xF8U: dev = "/dev/adcs";      break; /* ADCS */
+          case 0xFBU: dev = "/dev/dpm";       break; /* DP-M */
+          default: break;
+        }
+    }
+  if (dev == NULL)
+    {
+      return NULL;
+    }
+  for (size_t i = 0; i < sizeof(g_flash_parts) / sizeof(g_flash_parts[0]); i++)
+    {
+      if (strcmp(g_flash_parts[i].dev_path, dev) == 0)
+        {
+          return &g_flash_parts[i];
+        }
+    }
+  return NULL;
+}
+
+static bool erase_single_flash_partition(const struct flash_part_desc_s *part)
+{
+  if (part == NULL)
+    {
+      return false;
+    }
+  storage_rb_flush();
+  mkdir("/mnt", 0777);
+  mkdir(part->mnt_path, 0777);
+  umount(part->mnt_path);
+  int ret = mount(part->dev_path, part->mnt_path, "littlefs", 0, "forceformat");
+  if (ret == 0)
+    {
+      umount(part->mnt_path);
+      if (strcmp(part->dev_path, "/dev/seek_ptr") == 0)
+        {
+          seek_ptr_reset_ram();
+        }
+      else if (strcmp(part->dev_path, "/dev/rsv_table") == 0)
+        {
+          seek_ptr_reset_ram();
+          seek_ptr_save();
+        }
+      printf("[OBC_MAIN] [FM1 ERASE] Formatted %s (%s)\n", part->name, part->dev_path);
+      return true;
+    }
+  printf("[OBC_MAIN] [FM1 ERASE] ERROR: forceformat %s failed (errno=%d)\n",
+         part->dev_path, errno);
+  return false;
+}
+
+static bool forward_fm2_erase_to_msn_bus(const uint8_t *cmd13)
+{
+  printf("[OBC_MAIN] [FM2 ERASE] Forwarding %02X %02X %02X to MSN_BUS (ADCS/EPDM/CAM)...\n",
+         cmd13[2], cmd13[3], cmd13[4]);
+  obc_msn_power(true);
+  int fd = open(CAM_UART_DEV, O_RDWR | O_NOCTTY);
+  if (fd < 0)
+    {
+      printf("[OBC_MAIN] [FM2 ERASE] UART %s open failed (errno=%d)\n", CAM_UART_DEV, errno);
+      obc_msn_power(false);
+      return false;
+    }
+
+  struct termios tio;
+  if (tcgetattr(fd, &tio) == 0)
+    {
+      cfmakeraw(&tio);
+      cfsetspeed(&tio, B115200);
+      tio.c_cflag |= (CLOCAL | CREAD);
+      tio.c_cflag &= ~PARENB;
+      tio.c_cflag &= ~CSTOPB;
+      tio.c_cflag &= ~CSIZE;
+      tio.c_cflag |= CS8;
+      tcsetattr(fd, TCSANOW, &tio);
+    }
+
+  lpuart1_pc0_pc1_hw_setup();
+  usleep(200000);
+  lpuart1_pc0_pc1_hw_setup();
+  tcflush(fd, TCIOFLUSH);
+
+  bool hs_ok = false;
+  for (int attempt = 0; attempt < 10 && !hs_ok; attempt++)
+    {
+      if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
+      tcflush(fd, TCIOFLUSH);
+      write(fd, "MSN", 3);
+
+      struct timespec hs_t0;
+      clock_gettime(CLOCK_MONOTONIC, &hs_t0);
+      int midx = 0;
+      while (cam_elapsed_ms(&hs_t0) < 400)
+        {
+          if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
+          struct pollfd pfd = { .fd = fd, .events = POLLIN };
+          if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN))
+            {
+              uint8_t ch = 0;
+              if (read(fd, &ch, 1) == 1)
+                {
+                  if ((midx == 0 && ch == 'M') || (midx == 1 && ch == 'S')) midx++;
+                  else if (midx == 2 && ch == 'N') { hs_ok = true; break; }
+                  else midx = (ch == 'M') ? 1 : 0;
+                }
+            }
+        }
+    }
+
+  if (hs_ok)
+    {
+      usleep(30000);
+      write(fd, cmd13, CMD_PAYLOAD_LEN);
+      usleep(100000);
+      printf("[OBC_MAIN] [FM2 ERASE] Sent 13B command to MSN_BUS OK\n");
+    }
+  else
+    {
+      printf("[OBC_MAIN] [FM2 ERASE] MSN handshake failed\n");
+    }
+
+  close(fd);
+  obc_msn_power(false);
+  return hs_ok;
+}
+
+static bool msn_lpuart1_handshake_open(int *out_fd)
+{
+  obc_msn_power(true);
+  int fd = open(CAM_UART_DEV, O_RDWR | O_NOCTTY);
+  if (fd < 0)
+    {
+      obc_msn_power(false);
+      return false;
+    }
+
+  struct termios tio;
+  if (tcgetattr(fd, &tio) == 0)
+    {
+      cfmakeraw(&tio);
+      cfsetspeed(&tio, B115200);
+      tio.c_cflag |= (CLOCAL | CREAD);
+      tio.c_cflag &= ~PARENB;
+      tio.c_cflag &= ~CSTOPB;
+      tio.c_cflag &= ~CSIZE;
+      tio.c_cflag |= CS8;
+      tcsetattr(fd, TCSANOW, &tio);
+    }
+
+  lpuart1_pc0_pc1_hw_setup();
+  usleep(200000);
+  lpuart1_pc0_pc1_hw_setup();
+  tcflush(fd, TCIOFLUSH);
+
+  for (int attempt = 0; attempt < 10; attempt++)
+    {
+      if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
+      tcflush(fd, TCIOFLUSH);
+      write(fd, "MSN", 3);
+
+      struct timespec hs_t0;
+      clock_gettime(CLOCK_MONOTONIC, &hs_t0);
+      int midx = 0;
+      while (cam_elapsed_ms(&hs_t0) < 400)
+        {
+          if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
+          struct pollfd pfd = { .fd = fd, .events = POLLIN };
+          if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN))
+            {
+              uint8_t ch = 0;
+              if (read(fd, &ch, 1) == 1)
+                {
+                  if ((midx == 0 && ch == 'M') || (midx == 1 && ch == 'S')) midx++;
+                  else if (midx == 2 && ch == 'N')
+                    {
+                      *out_fd = fd;
+                      return true;
+                    }
+                  else midx = (ch == 'M') ? 1 : 0;
+                }
+            }
+        }
+    }
+
+  close(fd);
+  obc_msn_power(false);
+  return false;
+}
+
+static bool lpuart1_read_exact(int fd, uint8_t *buf, size_t len, int timeout_ms)
+{
+  size_t got = 0;
+  struct timespec t0;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  while (got < len && cam_elapsed_ms(&t0) < timeout_ms)
+    {
+      if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
+      struct pollfd pfd = { .fd = fd, .events = POLLIN };
+      if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN))
+        {
+          ssize_t n = read(fd, buf + got, len - got);
+          if (n > 0)
+            {
+              got += (size_t)n;
+              clock_gettime(CLOCK_MONOTONIC, &t0);
+            }
+        }
+    }
+  return (got == len);
+}
+
+static bool copy_fm1_to_fm2_msn_bus(const uint8_t *cmd13)
+{
+  const struct flash_part_desc_s *part = find_fm1_erase_partition(0xD1U, cmd13[4]);
+  if (part == NULL)
+    {
+      printf("[OBC_MAIN] [FM2 COPY] Unknown partition subcode 0x%02X\n", cmd13[4]);
+      return false;
+    }
+
+  storage_rb_flush();
+  if (ensure_named_partition_mounted(part->dev_path, part->mnt_path) < 0)
+    {
+      return false;
+    }
+  int pfd = open(part->file_path, O_RDONLY);
+  if (pfd < 0)
+    {
+      umount(part->mnt_path);
+      return false;
+    }
+
+  off_t fsz = lseek(pfd, 0, SEEK_END);
+  uint32_t total_len = (fsz > 0) ? (uint32_t)fsz : 0U;
+  lseek(pfd, 0, SEEK_SET);
+
+  int ufd = -1;
+  if (!msn_lpuart1_handshake_open(&ufd))
+    {
+      close(pfd);
+      umount(part->mnt_path);
+      return false;
+    }
+
+  usleep(30000);
+  write(ufd, cmd13, CMD_PAYLOAD_LEN);
+  uint8_t hdr[4] =
+  {
+    (uint8_t)(total_len >> 24),
+    (uint8_t)(total_len >> 16),
+    (uint8_t)(total_len >> 8),
+    (uint8_t)(total_len & 0xFFU)
+  };
+  write(ufd, hdr, 4);
+
+  uint8_t buf[128];
+  uint32_t rem = total_len;
+  while (rem > 0U)
+    {
+      size_t want = (rem > sizeof(buf)) ? sizeof(buf) : (size_t)rem;
+      ssize_t rd = read(pfd, buf, want);
+      if (rd <= 0)
+        {
+          break;
+        }
+      write(ufd, buf, (size_t)rd);
+      usleep(12000);
+      rem -= (uint32_t)rd;
+    }
+
+  uint8_t ack = 0;
+  bool ok = lpuart1_read_exact(ufd, &ack, 1, 3000) && (ack == 0xAAU);
+  printf("[OBC_MAIN] [FM2 COPY] %s (%lu B) -> ADCS/MSN (%s)\n",
+         part->name, (unsigned long)total_len, ok ? "OK" : "FAIL");
+
+  close(ufd);
+  obc_msn_power(false);
+  close(pfd);
+  umount(part->mnt_path);
+  return ok;
+}
+
+static bool download_fm2_from_msn_bus(const uint8_t *cmd13, uint32_t cmd_addr)
+{
+  int ufd = -1;
+  if (!msn_lpuart1_handshake_open(&ufd))
+    {
+      printf("[OBC_MAIN] [FM2 DL] MSN_BUS handshake failed\n");
+      return false;
+    }
+
+  usleep(30000);
+  write(ufd, cmd13, CMD_PAYLOAD_LEN);
+
+  uint8_t cnt_hdr[2] = { 0, 0 };
+  if (!lpuart1_read_exact(ufd, cnt_hdr, 2, 3000))
+    {
+      close(ufd);
+      obc_msn_power(false);
+      return false;
+    }
+
+  uint16_t actual_pkts = ((uint16_t)cnt_hdr[0] << 8) | (uint16_t)cnt_hdr[1];
+  printf("[OBC_MAIN] [FM2 DL] Receiving %u pkts from ADCS/MSN SPI3 flash...\n",
+         (unsigned)actual_pkts);
+
+  for (uint16_t p = 0; p < actual_pkts; p++)
+    {
+      struct flash_chunk_s chunk;
+      memset(&chunk, 0, sizeof(chunk));
+      if (!lpuart1_read_exact(ufd, chunk.data, FLASH_DATA_LEN, 3000))
+        {
+          break;
+        }
+      chunk.flash_addr = cmd_addr + (uint32_t)p * FLASH_DATA_LEN;
+      chunk.pkt_idx    = p;
+      chunk.total_pkts = actual_pkts;
+      chunk.data_len   = FLASH_DATA_LEN;
+      chunk.status     = 0;
+
+      int retries = 3000;
+      while (!flash_data_write(&chunk) && retries-- > 0)
+        {
+          usleep(1000);
+        }
+    }
+
+  close(ufd);
+  obc_msn_power(false);
+  return (actual_pkts > 0U);
+}
+
+/****************************************************************************
  * Name: find_nth_jpeg_range_in_file
  *
  * Description:
@@ -4287,23 +4947,10 @@ static void process_ground_commands(void)
                              (uint32_t)rx_cmd.cmd[10];
         uint16_t cmd_pkts = ((uint16_t)rx_cmd.cmd[11] <<  8) |
                              (uint16_t)rx_cmd.cmd[12];
-
-        /********************************************************************
-         * Dummy Camera Capture Command: 53 04 CC 5E BE ... (or data_id == 0x00D0)
-         * or 8-byte format: 53 00 C5 E0 ...
-         ********************************************************************/
-
-        bool is_dummy_cam = ((rx_cmd.cmd[1] == CMD_TYPE_CAMERA &&
-                              ((rx_cmd.cmd[2] == 0xCC && (rx_cmd.cmd[3] == 0x5E || rx_cmd.cmd[3] == 0x58) && rx_cmd.cmd[4] == 0xBE) ||
-                               (rx_cmd.cmd[2] == 0xCC && rx_cmd.cmd[4] == 0xBE) ||
-                               (rx_cmd.cmd[5] == 0x00 && rx_cmd.cmd[6] == 0xD0))) ||
-                             (rx_cmd.cmd[2] == 0xC5 && rx_cmd.cmd[3] == 0xE0));
-
-        /********************************************************************
-         * Camera Data Downlink Commands:
-         *   RGB: 53 04 CC 5E BD ... or 53 01 1D D2 F5 [RSV:2B] [ADDR:4B] [PKTS:2B]
-         *   NIR: 53 01 1D D2 F6 [RSV:2B] [ADDR:4B] [PKTS:2B]
-         ********************************************************************/
+        uint32_t rsv_delay_sec = ((uint32_t)rx_cmd.cmd[9]  << 24) |
+                                 ((uint32_t)rx_cmd.cmd[10] << 16) |
+                                 ((uint32_t)rx_cmd.cmd[11] <<  8) |
+                                  (uint32_t)rx_cmd.cmd[12];
 
         bool is_cam_nir_down = (rx_cmd.cmd[1] == CMD_TYPE_HK &&
                                 rx_cmd.cmd[2] == 0x1D &&
@@ -4315,7 +4962,7 @@ static void process_ground_commands(void)
                             is_cam_nir_down);
 
         /********************************************************************
-         * Real Camera / ADCS Run Command (store to flash, NO downlink):
+         * Real Camera Capture Command (store to flash, NO downlink):
          *   53 04 CC 5E BD ... (or BC / CA)
          ********************************************************************/
 
@@ -4324,16 +4971,19 @@ static void process_ground_commands(void)
                                   (rx_cmd.cmd[4] == 0xBD || rx_cmd.cmd[4] == 0xBC || rx_cmd.cmd[4] == 0xCA)) ||
                                  rx_cmd.cmd[2] == 0xCA));
 
-        if (is_dummy_cam)
+        if (is_real_cam_cap)
           {
-            printf("[OBC] Command: DUMMY CAMERA CAPTURE\n");
-            size_t cap_len = camera_capture_via_lpuart1(true);
-            SHARED_FLASH_REQ->seq = (cap_len > 0) ? 1 : 0;
-            printf("[OBC] Submitted capture status to M0+: %s (%u B)\n",
-                   (cap_len > 0) ? "OK" : "FAIL", (unsigned)cap_len);
-            fflush(stdout);
-            usleep(25000); /* Let PA0 5V rail & USART1 TX settle before M0+ GMSK ACK/NACK */
-            ipcc_m4_send(IPCC_CH_COMMAND); /* Signal M0+ that capture task is complete */
+            if (rsv_delay_sec > 0U)
+              {
+                printf("[OBC] Camera command reserved for +%lu s\n", (unsigned long)rsv_delay_sec);
+                bool qok = rsv_enqueue_command(rx_cmd.cmd, rsv_delay_sec);
+                SHARED_FLASH_REQ->seq = qok ? 1 : 0;
+                ipcc_m4_send(IPCC_CH_COMMAND);
+              }
+            else
+              {
+                rsv_execute_mission_cmd(rx_cmd.cmd, true);
+              }
           }
         else if (is_cam_down)
           {
@@ -4370,17 +5020,6 @@ static void process_ground_commands(void)
             printf("[OBC] Submitted camera downlink to M0+: %s\n",
                    has_data ? "OK" : "EMPTY");
             ipcc_m4_send(IPCC_CH_COMMAND); /* Notify M0+ command processing complete */
-          }
-        else if (is_real_cam_cap)
-          {
-            printf("[OBC] Command: REAL CAMERA CAPTURE\n");
-            size_t cap_len = camera_capture_via_lpuart1(false);
-            SHARED_FLASH_REQ->seq = (cap_len > 0) ? 1 : 0;
-            printf("[OBC] Submitted capture status to M0+: %s (%u B)\n",
-                   (cap_len > 0) ? "OK" : "FAIL", (unsigned)cap_len);
-            fflush(stdout);
-            usleep(25000); /* Let PA0 5V rail & USART1 TX settle before M0+ GMSK ACK/NACK */
-            ipcc_m4_send(IPCC_CH_COMMAND); /* Signal M0+ that capture task is complete */
           }
 
         /********************************************************************
@@ -4532,6 +5171,38 @@ static void process_ground_commands(void)
             ipcc_m4_send(IPCC_CH_COMMAND);
           }
         else if (rx_cmd.cmd[1] == CMD_TYPE_HK &&
+                 (rx_cmd.cmd[2] == 0x1C || rx_cmd.cmd[2] == 0xC9) &&
+                 rx_cmd.cmd[3] == 0xD3)
+          {
+            bool cp_ok = copy_fm1_to_fm2_msn_bus(rx_cmd.cmd);
+            SHARED_FLASH_REQ->seq = cp_ok ? 1 : 0;
+            ipcc_m4_send(IPCC_CH_COMMAND);
+          }
+        else if (rx_cmd.cmd[1] == CMD_TYPE_HK &&
+                 rx_cmd.cmd[2] == 0x1D &&
+                 (rx_cmd.cmd[3] == 0xD3 || rx_cmd.cmd[3] == 0xD4))
+          {
+            download_fm2_from_msn_bus(rx_cmd.cmd, cmd_addr);
+            ipcc_m4_send(IPCC_CH_COMMAND);
+          }
+        else if (rx_cmd.cmd[1] == CMD_TYPE_HK &&
+                 rx_cmd.cmd[2] == 0x1E)
+          {
+            bool erase_ok = false;
+            if (rx_cmd.cmd[3] == 0xD1 || rx_cmd.cmd[3] == 0xD2)
+              {
+                const struct flash_part_desc_s *epart =
+                  find_fm1_erase_partition(rx_cmd.cmd[3], rx_cmd.cmd[4]);
+                erase_ok = erase_single_flash_partition(epart);
+              }
+            else if (rx_cmd.cmd[3] == 0xD3 || rx_cmd.cmd[3] == 0xD4)
+              {
+                erase_ok = forward_fm2_erase_to_msn_bus(rx_cmd.cmd);
+              }
+            SHARED_FLASH_REQ->seq = erase_ok ? 1 : 0;
+            ipcc_m4_send(IPCC_CH_COMMAND);
+          }
+        else if (rx_cmd.cmd[1] == CMD_TYPE_HK &&
                  rx_cmd.cmd[2] == 0xFF &&
                  rx_cmd.cmd[3] == 0xBE &&
                  (rx_cmd.cmd[4] == 0xCC || rx_cmd.cmd[4] == 0xDD || rx_cmd.cmd[4] == 0xAA))
@@ -4554,19 +5225,33 @@ static void process_ground_commands(void)
                  ((rx_cmd.cmd[2] == 0xCC && rx_cmd.cmd[3] == 0x5E && rx_cmd.cmd[4] == 0xBD) ||
                   (rx_cmd.cmd[2] == 0xEC && rx_cmd.cmd[3] == 0xCF && rx_cmd.cmd[4] == 0xCF)))
           {
-            printf("[OBC_MAIN] Command: EPDM RUN MISSION (3.3V only, 1 min)\n");
-            size_t epdm_len = epdm_capture_via_lpuart1();
-            SHARED_FLASH_REQ->seq = (epdm_len > 0) ? 1 : 0;
-            ipcc_m4_send(IPCC_CH_COMMAND);
+            if (rsv_delay_sec > 0U)
+              {
+                printf("[OBC_MAIN] EPDM command reserved for +%lu s\n", (unsigned long)rsv_delay_sec);
+                bool qok = rsv_enqueue_command(rx_cmd.cmd, rsv_delay_sec);
+                SHARED_FLASH_REQ->seq = qok ? 1 : 0;
+                ipcc_m4_send(IPCC_CH_COMMAND);
+              }
+            else
+              {
+                rsv_execute_mission_cmd(rx_cmd.cmd, true);
+              }
           }
         else if (rx_cmd.cmd[1] == CMD_TYPE_ADCS &&
                  ((rx_cmd.cmd[2] == 0xCC && rx_cmd.cmd[3] == 0x5E && rx_cmd.cmd[4] == 0xBD) ||
                   (rx_cmd.cmd[2] == 0xA0 && rx_cmd.cmd[3] == 0x53 && rx_cmd.cmd[4] == 0xCF)))
           {
-            printf("[OBC_MAIN] Command: ADCS RUN MISSION (5V+3.3V+PC13, 1 min @ 1 Hz)\n");
-            size_t adcs_len = adcs_capture_via_lpuart1();
-            SHARED_FLASH_REQ->seq = (adcs_len > 0) ? 1 : 0;
-            ipcc_m4_send(IPCC_CH_COMMAND);
+            if (rsv_delay_sec > 0U)
+              {
+                printf("[OBC_MAIN] ADCS command reserved for +%lu s\n", (unsigned long)rsv_delay_sec);
+                bool qok = rsv_enqueue_command(rx_cmd.cmd, rsv_delay_sec);
+                SHARED_FLASH_REQ->seq = qok ? 1 : 0;
+                ipcc_m4_send(IPCC_CH_COMMAND);
+              }
+            else
+              {
+                rsv_execute_mission_cmd(rx_cmd.cmd, true);
+              }
           }
 
         /********************************************************************
@@ -5438,6 +6123,8 @@ int obc_main_main(int argc, char *argv[])
 
       if (!sat_is_downlink_active() && !g_camera_capture_active)
         {
+          rsv_process_pending();
+
           struct timespec now_ts;
           clock_gettime(CLOCK_MONOTONIC, &now_ts);
 

@@ -2028,7 +2028,7 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
          cam_cap_raw, f"Camera Run sent ({cam_cap_hex})"),
         ("📥 Download Camera RGB (53 01 1D D2 F5 @ 0x04800000)",
          cam_down_raw, f"Camera RGB download sent ({cam_down_hex})"),
-        ("🧭 ADCS Run (53 04 CC 5E BD 00 00 00 00 00 00 00 00)",
+        ("🧭 ADCS Run (53 03 CC 5E BD 00 00 00 00 00 00 00 00)",
          adcs_raw, f"ADCS Run sent ({adcs_hex})"),
         ("🔬 EPDM Run (53 05 CC 5E BD 00 00 00 00 00 00 00 00)",
          epdm_raw, f"EPDM Run sent ({epdm_hex})"),
@@ -2057,7 +2057,142 @@ def run_gui(default_port=None, baudrate=115200, pa="HP"):
             btn = ttk.Button(f, text=label, command=lambda: send_text("S"))
         btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-    # --- Right Column: Custom HEX / ASCII Telecommand Sender & History ---
+    # --- Right Column: Reservation Command (Time Editor) + FM1/FM2 Erase + Custom HEX ---
+    rsv_box = ttk.LabelFrame(
+        cmd_right, text=" ⏱️ Reservation Command Scheduler (Last 4B Time, Big-Endian) ")
+    rsv_box.pack(fill=tk.X, padx=6, pady=6)
+
+    rsv_missions = {
+        "📸 Real Camera Run (53 04 CC 5E BD)": (MCU_ID_CAM, OPCODE_CAM_CAP, 0x0000),
+        "🧭 ADCS Run (53 03 CC 5E BD)":        (MCU_ID_ADCS, OPCODE_ADCS, 0x0000),
+        "🔬 EPDM Run (53 05 CC 5E BD)":        (MCU_ID_EPDM, OPCODE_EPDM, 0x0000),
+    }
+
+    rsv_row1 = tk.Frame(rsv_box, bg="#FFFFFF")
+    rsv_row1.pack(fill=tk.X, padx=8, pady=(6, 2))
+    tk.Label(rsv_row1, text="Mission:", bg="#FFFFFF", fg=TEXT_MAIN,
+             font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+    rsv_msn_var = tk.StringVar(value="📸 Real Camera Run (53 04 CC 5E BD)")
+    rsv_msn_combo = ttk.Combobox(
+        rsv_row1, textvariable=rsv_msn_var,
+        values=list(rsv_missions.keys()), state="readonly", width=36)
+    rsv_msn_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    rsv_row2 = tk.Frame(rsv_box, bg="#FFFFFF")
+    rsv_row2.pack(fill=tk.X, padx=8, pady=4)
+    tk.Label(rsv_row2, text="Time (sec or 0xHEX):", bg="#FFFFFF", fg=TEXT_MAIN,
+             font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+    rsv_time_var = tk.StringVar(value="60")
+    rsv_time_entry = ttk.Entry(rsv_row2, textvariable=rsv_time_var, width=12,
+                               font=("Monospace", 10))
+    rsv_time_entry.pack(side=tk.LEFT, padx=4)
+    rsv_last_time = [60]
+
+    def _parse_rsv_seconds():
+        s = (rsv_time_var.get() or "").strip()
+        if not s:
+            return 0
+        if s.lower().startswith("0x"):
+            val = int(s, 16)
+        elif any(c in "abcdefABCDEF" for c in s):
+            val = int(s, 16)
+        else:
+            val = int(s, 10)
+        return max(0, min(0xFFFFFFFF, val))
+
+    def _build_rsv_bytes():
+        mcu_id, op, did = rsv_missions[rsv_msn_var.get()]
+        t_sec = _parse_rsv_seconds()
+        return bytes([
+            0x53, mcu_id, op[0], op[1], op[2],
+            (did >> 8) & 0xFF, did & 0xFF, 0x00, 0x00,
+            (t_sec >> 24) & 0xFF, (t_sec >> 16) & 0xFF,
+            (t_sec >> 8) & 0xFF, t_sec & 0xFF,
+        ]), t_sec
+
+    rsv_hex_var = tk.StringVar(value="HEX: 53 04 CC 5E BD 00 00 00 00 00 00 00 3C (+60s)")
+    tk.Label(rsv_box, textvariable=rsv_hex_var, bg="#F8FAFC", fg=PRIMARY_BLUE,
+             font=("Monospace", 9, "bold"), relief="solid", bd=1,
+             padx=6, pady=3).pack(fill=tk.X, padx=8, pady=2)
+
+    def _update_rsv_preview(*_args):
+        try:
+            raw, t_sec = _build_rsv_bytes()
+            mode = "INSTANT" if t_sec == 0 else f"+{t_sec}s"
+            rsv_hex_var.set(f"HEX: {format_hex(raw)} ({mode})")
+        except Exception:
+            rsv_hex_var.set("HEX: Invalid time value")
+
+    rsv_msn_var.trace_add("write", _update_rsv_preview)
+    rsv_time_var.trace_add("write", _update_rsv_preview)
+
+    rsv_row3 = tk.Frame(rsv_box, bg="#FFFFFF")
+    rsv_row3.pack(fill=tk.X, padx=8, pady=4)
+    for lbl, sec in [("0s", 0), ("10s", 10), ("30s", 30), ("1m", 60), ("1h", 3600)]:
+        ttk.Button(rsv_row3, text=lbl, width=5,
+                   command=lambda s=sec: rsv_time_var.set(str(s))).pack(side=tk.LEFT, padx=2)
+    ttk.Button(rsv_row3, text="Last Time", width=9,
+               command=lambda: rsv_time_var.set(str(rsv_last_time[0]))).pack(side=tk.RIGHT, padx=2)
+
+    def on_send_rsv_cmd():
+        try:
+            raw, t_sec = _build_rsv_bytes()
+        except Exception as exc:
+            messagebox.showerror("Invalid Reservation Time", str(exc))
+            return
+        rsv_last_time[0] = t_sec
+        send_hex_bytes(raw)
+        set_ack_state("await", "Reservation Command",
+                      f"Sent {format_hex(raw)} ({'INSTANT' if t_sec == 0 else f'+{t_sec}s'})")
+
+    ttk.Button(rsv_box, text="⏱️ Transmit Reservation Command",
+               command=on_send_rsv_cmd,
+               style="Action.TButton").pack(fill=tk.X, padx=8, pady=(2, 6))
+
+    # --- FM1 / FM2 Partition Erase (53 01 1E D1/D2/D3/D4 <subcode>) ---
+    fm_erase_box = ttk.LabelFrame(
+        cmd_right, text=" 🗑️ Partition Erase (FM1 = OBC | FM2 = ADCS/MSN) ")
+    fm_erase_box.pack(fill=tk.X, padx=6, pady=6)
+
+    fm_erase_targets = {
+        "HK-1":         (0xD1, 0xD3, 0xF3),
+        "HK-2":         (0xD1, 0xD3, 0xFA),
+        "FLAG":         (0xD1, 0xD3, 0xF1),
+        "RSV-TABLE":    (0xD1, 0xD3, 0xF4),
+        "SEEK-POINTER": (0xD1, 0xD3, 0xF0),
+        "CAM-NIR":      (0xD2, 0xD4, 0xF5),
+        "CAM-RGB":      (0xD2, 0xD4, 0xF6),
+        "EPDM":         (0xD2, 0xD4, 0xF7),
+        "ADCS":         (0xD2, 0xD4, 0xF8),
+        "DP-M":         (0xD2, 0xD4, 0xFB),
+    }
+
+    fm_row = tk.Frame(fm_erase_box, bg="#FFFFFF")
+    fm_row.pack(fill=tk.X, padx=8, pady=6)
+    fm_part_var = tk.StringVar(value="RSV-TABLE")
+    ttk.Combobox(fm_row, textvariable=fm_part_var,
+                 values=list(fm_erase_targets.keys()),
+                 state="readonly", width=16).pack(side=tk.LEFT, padx=(0, 6))
+
+    def _send_fm_erase(is_fm2):
+        name = fm_part_var.get()
+        d_fm1, d_fm2, sub = fm_erase_targets[name]
+        d_byte = d_fm2 if is_fm2 else d_fm1
+        raw = bytes([0x53, 0x01, 0x1E, d_byte, sub, 0, 0, 0, 0, 0, 0, 0, 0])
+        fm_label = "FM-2 (ADCS/MSN)" if is_fm2 else "FM1 (OBC)"
+        if not messagebox.askyesno(
+                f"Confirm {fm_label} Erase",
+                f"Erase {name} on {fm_label}?\nCommand: {format_hex(raw)}"):
+            return
+        send_hex_bytes(raw)
+        set_ack_state("await", f"Erase {name} ({fm_label})",
+                      f"Sent {format_hex(raw)}")
+
+    ttk.Button(fm_row, text="Erase FM1 (OBC)",
+               command=lambda: _send_fm_erase(False)).pack(side=tk.LEFT, padx=3)
+    ttk.Button(fm_row, text="Erase FM2 (ADCS)",
+               command=lambda: _send_fm_erase(True)).pack(side=tk.LEFT, padx=3)
+
     custom_box = ttk.LabelFrame(cmd_right, text=" Custom Telecommand / Raw HEX Uplink ")
     custom_box.pack(fill=tk.X, padx=6, pady=6)
 

@@ -575,6 +575,7 @@ All UARTs run at **115200 8N1** and all SPI buses run in **Mode 0 (CPOL=0, CPHA=
 | `UART8` | `PE1` TX, `PE0` RX | `CONFIG_STM32_UART8=y` (`RX=4096`) | Camera board link |
 | `UART4` | `PA0` TX, `PA1` RX | `CONFIG_STM32_UART4=y` (`RX=2048`) | EPDM board link |
 | `SPI1` | `PA5` SCK, `PA6` MISO, `PA7` MOSI (`PA4` CS) | `CONFIG_STM32_SPI1=y`, `CONFIG_SPI=y` | ADCS Magnetometer |
+| `SPI3` | `PC10` SCK, `PC11` MISO, `PC12` MOSI (`PA15` CS) | `CONFIG_STM32_SPI3=y`, `CONFIG_MTD_M25P=y`, `CONFIG_FS_LITTLEFS=y` | FM-2 Backup MT25QL01G Flash (128 MB, 11 partitions) |
 | `SPI4` | `PE2` SCK, `PE5` MISO, `PE6` MOSI (`PE4` CS) | `CONFIG_STM32_SPI4=y`, `CONFIG_SPI=y` | ADCS Gyroscope |
 | GPIOs | `PB12` (`EN_CAM`), `PB13` (`EN_EPDM`), `PB14` (`OCP_EPDM`) | Configured in `MSN_BUS_main.c` | Payload power & OCP enables |
 
@@ -625,3 +626,36 @@ STM32_Programmer_CLI -c port=SWD -w nuttx.bin 0x08000000 -v -rst
 ```
 
 *(After flashing STM32F427 boards, restore the OBC config before running top-level `make` for STM32WL55JC: `make -C nuttx distclean && make configure_m4`.)*
+
+---
+
+## 12. Redundant Flash (FM-1 / FM-2), Reservation (`RSV_Table` + `Seek_Pointer`), & 3x/24h Antenna Deployment
+
+### 12.1 ADCS / Mission Bus SPI3 Backup Flash (FM-2)
+- At boot (`stm32_bringup.c`), `MSN_BUS / ADCS` reads the **JEDEC ID (`0x9F`)** directly on **SPI3 (`PC10/PC11/PC12`, `CS=PA15`)** (`0x20 0xBA/BB 0x21` = Micron MT25QL01G 128 MB), and registers the **same 11 LittleFS partitions** as the OBC (`/dev/hk1` .. `/dev/seek_ptr`).
+- Whenever **ADCS**, **Camera (RGB/NIR)**, or **EPDM** runs, `MSN_BUS` (and `apps/examples/ADCS`) stores the captured data locally in **FM-2 (SPI3)** and streams it to the OBC for **FM-1** storage.
+
+### 12.2 FM-1 (OBC) vs FM-2 (ADCS SPI3) Command Table
+| Partition | Base Addr | Size | FM-1 Erase | FM-2 Erase | FM-2 Copy (`OBC→ADCS`) | FM-2 Download |
+|:---|:---|:---|:---|:---|:---|:---|
+| `HK_1` | `0x00000000` | 32 MB | `53 01 1E D1 F3` | `53 01 1E D3 F3` | `53 01 1C D3 F3` | `53 01 1D D3 F3` |
+| `HK_2` | `0x02000000` | 32 MB | `53 01 1E D1 FA` | `53 01 1E D3 FA` | `53 01 1C D3 FA` | `53 01 1D D3 FA` |
+| `FLAG` (`Imp_Flags`) | `0x07A00000` | 2 MB | `53 01 1E D1 F1` | `53 01 1E D3 F1` | `53 01 1C D3 F1` | `53 01 1D D3 F1` |
+| `RSV_Table` | `0x07800000` | 2 MB | `53 01 1E D1 F4` | `53 01 1E D3 F4` | `53 01 1C D3 F4` | `53 01 1D D3 F4` |
+| `Seek_Ptr` | `0x07E00000` | 2 MB | `53 01 1E D1 F0` | `53 01 1E D3 F0` | `53 01 1C D3 F0` | `53 01 1D D3 F0` |
+| `CAM_NIR` | `0x05800000` | 16 MB | `53 01 1E D2 F5` | `53 01 1E D4 F5` | Auto Dual Storage | `53 01 1D D4 F6` |
+| `CAM_RGB` | `0x04800000` | 16 MB | `53 01 1E D2 F6` | `53 01 1E D4 F6` | Auto Dual Storage | `53 01 1D D4 F5` |
+| `EPDM` | `0x06800000` | 8 MB | `53 01 1E D2 F7` | `53 01 1E D4 F7` | Auto Dual Storage | `53 01 1D D4 F7` |
+| `ADCS` | `0x04000000` | 8 MB | `53 01 1E D2 F8` | `53 01 1E D4 F8` | Auto Dual Storage | `53 01 1D D4 F8` |
+| `DP-M` | `0x07000000` | 8 MB | `53 01 1E D2 FB` | `53 01 1E D4 FB` | — | — |
+
+### 12.3 Reservation (`RSV_Table`) & `Seek_Pointer`
+- For **Camera (`04`)**, **ADCS (`03`)**, and **EPDM (`05`)** mission commands, the last 4 bytes (`[9..12]`, Big-Endian `uint32`) specify the delay in seconds:
+  - `00 00 00 00` → execute immediately.
+  - `> 0` (e.g., `00 00 00 3C` = 60 s) → queued in `/mnt/rsv_table/rsv.bin` in FIFO arrival order (1st received = priority 1).
+- `/mnt/seek_ptr/seek.bin` stores `read_index` / `read_offset`. When an entry becomes due, the OBC **advances `Seek_Pointer` first** and then runs the mission, preventing old commands from ever re-running across reboots.
+
+### 12.4 Antenna Deployment (3 Attempts Every 24 Hours)
+- While `ANT_FLAG == 0`, each boot waits 30 minutes (`ANT_DEPLOY_WAIT_SEC`), fires `PA8` (`EN_UNREG`) + `PA15` (`BURNER`) for 10 seconds, and increments `ant_deploy_count`.
+- `SAT_STATUS_ANT_DEPLOYED` (`ANT_FLAG = 1`) is **only set once `ant_deploy_count >= 3`** (after 3 daily 24-hour reset cycles).
+# ADCS_MSN_BUS_Reservation_Table_Antenna

@@ -141,7 +141,7 @@ static inline __attribute__((unused)) bool Sat_Callsign_Char_OK(uint8_t shifted)
  * is first validated and in STATE_DOWNLINK.
  */
 typedef struct {
-    bool flash, erase, dummy_cam, real_cam, cam_on, cam_download, ping, adcs, epdm, hk;
+    bool flash, erase, real_cam, cam_on, cam_download, ping, adcs, epdm, hk;
     uint8_t ant_cmd; /* 1=DE EF AA (deploy), 2=DE EF AB (reset flag=0), 3=DE EF AC (set flag=1) */
 } SatTcClass_t;
 
@@ -157,9 +157,6 @@ static void Sat_Classify_Telecommand(const uint8_t *p, uint16_t plen, SatTcClass
     (void)count;
 
     memset(c, 0, sizeof(*c));
-    c->dummy_cam    = (mcu_id == CMD_TYPE_CAMERA && (op2 == 0xBE || data_id == 0x00D0)) ||
-                      (op0 == 0xC5 && op1 == 0xE0) ||
-                      (op0 == 0xCC && (op1 == 0x5E || op1 == 0x58) && op2 == 0xBE);
     c->real_cam     = (mcu_id == CMD_TYPE_CAMERA && op0 == 0xCC && (op1 == 0x5E || op1 == 0x58) &&
                        (op2 == 0xBD || op2 == 0xBC || op2 == 0xCA)) ||
                       (mcu_id == CMD_TYPE_CAMERA && op0 == 0xCA);
@@ -168,9 +165,12 @@ static void Sat_Classify_Telecommand(const uint8_t *p, uint16_t plen, SatTcClass
                       (op0 == 0xC5 && op1 == 0xE0);
     c->cam_on       = c->real_cam;
     c->ping         = (op0 == 0x1D && op1 == 0xD1 && op2 == 0xF5);
-    c->erase        = (op0 == 0xFF && op1 == 0xBE && (op2 == 0xCC || op2 == 0xDD || op2 == 0xAA));
+    c->erase        = (op0 == 0xFF && op1 == 0xBE && (op2 == 0xCC || op2 == 0xDD || op2 == 0xAA)) ||
+                      (op0 == 0x1E && (op1 == 0xD1 || op1 == 0xD2 || op1 == 0xD3 || op1 == 0xD4)) ||
+                      ((op0 == 0x1C || op0 == 0xC9) && op1 == 0xD3);
     c->flash        = (op0 == 0x1D && op1 == 0xD1 && (op2 == 0xF4 || op2 == 0xF8)) ||
                       (op0 == 0x1D && op1 == 0xD2 && (op2 == 0xF7 || op2 == 0xF8)) ||
+                      (op0 == 0x1D && (op1 == 0xD3 || op1 == 0xD4)) ||
                       (op2 == 0xF8) || (data_id == 0x00F8);
     c->hk           = (op0 == 0x1D && (op1 == 0xD1 || op1 == 0xD2) && (op2 == 0xF2 || op2 == 0xF3)) ||
                       (data_id == 0x0001 || data_id == 0x0002 || data_id == 0x00F2 || data_id == 0x00F3) ||
@@ -186,7 +186,7 @@ static void Sat_Classify_Telecommand(const uint8_t *p, uint16_t plen, SatTcClass
 
 static bool Sat_Tc_Is_Known(const SatTcClass_t *c)
 {
-    return c->flash || c->erase || c->dummy_cam || c->real_cam || c->cam_on || c->cam_download || c->ping || c->hk || c->adcs || c->epdm || (c->ant_cmd != 0);
+    return c->flash || c->erase || c->real_cam || c->cam_on || c->cam_download || c->ping || c->hk || c->adcs || c->epdm || (c->ant_cmd != 0);
 }
 
 static bool Sat_Tc_Is_Valid(const SatTcClass_t *c, const uint8_t *p, uint16_t plen)
@@ -1010,18 +1010,6 @@ int main(void) {
                                     s_uart_cmd_idx = 0;
                                     app_state = STATE_DOWNLINK;
                                     break;
-                                } else if (strcasecmp(s_uart_cmd_line, "DUMMY") == 0 || strcasecmp(s_uart_cmd_line, "TC") == 0) {
-                                    static const uint8_t dummy_cmd[13] = {0x53, 0x04, 0xCC, 0x5E, 0xBE, 0, 0xD0, 0,0,0,0,0, 0x45};
-                                    memcpy(s_pending_cmd, dummy_cmd, 13);
-                                    s_pending_cmd_len = 13;
-                                    strncpy(s_pending_src_cs, "GROUND", sizeof(s_pending_src_cs) - 1);
-                                    s_pending_src_cs[sizeof(s_pending_src_cs) - 1] = '\0';
-                                    s_cmd_service_active = true;
-                                    s_last_cmd_time_ms = HAL_GetTick();
-                                    SUBGRF_SetStandby(STDBY_XOSC);
-                                    s_uart_cmd_idx = 0;
-                                    app_state = STATE_DOWNLINK;
-                                    break;
                                 }
                             }
                             s_uart_cmd_idx = 0;
@@ -1113,7 +1101,6 @@ int main(void) {
                     Sat_Classify_Telecommand(payload_ptr, payload_len, &tcc);
                     bool is_flash_cmd        = tcc.flash;
                     bool is_erase_cmd        = tcc.erase;
-                    bool is_dummy_cam_cmd    = tcc.dummy_cam;
                     bool is_cam_on_cmd       = tcc.cam_on;
                     bool is_cam_download_cmd = tcc.cam_download;
                     bool is_ping_cmd         = tcc.ping;
@@ -1122,7 +1109,7 @@ int main(void) {
                     bool is_hk_cmd           = tcc.hk;
                     uint8_t ant_cmd          = tcc.ant_cmd;
 
-                    if (!is_flash_cmd && !is_erase_cmd && !is_dummy_cam_cmd && !is_cam_on_cmd && !is_cam_download_cmd && !is_ping_cmd && !is_hk_cmd && !is_adcs_cmd && !is_epdm_cmd && ant_cmd == 0) {
+                    if (!is_flash_cmd && !is_erase_cmd && !is_cam_on_cmd && !is_cam_download_cmd && !is_ping_cmd && !is_hk_cmd && !is_adcs_cmd && !is_epdm_cmd && ant_cmd == 0) {
                         uart1_printf("[M0+] COMMAND CHECK: UNRECOGNIZED / INVALID OPCODE (0x%02X 0x%02X 0x%02X) -> SENDING NACK\r\n",
                                      op0, op1, op2);
                         /* CW stays paused during NACK transmission */
@@ -1203,10 +1190,8 @@ int main(void) {
                                 Satellite_Send_Camera_Image(cam_pkts, false);
                                 Satellite_Send_Ack_Completed(SAT_MISSION_CAM_RGB);
                             }
-                        } else if (is_cam_on_cmd || is_dummy_cam_cmd) {
-                            uart1_puts(is_dummy_cam_cmd
-                                ? "\r\n>>> [M0+] DUMMY CAM CAPTURE ('MSN' + 'CAM' -> ADCS -> FLASH CAM) <<<\r\n"
-                                : "\r\n>>> [M0+] REAL CAM CAPTURE ('MSN' + 0xCA -> ADCS -> FLASH CAM) <<<\r\n");
+                        } else if (is_cam_on_cmd) {
+                            uart1_puts("\r\n>>> [M0+] REAL CAM CAPTURE ('MSN' + 0xCA -> ADCS -> FLASH CAM) <<<\r\n");
                             /* 1. Send ACK Accepted to Ground Station (twice in GMSK) */
                             Satellite_Send_Ack_Accepted(SAT_MISSION_CAM_RGB);
 
@@ -1386,15 +1371,12 @@ int main(void) {
                         Satellite_Send_Ack_Accepted(SAT_MISSION_UNKNOWN);
                         Satellite_Send_Ping_Response();
                         Satellite_Send_Ack_Completed(SAT_MISSION_UNKNOWN);
-                    } else if (strstr(ascii_cmd, "TESTCAM") != NULL || strstr(ascii_cmd, "DUMMYCAM") != NULL || strcmp(ascii_cmd, "TC") == 0 ||
-                               strstr(ascii_cmd, "CAMON") != NULL || strcmp(ascii_cmd, "CAM ON") == 0) {
-                        bool is_dum_a = (strstr(ascii_cmd, "TESTCAM") != NULL || strstr(ascii_cmd, "DUMMYCAM") != NULL || strcmp(ascii_cmd, "TC") == 0);
-                        static const uint8_t dummy_cmd[13] = {0x53, 0x04, 0xCC, 0x5E, 0xBE, 0, 0xD0, 0,0,0,0,0, 0x45};
+                    } else if (strstr(ascii_cmd, "CAMON") != NULL || strcmp(ascii_cmd, "CAM ON") == 0) {
                         static const uint8_t camon_cmd[13] = {0x53, 0x04, 0xCC, 0x5E, 0xBC, 0, 0, 0,0,0,0,0, 0};
                         Satellite_Send_Ack_Accepted(SAT_MISSION_CAM_RGB);
                         Satellite_GMSK_Release();
                         SHARED_FLASH_REQ->seq = 0;
-                        Sat_Forward_Command_To_M4(is_dum_a ? dummy_cmd : camon_cmd, 13);
+                        Sat_Forward_Command_To_M4(camon_cmd, 13);
                         {
                             uint32_t wait_start = HAL_GetTick();
                             bool m4_captured = false;

@@ -66,7 +66,8 @@ struct spi_dev_s *g_spidev5 = NULL;
 void weak_function stm32_spidev_initialize(void)
 {
 #ifdef CONFIG_STM32_SPI3
-  stm32_configgpio(GPIO_SPI3_NSS);   /* RGB OpenMV CS on PC9 (idle HIGH) */
+  stm32_configgpio(GPIO_SPI3_NSS);      /* RGB OpenMV CS on PC9 (idle HIGH) */
+  stm32_configgpio(GPIO_SPI3_FLASH_CS); /* Backup MT25Q Flash CS on PA15 (idle HIGH) */
 #endif
 #ifdef CONFIG_STM32_SPI4
   stm32_configgpio(GPIO_SPI4_NSS);   /* NIR OpenMV CS on PE3 (idle HIGH) */
@@ -144,7 +145,14 @@ void stm32_spi3select(struct spi_dev_s *dev,
 {
   spiinfo("devid: %d CS: %s\n",
           (int)devid, selected ? "assert" : "de-assert");
-  stm32_gpiowrite(GPIO_SPI3_NSS, !selected);
+  if (devid == SPIDEV_FLASH(0))
+    {
+      stm32_gpiowrite(GPIO_SPI3_FLASH_CS, !selected);
+    }
+  else
+    {
+      stm32_gpiowrite(GPIO_SPI3_NSS, !selected);
+    }
 }
 
 uint8_t stm32_spi3status(struct spi_dev_s *dev, uint32_t devid)

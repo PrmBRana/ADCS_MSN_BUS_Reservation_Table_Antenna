@@ -31,6 +31,8 @@
 #include <termios.h>
 #include <poll.h>
 #include <time.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 
 #include <nuttx/spi/spi.h>
 
@@ -130,6 +132,275 @@ static int g_fd_uart7  = -1;  /* OBC interface */
 static int g_fd_uart8  = -1;  /* Camera interface */
 static int g_fd_uart4  = -1;  /* EPDM interface */
 static int g_fd_usart2 = -1;  /* Debug interface (or -1 if stdout) */
+
+/* ================================================================== */
+/*  SPI3 Backup Flash (MT25Q @ PC10/PC11/PC12, CS=PA15)               */
+/*  Same 11-partition layout as OBC for redundant mission/HK storage  */
+/* ================================================================== */
+
+struct msn_flash_part_s
+{
+  const char *name;
+  const char *dev_path;
+  const char *mnt_path;
+  const char *file_path;
+  uint32_t    base_addr;
+  uint32_t    size_bytes;
+};
+
+static const struct msn_flash_part_s g_msn_flash_parts[] =
+{
+  { "HK_1",      "/dev/hk1",       "/mnt/hk1",       "/mnt/hk1/telemetry.bin",      0x00000000u, 32u * 1024u * 1024u },
+  { "HK_2",      "/dev/hk2",       "/mnt/hk2",       "/mnt/hk2/imu.bin",            0x02000000u, 32u * 1024u * 1024u },
+  { "ADCS_MSN",  "/dev/adcs",      "/mnt/adcs",      "/mnt/adcs/adcs.bin",          0x04000000u,  8u * 1024u * 1024u },
+  { "CAM_RGB",   "/dev/cam_rgb",   "/mnt/cam_rgb",   "/mnt/cam_rgb/capture_01.raw", 0x04800000u, 16u * 1024u * 1024u },
+  { "CAM_NIR",   "/dev/cam_nir",   "/mnt/cam_nir",   "/mnt/cam_nir/capture_02.raw", 0x05800000u, 16u * 1024u * 1024u },
+  { "EPDM_MSN",  "/dev/epdm",      "/mnt/epdm",      "/mnt/epdm/epdm.bin",          0x06800000u,  8u * 1024u * 1024u },
+  { "DP_M_MSN",  "/dev/dpm",       "/mnt/dpm",       "/mnt/dpm/dpm.bin",            0x07000000u,  8u * 1024u * 1024u },
+  { "RSV_Table", "/dev/rsv_table", "/mnt/rsv_table", "/mnt/rsv_table/rsv.bin",      0x07800000u,  2u * 1024u * 1024u },
+  { "Imp_Flags", "/dev/imp_flags", "/mnt/imp_flags", "/mnt/imp_flags/flags.bin",    0x07A00000u,  2u * 1024u * 1024u },
+  { "Part_Size", "/dev/part_size", "/mnt/part_size", "/mnt/part_size/size.bin",     0x07C00000u,  2u * 1024u * 1024u },
+  { "Seek_Ptr",  "/dev/seek_ptr",  "/mnt/seek_ptr",  "/mnt/seek_ptr/seek.bin",      0x07E00000u,  2u * 1024u * 1024u },
+};
+
+static int         g_backup_fd   = -1;
+static const char *g_backup_mnt  = NULL;
+static uint8_t     g_cam_bkp_img = 0u;
+
+static void msn_backup_close(void)
+{
+  if (g_backup_fd >= 0)
+    {
+      fsync(g_backup_fd);
+      close(g_backup_fd);
+      g_backup_fd = -1;
+    }
+  if (g_backup_mnt != NULL)
+    {
+      umount(g_backup_mnt);
+      g_backup_mnt = NULL;
+    }
+}
+
+static bool msn_backup_open(const struct msn_flash_part_s *part, bool append)
+{
+  if (part == NULL)
+    {
+      return false;
+    }
+  stm32_configgpio(GPIO_FLASH_MUX_PD1);
+  stm32_gpiowrite(GPIO_FLASH_MUX_PD1, true);
+  msn_backup_close();
+  mkdir("/mnt", 0777);
+  mkdir(part->mnt_path, 0777);
+  if (mount(part->dev_path, part->mnt_path, "littlefs", 0, "autoformat") < 0)
+    {
+      if (errno != EBUSY && errno != EEXIST)
+        {
+          return false;
+        }
+    }
+  int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+  g_backup_fd = open(part->file_path, flags, 0666);
+  if (g_backup_fd < 0)
+    {
+      umount(part->mnt_path);
+      return false;
+    }
+  g_backup_mnt = part->mnt_path;
+  return true;
+}
+
+static void msn_backup_write(const uint8_t *data, size_t len)
+{
+  if (g_backup_fd >= 0 && data != NULL && len > 0u)
+    {
+      write(g_backup_fd, data, len);
+    }
+}
+
+static const struct msn_flash_part_s *msn_find_fm2_part(uint8_t d_byte, uint8_t f_byte)
+{
+  const char *dev = NULL;
+  if (d_byte == 0xD3u)
+    {
+      switch (f_byte)
+        {
+          case 0xF3u: dev = "/dev/hk1";       break;
+          case 0xFAu: dev = "/dev/hk2";       break;
+          case 0xF1u: dev = "/dev/imp_flags"; break;
+          case 0xF4u: dev = "/dev/rsv_table"; break;
+          case 0xF0u: dev = "/dev/seek_ptr";  break;
+          default: break;
+        }
+    }
+  else if (d_byte == 0xD4u)
+    {
+      switch (f_byte)
+        {
+          case 0xF5u: dev = "/dev/cam_rgb";   break;
+          case 0xF6u: dev = "/dev/cam_nir";   break;
+          case 0xF7u: dev = "/dev/epdm";      break;
+          case 0xF8u: dev = "/dev/adcs";      break;
+          case 0xFBu: dev = "/dev/dpm";       break;
+          default: break;
+        }
+    }
+  if (dev == NULL)
+    {
+      return NULL;
+    }
+  for (size_t i = 0; i < sizeof(g_msn_flash_parts) / sizeof(g_msn_flash_parts[0]); i++)
+    {
+      if (strcmp(g_msn_flash_parts[i].dev_path, dev) == 0)
+        {
+          return &g_msn_flash_parts[i];
+        }
+    }
+  return NULL;
+}
+
+static bool msn_uart7_read_exact(uint8_t *buf, size_t len, uint32_t timeout_ms)
+{
+  size_t got = 0u;
+  uint32_t t0 = get_tick_ms();
+  while (got < len && (uint32_t)(get_tick_ms() - t0) < timeout_ms)
+    {
+      struct pollfd pfd = { .fd = g_fd_uart7, .events = POLLIN };
+      if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN))
+        {
+          ssize_t n = read(g_fd_uart7, buf + got, len - got);
+          if (n > 0)
+            {
+              got += (size_t)n;
+              t0 = get_tick_ms();
+            }
+        }
+    }
+  return (got == len);
+}
+
+static void msn_handle_fm2_erase(uint8_t d_byte, uint8_t f_byte, const uint8_t *cmd13)
+{
+  const struct msn_flash_part_s *part = msn_find_fm2_part(d_byte, f_byte);
+  if (part != NULL)
+    {
+      msn_backup_close();
+      mkdir("/mnt", 0777);
+      mkdir(part->mnt_path, 0777);
+      umount(part->mnt_path);
+      if (mount(part->dev_path, part->mnt_path, "littlefs", 0, "forceformat") == 0)
+        {
+          umount(part->mnt_path);
+          Debug_Printf("[MSN FM-2 ERASE] Formatted %s (%s)\r\n", part->name, part->dev_path);
+        }
+    }
+  if (g_fd_uart4 >= 0 && d_byte == 0xD4u && f_byte == 0xF7u)
+    {
+      write(g_fd_uart4, cmd13, CMD_FRAME_LEN);
+    }
+}
+
+static void msn_handle_fm2_copy(uint8_t d_byte, uint8_t f_byte)
+{
+  const struct msn_flash_part_s *part = msn_find_fm2_part(d_byte, f_byte);
+  uint8_t hdr[4];
+  if (!msn_uart7_read_exact(hdr, 4u, 3000u))
+    {
+      uint8_t nack = 0xEEu;
+      uart_write_all(g_fd_uart7, &nack, 1u, 100u);
+      return;
+    }
+  uint32_t total_len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
+                       ((uint32_t)hdr[2] << 8)  | (uint32_t)hdr[3];
+  bool ok = msn_backup_open(part, false);
+  uint8_t buf[128];
+  uint32_t rem = total_len;
+  while (rem > 0u)
+    {
+      size_t chunk = (rem > sizeof(buf)) ? sizeof(buf) : (size_t)rem;
+      if (!msn_uart7_read_exact(buf, chunk, 3000u))
+        {
+          ok = false;
+          break;
+        }
+      if (ok)
+        {
+          msn_backup_write(buf, chunk);
+        }
+      rem -= (uint32_t)chunk;
+    }
+  msn_backup_close();
+  uint8_t ack = ok ? 0xAAu : 0xEEu;
+  uart_write_all(g_fd_uart7, &ack, 1u, 100u);
+  Debug_Printf("[MSN FM-2 COPY] %s <- %lu B (%s)\r\n",
+               part ? part->name : "UNKNOWN", (unsigned long)total_len, ok ? "OK" : "FAIL");
+}
+
+static void msn_handle_fm2_download(const uint8_t *cmd13)
+{
+  const struct msn_flash_part_s *part = msn_find_fm2_part(cmd13[3], cmd13[4]);
+  uint32_t cmd_addr = ((uint32_t)cmd13[7] << 24) | ((uint32_t)cmd13[8] << 16) |
+                      ((uint32_t)cmd13[9] << 8)  | (uint32_t)cmd13[10];
+  uint16_t req_pkts = ((uint16_t)cmd13[11] << 8) | (uint16_t)cmd13[12];
+  uint8_t cnt_hdr[2] = { 0u, 0u };
+
+  if (part == NULL)
+    {
+      uart_write_all(g_fd_uart7, cnt_hdr, 2u, 100u);
+      return;
+    }
+
+  msn_backup_close();
+  mkdir("/mnt", 0777);
+  mkdir(part->mnt_path, 0777);
+  if (mount(part->dev_path, part->mnt_path, "littlefs", 0, "autoformat") < 0 &&
+      errno != EBUSY && errno != EEXIST)
+    {
+      uart_write_all(g_fd_uart7, cnt_hdr, 2u, 100u);
+      return;
+    }
+
+  int fd = open(part->file_path, O_RDONLY);
+  if (fd < 0)
+    {
+      umount(part->mnt_path);
+      uart_write_all(g_fd_uart7, cnt_hdr, 2u, 100u);
+      return;
+    }
+
+  off_t fsz = lseek(fd, 0, SEEK_END);
+  uint32_t rel = (cmd_addr >= part->base_addr) ? (cmd_addr - part->base_addr) : cmd_addr;
+  if (fsz <= (off_t)rel)
+    {
+      close(fd);
+      umount(part->mnt_path);
+      uart_write_all(g_fd_uart7, cnt_hdr, 2u, 100u);
+      return;
+    }
+
+  uint32_t avail = (uint32_t)(((uint32_t)fsz - rel + 127u) / 128u);
+  uint16_t actual = (req_pkts == 0u || (uint32_t)req_pkts > avail)
+                    ? (avail > 65535u ? 65535u : (uint16_t)avail)
+                    : req_pkts;
+  cnt_hdr[0] = (uint8_t)(actual >> 8);
+  cnt_hdr[1] = (uint8_t)(actual & 0xFFu);
+  uart_write_all(g_fd_uart7, cnt_hdr, 2u, 200u);
+
+  lseek(fd, (off_t)rel, SEEK_SET);
+  uint8_t pkt[128];
+  for (uint16_t p = 0; p < actual; p++)
+    {
+      memset(pkt, 0, sizeof(pkt));
+      read(fd, pkt, sizeof(pkt));
+      uart_write_all(g_fd_uart7, pkt, sizeof(pkt), 300u);
+      usleep(10000);
+    }
+  close(fd);
+  umount(part->mnt_path);
+  Debug_Printf("[MSN FM-2 DL] %s: sent %u pkts from rel=0x%08lX\r\n",
+               part->name, (unsigned)actual, (unsigned long)rel);
+}
 
 static struct spi_dev_s *g_spi1 = NULL; /* ADCS Mag (PA4 CS) */
 static struct spi_dev_s *g_spi4 = NULL; /* ADCS Gyro (PE4 CS) */
@@ -575,6 +846,7 @@ static void EPDM_ForwardData(bool force_now)
       int wret = uart_write_some(g_fd_uart7, tx_buf, cnt, CAM_UART_TIMEOUT, &sent);
       if (sent > 0u)
         {
+          msn_backup_write(tx_buf, sent);
           uint32_t prev = epdm_forwarded_bytes;
           epdm_tail = (uint16_t)((epdm_tail + sent) & EPDM_RX_BUFFER_MASK);
           epdm_forwarded_bytes += sent;
@@ -822,6 +1094,8 @@ static void ADCS_StartMission(void)
                gyro_id, mag_id);
 
   static const uint8_t adcs_hdr[4] = { 'A', 'D', 'C', 'S' };
+  msn_backup_open(msn_find_fm2_part(0xD4u, 0xF8u), true);
+  msn_backup_write(adcs_hdr, 4u);
   uart_write_all(g_fd_uart7, adcs_hdr, 4u, CAM_UART_TIMEOUT);
 
   adcs_msn_active     = 1;
@@ -863,6 +1137,7 @@ static void ADCS_Service(void)
     {
       adcs_sent_bytes += sizeof(pkt);
     }
+  msn_backup_write(pkt, sizeof(pkt));
 
   Debug_Printf("[ADCS] Sample #%u/%u | G(x100)=%d,%d,%d T=%d | M(x100)=%d,%d,%d -> sent to OBC\r\n",
                (unsigned)adcs_sample_count, (unsigned)ADCS_DURATION_SAMPLES,
@@ -872,6 +1147,8 @@ static void ADCS_Service(void)
     {
       static const uint8_t adcs_ftr[2] = { 0xFFu, 0xD9u };
       uart_write_all(g_fd_uart7, adcs_ftr, 2u, CAM_UART_TIMEOUT);
+      msn_backup_write(adcs_ftr, 2u);
+      msn_backup_close();
       adcs_sent_bytes += 2u;
       adcs_msn_active = 0;
       Debug_Printf("[ADCS] 1-min mission complete (%u samples, %lu B sent + FF D9)\r\n",
@@ -920,6 +1197,7 @@ static void EPDM_StartMission(void)
 
   stm32_gpiowrite(GPIO_OCP_EPDM, true);
   stm32_gpiowrite(GPIO_EN_EPDM, true);
+  msn_backup_open(msn_find_fm2_part(0xD4u, 0xF7u), true);
   Debug_Printf("[EPDM] PB14 OCP_EPDM = HIGH, PB13 EN_EPDM = HIGH (1-min mission started)\r\n");
 }
 
@@ -944,6 +1222,7 @@ static void EPDM_StopMission(void)
     }
 
   uart_flush_rx(g_fd_uart4);
+  msn_backup_close();
   Debug_Printf("[EPDM] 1-min timeout -> PB13 EN_EPDM = LOW, PB14 OCP_EPDM = LOW | Forwarded %lu B\r\n",
                (unsigned long)epdm_forwarded_bytes);
   adcs_state = ADCS_STATE_WAIT_HANDSHAKE;
@@ -997,6 +1276,8 @@ static void Camera_StartCapture(void)
 
   /* Enable camera power (PB12 HIGH triggers OCP of camera board) */
   stm32_gpiowrite(GPIO_EN_CAM, true);
+  g_cam_bkp_img = 0u;
+  msn_backup_open(msn_find_fm2_part(0xD4u, 0xF5u), true);
 
   cam_start_tick        = get_tick_ms();
   last_cam_trigger_tick = cam_start_tick;
@@ -1140,6 +1421,7 @@ static void Camera_ForwardOneChunk(void)
   int wret = uart_write_some(g_fd_uart7, tx_buffer, count, CAM_UART_TIMEOUT, &sent);
   if (sent > 0u)
     {
+      msn_backup_write(tx_buffer, sent);
       cam_tail = (uint16_t)((cam_tail + sent) & CAM_RX_BUFFER_MASK);
       cam_forwarded_bytes += sent;
 
@@ -1155,6 +1437,15 @@ static void Camera_ForwardOneChunk(void)
     {
       if (chunk_hit_eoi)
         {
+          g_cam_bkp_img++;
+          if (g_cam_bkp_img == 1u)
+            {
+              msn_backup_open(msn_find_fm2_part(0xD4u, 0xF6u), true);
+            }
+          else
+            {
+              msn_backup_close();
+            }
           cam_next_tx_tick = get_tick_ms() + CAM_INTER_IMAGE_PAUSE_MS;
           Debug_Printf("[CAM] EOI forwarded -> pausing %u ms for OBC partition switch\r\n",
                        (unsigned)CAM_INTER_IMAGE_PAUSE_MS);
@@ -1527,7 +1818,7 @@ int main(int argc, FAR char *argv[])
 
                         if (mcu_id == MCU_ID_CAM && op0 == 0xCCu &&
                             (op1 == 0x5Eu || op1 == 0x58u) &&
-                            (op2 == 0xBDu || op2 == 0xBCu || op2 == 0xBEu))
+                            (op2 == 0xBDu || op2 == 0xBCu))
                           {
                             Camera_StartCapture();
                           }
@@ -1540,6 +1831,18 @@ int main(int argc, FAR char *argv[])
                           {
                             Debug_Printf("[MSN] ADCS mission command accepted\r\n");
                             ADCS_StartMission();
+                          }
+                        else if (op0 == 0x1Eu && (op1 == 0xD3u || op1 == 0xD4u))
+                          {
+                            msn_handle_fm2_erase(op1, op2, cmd_frame);
+                          }
+                        else if ((op0 == 0x1Cu || op0 == 0xC9u) && op1 == 0xD3u)
+                          {
+                            msn_handle_fm2_copy(op1, op2);
+                          }
+                        else if (op0 == 0x1Du && (op1 == 0xD3u || op1 == 0xD4u))
+                          {
+                            msn_handle_fm2_download(cmd_frame);
                           }
                         else
                           {

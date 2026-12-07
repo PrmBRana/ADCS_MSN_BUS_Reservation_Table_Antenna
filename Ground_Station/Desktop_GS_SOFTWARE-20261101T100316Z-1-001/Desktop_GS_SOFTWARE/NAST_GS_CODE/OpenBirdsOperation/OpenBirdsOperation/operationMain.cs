@@ -75,6 +75,12 @@ namespace OpenBirdsOperation
         private volatile bool autoSaveInProgress = false;
         private string autoSaveSessionFolder = null;
         private bool syncingCmdFields = false;
+        private CheckBox chkRsvAfterTime;
+        private TextBox txtRsvTime;
+        private Label lblRsvHexPreview;
+        private Button btnRsvLastTime;
+        private uint lastRsvTimeSec = 60u;
+        private System.Windows.Forms.Timer rsvClockTimer;
 
         private const uint PacketByteStride = 128u; // 0x80 bytes per flash/camera packet
 
@@ -740,6 +746,7 @@ namespace OpenBirdsOperation
             {
                 cmbAddrPreset.SelectedIndex = 0;
             }
+            InitReservationTimeControls();
             SyncQuickEditFieldsFromCommandHex(true);
 
             try
@@ -894,6 +901,14 @@ namespace OpenBirdsOperation
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
                 return;
+            }
+
+            if ((cmdBytes[1] == "03" || cmdBytes[1] == "04" || cmdBytes[1] == "05") &&
+                uint.TryParse(cmdBytes[9] + cmdBytes[10] + cmdBytes[11] + cmdBytes[12],
+                              NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint txRsvSec) &&
+                txRsvSec > 0u)
+            {
+                lastRsvTimeSec = txRsvSec;
             }
 
             // Require explicit non-zero packet count on flash/partition download commands
@@ -3460,8 +3475,260 @@ namespace OpenBirdsOperation
                 {
                     lblPktHexPreview.Text = $"{pkts} [{b[11]:X2} {b[12]:X2}]";
                 }
+                uint rsvSec = ((uint)b[9] << 24) | ((uint)b[10] << 16) | ((uint)b[11] << 8) | b[12];
+                bool rsvCapable = IsReservationCapableCommand(b);
+                if (chkRsvAfterTime != null)
+                {
+                    chkRsvAfterTime.Enabled = rsvCapable;
+                    chkRsvAfterTime.Checked = rsvCapable && (rsvSec > 0u);
+                }
+                if (txtRsvTime != null)
+                {
+                    txtRsvTime.Enabled = rsvCapable && (rsvSec > 0u);
+                    if (forceOverwriteInputs || !txtRsvTime.Focused)
+                    {
+                        txtRsvTime.Text = rsvCapable ? rsvSec.ToString(CultureInfo.InvariantCulture) : "0";
+                        txtRsvTime.BackColor = SystemColors.Window;
+                    }
+                }
+                if (btnRsvLastTime != null)
+                {
+                    btnRsvLastTime.Enabled = rsvCapable;
+                }
+                if (lblRsvHexPreview != null)
+                {
+                    UpdateRsvRealTimeDisplay(b, rsvCapable, rsvSec);
+                }
             }
             catch { }
+            finally
+            {
+                syncingCmdFields = false;
+            }
+        }
+
+        private static bool IsReservationCapableCommand(byte[] b)
+        {
+            if (b == null || b.Length < 13 || b[0] != 0x53) return false;
+            if (b[1] == 0x03 || b[1] == 0x05) return true; // ADCS or EPDM mission
+            if (b[1] == 0x04 && b[2] != 0x1D) return true; // Camera run (not 1D download)
+            return false;
+        }
+
+        private static string FormatRunAfterDuration(uint rsvSec)
+        {
+            if (rsvSec < 60u) return $"{rsvSec}s";
+            uint h = rsvSec / 3600u;
+            uint m = (rsvSec % 3600u) / 60u;
+            uint s = rsvSec % 60u;
+            var parts = new List<string>(3);
+            if (h > 0u) parts.Add($"{h}h");
+            if (m > 0u) parts.Add($"{m}m");
+            if (s > 0u) parts.Add($"{s}s");
+            return string.Join(" ", parts);
+        }
+
+        private void UpdateRsvRealTimeDisplay(byte[] b, bool rsvCapable, uint rsvSec)
+        {
+            if (lblRsvHexPreview == null) return;
+            if (!rsvCapable || b == null || b.Length < 13)
+            {
+                lblRsvHexPreview.Text = "EPDM/ADCS/CAM only";
+                return;
+            }
+            if (rsvSec == 0u)
+            {
+                lblRsvHexPreview.Text = "[00 00 00 00] Instant";
+                return;
+            }
+            lblRsvHexPreview.Text = $"[{b[9]:X2} {b[10]:X2} {b[11]:X2} {b[12]:X2}] Run after {FormatRunAfterDuration(rsvSec)}";
+        }
+
+        private void InitReservationTimeControls()
+        {
+            if (tabPage1 == null || Comments == null || TransmitButton == null || txtRsvTime != null) return;
+
+            int rsvPanelW = 325;
+            int rightEdge = TransmitButton.Left - 8;
+            int rsvLeft = rightEdge - rsvPanelW;
+            if (rsvLeft > Comments.Left + 120)
+            {
+                Comments.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+                Comments.Width = rsvLeft - Comments.Left - 8;
+            }
+
+            var pnlRsv = new Panel
+            {
+                Name = "pnlRsvControls",
+                Location = new Point(rsvLeft, Comments.Top),
+                Size = new Size(rsvPanelW, Math.Max(28, Comments.Height)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                BackColor = tabPage1.BackColor
+            };
+
+            int midY = Math.Max(2, (pnlRsv.Height - 24) / 2);
+
+            chkRsvAfterTime = new CheckBox
+            {
+                AutoSize = true,
+                Font = new Font("Microsoft Sans Serif", 8F, FontStyle.Bold),
+                Location = new Point(2, midY + 3),
+                Name = "chkRsvAfterTime",
+                Text = "After(s):"
+            };
+            chkRsvAfterTime.CheckedChanged += (s, e) =>
+            {
+                if (syncingCmdFields) return;
+                if (chkRsvAfterTime.Checked)
+                {
+                    if (txtRsvTime != null)
+                    {
+                        txtRsvTime.Enabled = true;
+                        if (txtRsvTime.Text == "0" || string.IsNullOrWhiteSpace(txtRsvTime.Text))
+                        {
+                            txtRsvTime.Text = lastRsvTimeSec.ToString(CultureInfo.InvariantCulture);
+                        }
+                    }
+                    ApplyReservationTimeToCommand();
+                }
+                else
+                {
+                    if (txtRsvTime != null)
+                    {
+                        txtRsvTime.Enabled = false;
+                        txtRsvTime.Text = "0";
+                    }
+                    ApplyReservationTimeToCommand();
+                }
+            };
+
+            txtRsvTime = new TextBox
+            {
+                Font = new Font("Consolas", 9.5F, FontStyle.Bold),
+                Location = new Point(78, midY),
+                Name = "txtRsvTime",
+                Size = new Size(52, 22),
+                Text = "0"
+            };
+            txtRsvTime.TextChanged += (s, e) => ApplyReservationTimeToCommand();
+
+            btnRsvLastTime = new Button
+            {
+                BackColor = Color.FromArgb(241, 245, 249),
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Microsoft Sans Serif", 8F, FontStyle.Bold),
+                Location = new Point(134, midY - 1),
+                Name = "btnRsvLastTime",
+                Size = new Size(44, 24),
+                Text = "Last"
+            };
+            btnRsvLastTime.Click += (s, e) =>
+            {
+                if (chkRsvAfterTime != null && chkRsvAfterTime.Enabled)
+                {
+                    chkRsvAfterTime.Checked = true;
+                }
+                txtRsvTime.Text = lastRsvTimeSec.ToString(CultureInfo.InvariantCulture);
+                txtRsvTime.Focus();
+                txtRsvTime.SelectAll();
+            };
+
+            lblRsvHexPreview = new Label
+            {
+                AutoSize = true,
+                Font = new Font("Consolas", 8.0F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(29, 78, 216),
+                Location = new Point(182, midY + 4),
+                Name = "lblRsvHexPreview",
+                Text = "[00 00 00 00]"
+            };
+
+            pnlRsv.Controls.Add(chkRsvAfterTime);
+            pnlRsv.Controls.Add(txtRsvTime);
+            pnlRsv.Controls.Add(btnRsvLastTime);
+            pnlRsv.Controls.Add(lblRsvHexPreview);
+
+            tabPage1.Controls.Add(pnlRsv);
+            pnlRsv.BringToFront();
+
+            rsvClockTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            rsvClockTimer.Tick += (s, e) =>
+            {
+                if (lblRsvHexPreview == null) return;
+                byte[] cur = ParseCommandHexBytes();
+                bool cap = IsReservationCapableCommand(cur);
+                uint sec = (cur != null && cur.Length >= 13)
+                    ? (((uint)cur[9] << 24) | ((uint)cur[10] << 16) | ((uint)cur[11] << 8) | cur[12])
+                    : 0u;
+                UpdateRsvRealTimeDisplay(cur, cap, sec);
+            };
+            rsvClockTimer.Start();
+        }
+
+        private void ApplyReservationTimeToCommand()
+        {
+            if (syncingCmdFields || txtRsvTime == null) return;
+
+            byte[] bytes = ParseCommandHexBytes();
+            if (!IsReservationCapableCommand(bytes)) return;
+
+            uint rsvSec = 0u;
+            bool valid = false;
+            if (chkRsvAfterTime != null && !chkRsvAfterTime.Checked)
+            {
+                rsvSec = 0u;
+                valid = true;
+            }
+            else
+            {
+                string s = (txtRsvTime.Text ?? "").Trim();
+                if (string.IsNullOrEmpty(s))
+                {
+                    rsvSec = 0u;
+                    valid = true;
+                }
+                else if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                {
+                    valid = uint.TryParse(s.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out rsvSec);
+                }
+                else
+                {
+                    valid = uint.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out rsvSec);
+                }
+            }
+
+            if (!valid)
+            {
+                txtRsvTime.BackColor = Color.MistyRose;
+                return;
+            }
+            txtRsvTime.BackColor = SystemColors.Window;
+
+            bytes[9]  = (byte)((rsvSec >> 24) & 0xFF);
+            bytes[10] = (byte)((rsvSec >> 16) & 0xFF);
+            bytes[11] = (byte)((rsvSec >> 8) & 0xFF);
+            bytes[12] = (byte)(rsvSec & 0xFF);
+
+            if (rsvSec > 0u)
+            {
+                lastRsvTimeSec = rsvSec;
+            }
+
+            syncingCmdFields = true;
+            try
+            {
+                var sb = new StringBuilder(38);
+                for (int i = 0; i < 13; i++)
+                {
+                    if (i > 0) sb.Append(' ');
+                    sb.Append(bytes[i].ToString("X2"));
+                }
+                Command_HEX.Text = sb.ToString();
+                if (lblRsvHexPreview != null)
+                {
+                    UpdateRsvRealTimeDisplay(bytes, true, rsvSec);
+                }
+            }
             finally
             {
                 syncingCmdFields = false;

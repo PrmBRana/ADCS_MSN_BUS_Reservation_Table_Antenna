@@ -10,10 +10,8 @@
  *   3. Wait for command from OBC on UART7:
  *      - 0xCA  : Real camera capture -> send 53 04 CC 5E BD... to CAM on UART8,
  *                receive two JPEGs (FF D8 ... FF D9) with 30 s timeout,
- *                stream via ring buffer to OBC on UART7 (or NACK on timeout/null).
- *      - "CAM" : Dummy camera capture -> stream g_dummy_camera_image
- *                (camera_dummy_image.h, FF D8 ... FF D9) via ring buffer
- *                to OBC on UART7.
+ *                stream via ring buffer to OBC on UART7 (or NACK on timeout/null)
+ *                and store to SPI3 backup flash.
  *      - NULL / invalid / timeout -> reject and send NACK (0xEE) to OBC.
  */
 
@@ -26,9 +24,10 @@
 #include <errno.h>
 #include <time.h>
 #include <termios.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 
 #include "ring_buffer.h"
-#include "camera_dummy_image.h"
 
 /* ---- Device configuration ----
  * On stm32f427-custom when USART1 and USART2 (console) are both enabled:
@@ -56,7 +55,6 @@
 #define UART8_BAUD        B115200
 
 #define CMD_FROM_OBC      0xCA           /* Real camera command */
-#define CMD_DUMMY_OBC     0xD0           /* Internal code returned when "CAM" dummy command received */
 #define CMD_INVALID_OBC   0x00           /* Null / rejected command */
 #define NACK_BYTE         0xEE           /* change to your protocol's NACK */
 #define IMAGE_COUNT       2
@@ -206,13 +204,12 @@ static int wait_handshake(int fd, uint8_t *buf, int maxlen)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Step 3: wait for command 0xCA (real) or "CAM" (dummy) from OBC    */
+/*  Step 3: wait for command 0xCA (real camera) from OBC              */
 /*          Rejects if command read is null, invalid, or times out.   */
 /* ------------------------------------------------------------------ */
 static uint8_t wait_for_command(int fd_obc, uint8_t expect)
 {
   uint8_t b;
-  int cam_idx = 0;
   int msn_idx = 0;
   uint32_t t0 = now_ms();
 
@@ -234,26 +231,6 @@ static uint8_t wait_for_command(int fd_obc, uint8_t expect)
           if (b == expect)
             {
               return CMD_FROM_OBC;
-            }
-
-          /* Dummy camera command: "CAM" (3 bytes 'C', 'A', 'M') */
-          if (cam_idx == 0 && b == 'C')
-            {
-              cam_idx = 1;
-              continue;
-            }
-          else if (cam_idx == 1 && b == 'A')
-            {
-              cam_idx = 2;
-              continue;
-            }
-          else if (cam_idx == 2 && b == 'M')
-            {
-              return CMD_DUMMY_OBC;
-            }
-          else
-            {
-              cam_idx = (b == 'C') ? 1 : 0;
             }
 
           /* If OBC retried sending "MSN" handshake, re-echo "MSN" instead of NACK */
@@ -294,7 +271,70 @@ static uint8_t wait_for_command(int fd_obc, uint8_t expect)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Ring buffer -> OBC (UART7)                                         */
+/*  SPI3 Backup Flash (PC10/PC11/PC12, CS=PA15)                       */
+/* ------------------------------------------------------------------ */
+static int         g_adcs_bkp_fd  = -1;
+static const char *g_adcs_bkp_mnt = NULL;
+static uint32_t    g_adcs_bkp_fid = 0xFFFFFFFFu;
+
+static void adcs_bkp_close(void)
+{
+  if (g_adcs_bkp_fd >= 0)
+    {
+      fsync(g_adcs_bkp_fd);
+      close(g_adcs_bkp_fd);
+      g_adcs_bkp_fd = -1;
+    }
+  if (g_adcs_bkp_mnt != NULL)
+    {
+      umount(g_adcs_bkp_mnt);
+      g_adcs_bkp_mnt = NULL;
+    }
+  g_adcs_bkp_fid = 0xFFFFFFFFu;
+}
+
+static void adcs_bkp_write_chunk(uint32_t frame_id, const uint8_t *data,
+                                 size_t len, uint8_t is_last)
+{
+  const char *dev  = (frame_id == 1u) ? "/dev/cam_nir" : "/dev/cam_rgb";
+  const char *mnt  = (frame_id == 1u) ? "/mnt/cam_nir" : "/mnt/cam_rgb";
+  const char *file = (frame_id == 1u) ? "/mnt/cam_nir/capture_02.raw"
+                                      : "/mnt/cam_rgb/capture_01.raw";
+
+  if (g_adcs_bkp_fid != frame_id)
+    {
+      adcs_bkp_close();
+      mkdir("/mnt", 0777);
+      mkdir(mnt, 0777);
+      if (mount(dev, mnt, "littlefs", 0, "autoformat") == 0 ||
+          errno == EBUSY || errno == EEXIST)
+        {
+          g_adcs_bkp_fd = open(file, O_WRONLY | O_CREAT | O_APPEND, 0666);
+          if (g_adcs_bkp_fd >= 0)
+            {
+              g_adcs_bkp_mnt = mnt;
+              g_adcs_bkp_fid = frame_id;
+            }
+          else
+            {
+              umount(mnt);
+            }
+        }
+    }
+
+  if (g_adcs_bkp_fd >= 0 && data != NULL && len > 0u)
+    {
+      write(g_adcs_bkp_fd, data, len);
+    }
+
+  if (is_last)
+    {
+      adcs_bkp_close();
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Ring buffer -> OBC (UART7) + SPI3 Backup Flash                    */
 /* ------------------------------------------------------------------ */
 static void drain_rb_to_obc(int fd_obc)
 {
@@ -302,6 +342,7 @@ static void drain_rb_to_obc(int fd_obc)
 
   while (rb_read(&c) == 0)
     {
+      adcs_bkp_write_chunk(c.frame_id, c.data, c.len, c.is_last);
       uart_write_all(fd_obc, c.data, c.len);
       usleep(2000);
     }
@@ -438,38 +479,14 @@ int ADCS_main(int argc, char *argv[])
         }
       printf("[ADCS] Handshake 'MSN' echoed to OBC\n");
 
-      /* ---- 3. Wait for command 0xCA (Real) or "CAM" (Dummy) from OBC ---- */
-      printf("\n========== Command waiting (0x%02X or 'CAM' on UART7) ==========\n",
+      /* ---- 3. Wait for command 0xCA from OBC ---- */
+      printf("\n========== Command waiting (0x%02X on UART7) ==========\n",
              CMD_FROM_OBC);
       cmd_received = wait_for_command(fd_obc, CMD_FROM_OBC);
 
       if (cmd_received == CMD_INVALID_OBC)
         {
           printf("[ADCS] Command rejected (null or invalid)\n");
-          continue;
-        }
-
-      if (cmd_received == CMD_DUMMY_OBC)
-        {
-          printf("[ADCS] Command 'CAM' (Dummy) received -> Sending dummy image x%d (%u bytes each) to OBC on UART7\n",
-                 IMAGE_COUNT, (unsigned)DUMMY_CAM_RAW_IMAGE_SIZE);
-
-          struct rx_state_s st;
-          memset(&st, 0, sizeof(st));
-
-          for (int img = 0; img < IMAGE_COUNT; img++)
-            {
-              process_bytes(&st, fd_obc, g_dummy_camera_image, DUMMY_CAM_RAW_IMAGE_SIZE);
-              drain_rb_to_obc(fd_obc);
-              if (img + 1 < IMAGE_COUNT)
-                {
-                  usleep(50000);
-                }
-            }
-
-          printf("[ADCS] %d dummy images (%lu bytes total) sent to OBC via ring buffer!\n",
-                 st.images_done, (unsigned long)st.total_bytes);
-          ret = 0;
           continue;
         }
 

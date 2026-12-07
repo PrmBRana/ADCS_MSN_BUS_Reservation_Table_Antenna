@@ -44,7 +44,7 @@
 #  include <nuttx/mmcsd.h>
 #endif
 
-#if defined(CONFIG_MTD_SST25XX) || defined(CONFIG_MTD_PROGMEM)
+#if defined(CONFIG_MTD_SST25XX) || defined(CONFIG_MTD_PROGMEM) || defined(CONFIG_MTD_M25P)
 #  include <nuttx/mtd/mtd.h>
 #endif
 
@@ -183,6 +183,74 @@ int stm32_bringup(void)
     }
 
   syslog(LOG_INFO, "Successfully initialized SPI port 3\n");
+
+#if defined(CONFIG_MTD) && defined(CONFIG_MTD_M25P)
+  {
+    /* Read JEDEC ID (0x9F) on SPI3 (CS=PA15) to verify MT25QL01G */
+    uint8_t jid[3] = { 0, 0, 0 };
+    SPI_LOCK(spi3, true);
+    SPI_SETMODE(spi3, SPIDEV_MODE0);
+    SPI_SETBITS(spi3, 8);
+    SPI_SETFREQUENCY(spi3, 10000000);
+    SPI_SELECT(spi3, SPIDEV_FLASH(0), true);
+    SPI_SEND(spi3, 0x9f);
+    jid[0] = SPI_SEND(spi3, 0xff);
+    jid[1] = SPI_SEND(spi3, 0xff);
+    jid[2] = SPI_SEND(spi3, 0xff);
+    SPI_SELECT(spi3, SPIDEV_FLASH(0), false);
+    SPI_LOCK(spi3, false);
+
+    printf("[ADCS/MSN] SPI3 Flash (CS=PA15) | JEDEC ID: Mfg=0x%02X Type=0x%02X Cap=0x%02X%s\n",
+           jid[0], jid[1], jid[2],
+           (jid[0] == 0x20 && (jid[1] == 0xba || jid[1] == 0xbb) && jid[2] == 0x21)
+           ? " (Micron MT25QL01G 128MB OK)" : " (WARNING: Unexpected ID)");
+
+    FAR struct mtd_dev_s *mtd_spi3 = m25p_initialize(spi3);
+    if (mtd_spi3 == NULL)
+      {
+        syslog(LOG_ERR, "ERROR: m25p_initialize(spi3) failed\n");
+      }
+    else
+      {
+        syslog(LOG_INFO, "SPI3 Backup MT25Q MTD initialized (CS=PA15)\n");
+#ifdef CONFIG_MTD_PARTITION
+        static const struct
+        {
+          const char *dev_path;
+          uint32_t    start_addr;
+          uint32_t    size_bytes;
+        } g_msn_parts[] =
+        {
+          { "/dev/hk1",       0x00000000U, 32U * 1024U * 1024U },
+          { "/dev/hk2",       0x02000000U, 32U * 1024U * 1024U },
+          { "/dev/adcs",      0x04000000U,  8U * 1024U * 1024U },
+          { "/dev/cam_rgb",   0x04800000U, 16U * 1024U * 1024U },
+          { "/dev/cam_nir",   0x05800000U, 16U * 1024U * 1024U },
+          { "/dev/epdm",      0x06800000U,  8U * 1024U * 1024U },
+          { "/dev/dpm",       0x07000000U,  8U * 1024U * 1024U },
+          { "/dev/rsv_table", 0x07800000U,  2U * 1024U * 1024U },
+          { "/dev/imp_flags", 0x07A00000U,  2U * 1024U * 1024U },
+          { "/dev/part_size", 0x07C00000U,  2U * 1024U * 1024U },
+          { "/dev/seek_ptr",  0x07E00000U,  2U * 1024U * 1024U },
+        };
+
+        int reg_ok = 0;
+        for (size_t pi = 0; pi < sizeof(g_msn_parts) / sizeof(g_msn_parts[0]); pi++)
+          {
+            uint32_t start_blk = g_msn_parts[pi].start_addr / 256U;
+            uint32_t num_blks  = g_msn_parts[pi].size_bytes / 256U;
+            FAR struct mtd_dev_s *mpart = mtd_partition(mtd_spi3, start_blk, num_blks);
+            if (mpart != NULL &&
+                register_mtddriver(g_msn_parts[pi].dev_path, mpart, 0666, NULL) == 0)
+              {
+                reg_ok++;
+              }
+          }
+        printf("[ADCS/MSN] Registered %d/11 SPI3 Backup Flash partitions (128 MB)\n", reg_ok);
+#endif
+      }
+  }
+#endif
 #endif
 
 #ifdef CONFIG_STM32_SPI4
