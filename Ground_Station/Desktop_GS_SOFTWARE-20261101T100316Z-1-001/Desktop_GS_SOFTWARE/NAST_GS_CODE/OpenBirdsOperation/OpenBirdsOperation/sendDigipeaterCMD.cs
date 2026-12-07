@@ -231,7 +231,7 @@ namespace OpenBirdsOperation
             this.mTDpMessageBox.Cursor = System.Windows.Forms.Cursors.IBeam;
             this.mTDpMessageBox.Font = new System.Drawing.Font("MS Gothic", 13.2F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(0)));
             this.mTDpMessageBox.Location = new System.Drawing.Point(89, 114);
-            this.mTDpMessageBox.Mask = ">CCCCCCCCCCCCCCCCCCCC";
+            this.mTDpMessageBox.MaxLength = 128;
             this.mTDpMessageBox.Name = "mTDpMessageBox";
             this.mTDpMessageBox.Size = new System.Drawing.Size(230, 25);
             this.mTDpMessageBox.TabIndex = 15;

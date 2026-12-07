@@ -742,6 +742,8 @@ namespace OpenBirdsOperation
             mTCallSign.Text = call_sign;
 
             TransmitButton.Enabled = false;
+            if (FmdRadioButton != null) FmdRadioButton.Enabled = true;
+            if (CwRadioButton != null) CwRadioButton.Enabled = true;
             if (cmbAddrPreset != null && cmbAddrPreset.Items.Count > 0)
             {
                 cmbAddrPreset.SelectedIndex = 0;
@@ -1634,55 +1636,60 @@ namespace OpenBirdsOperation
 
         private void CwRadioButton_CheckedChanged(object sender, EventArgs e)
         {
-            //  ChangeCW();
-            TransmitButton.Enabled = false;
-            if (TncPortConnected && CwRadioButton != null && CwRadioButton.Checked)
+            if (CwRadioButton != null && CwRadioButton.Checked)
             {
                 if (digipeaterWindow == null || digipeaterWindow.IsDisposed)
                 {
                     digipeaterWindow = new sendDialogDigipeaterCMD(this);
                     digipeaterWindow.Show();
-
                 }
                 else
                 {
                     digipeaterWindow.BringToFront();
-
                 }
 
+                TELEMETRY_FLAG = false;
+                DIGIPEATER_FLAG = true;
                 TransmitButton.Enabled = false;
 
+                if (TncPortConnected || (plutoSdrConnected && plutoSdrLink != null && plutoSdrLink.IsConnected))
+                {
+                    CommandString = "53 02 DF AB D1 00 00 00 00 00 00 00 00";
+                    Transmit(sender, e);
+                }
             }
-            else if (TncPortConnected && CwRadioButton != null && !CwRadioButton.Checked)
+            else if (CwRadioButton != null && !CwRadioButton.Checked)
             {
-                TransmitButton.Enabled = true;
+                if (TncPortConnected || plutoSdrConnected)
+                {
+                    TransmitButton.Enabled = true;
+                }
             }
         }
 
         private void FmdRadioButton_CheckedChanged(object sender, EventArgs e)
         {
-            //  ChangeFMD();
-            TransmitButton.Enabled = false;
-
-            if (TncPortConnected && FmdRadioButton.Checked && FmdRadioButton != null)
+            if (FmdRadioButton != null && FmdRadioButton.Checked)
             {
-                if (digipeaterWindow != null)
+                if (digipeaterWindow != null && !digipeaterWindow.IsDisposed)
                 {
                     digipeaterWindow.Close();
                 }
 
-                TransmitButton.Enabled = true;
+                if (TncPortConnected || plutoSdrConnected)
+                {
+                    TransmitButton.Enabled = true;
+                }
 
-                if (TncPort.BaudRate != 115200)
+                if (TncPort != null && TncPort.IsOpen && TncPort.BaudRate != 115200)
                 {
                     ReceiveData("MODETELE");
                 }
-                TELEMETRY_FLAG = true;
-                DIGIPEATER_FLAG = false;
-            }
-            else if (TncPortConnected && CwRadioButton.Checked && CwRadioButton != null)
-            {
-                TransmitButton.Enabled = false;
+                if (TncPortConnected || (plutoSdrConnected && plutoSdrLink != null && plutoSdrLink.IsConnected))
+                {
+                    CommandString = "53 02 FD BA D0 00 00 00 00 00 00 00 00";
+                    Transmit(sender, e);
+                }
                 TELEMETRY_FLAG = true;
                 DIGIPEATER_FLAG = false;
             }
