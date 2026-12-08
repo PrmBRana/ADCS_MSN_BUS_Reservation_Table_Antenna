@@ -2039,7 +2039,8 @@ int main(int argc, FAR char *argv[])
                           }
                         else if (op0 == 0x1Du && (op1 == 0xD3u || op1 == 0xD4u))
                           {
-                            msn_handle_fm2_download(cmd_frame);
+                            Debug_Printf("[MSN/FM2] LittleFS read via command disabled; use NSH (flash_lfs read <part>)\r\n");
+                            (void)msn_handle_fm2_download;
                           }
                         else
                           {
@@ -2425,3 +2426,20 @@ int main(int argc, FAR char *argv[])
 
   return 0;
 }
+
+#ifdef CONFIG_SYSTEM_NSH
+extern int nsh_consolemain(int argc, FAR char *argv[]);
+
+int msn_boot_main(int argc, FAR char *argv[])
+{
+  pid_t pid = task_create("MSN_BUS",
+                          CONFIG_EXAMPLES_MSN_BUS_PRIORITY,
+                          CONFIG_EXAMPLES_MSN_BUS_STACKSIZE,
+                          main, NULL);
+  if (pid < 0)
+    {
+      printf("[BOOT] ERROR: failed to start MSN_BUS task: %d\n", errno);
+    }
+  return nsh_consolemain(argc, argv);
+}
+#endif

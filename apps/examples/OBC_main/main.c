@@ -5038,7 +5038,11 @@ static void process_ground_commands(void)
             }
           else if (part != NULL)
             {
-              stream_raw_partition_from_flash(part, rel, num_pkts);
+              printf("[OBC_MAIN] LittleFS read via command disabled (%s); use NSH (flash_lfs read <part>)\n",
+                     part->name);
+              (void)stream_raw_partition_from_flash;
+              SHARED_FLASH_REQ->seq = 0;
+              ipcc_m4_send(IPCC_CH_COMMAND);
               return;
             }
         }
@@ -5321,7 +5325,10 @@ static void process_ground_commands(void)
                  rx_cmd.cmd[2] == 0x1D &&
                  (rx_cmd.cmd[3] == 0xD3 || rx_cmd.cmd[3] == 0xD4))
           {
-            download_fm2_from_msn_bus(rx_cmd.cmd, cmd_addr);
+            printf("[OBC_MAIN] FM2 LittleFS read via command disabled; use ADCS NSH (flash_lfs read <part>)\n");
+            (void)download_fm2_from_msn_bus;
+            (void)cmd_addr;
+            SHARED_FLASH_REQ->seq = 0;
             ipcc_m4_send(IPCC_CH_COMMAND);
           }
         else if (rx_cmd.cmd[1] == CMD_TYPE_HK &&
