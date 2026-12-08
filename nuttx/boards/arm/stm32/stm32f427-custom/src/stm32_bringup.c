@@ -102,7 +102,7 @@ int stm32_bringup(void)
 #if defined(CONFIG_STM32_SPI1)
   struct spi_dev_s *spi1 = NULL;
 #endif
-#if defined(CONFIG_STM32_SPI4)
+#if 0
   struct spi_dev_s *spi4 = NULL;
 #endif
 #if defined(CONFIG_STM32_SPI3)
@@ -186,19 +186,44 @@ int stm32_bringup(void)
 
 #if defined(CONFIG_MTD) && defined(CONFIG_MTD_M25P)
   {
-    /* Read JEDEC ID (0x9F) on SPI3 (CS=PA15) to verify MT25QL01G */
+    /* Read JEDEC ID (0x9F) on SPI3 (PC10/PC11/PC12, CS=PA15) in Mode 0 and Mode 3 */
     uint8_t jid[3] = { 0, 0, 0 };
-    SPI_LOCK(spi3, true);
-    SPI_SETMODE(spi3, SPIDEV_MODE0);
-    SPI_SETBITS(spi3, 8);
-    SPI_SETFREQUENCY(spi3, 10000000);
-    SPI_SELECT(spi3, SPIDEV_FLASH(0), true);
-    SPI_SEND(spi3, 0x9f);
-    jid[0] = SPI_SEND(spi3, 0xff);
-    jid[1] = SPI_SEND(spi3, 0xff);
-    jid[2] = SPI_SEND(spi3, 0xff);
-    SPI_SELECT(spi3, SPIDEV_FLASH(0), false);
-    SPI_LOCK(spi3, false);
+
+    printf("[ADCS/MSN] SPI3 Regs: RCC_APB1ENR=0x%08lX SPI3_CR1=0x%04lX GPIOA_MODER=0x%08lX GPIOC_MODER=0x%08lX GPIOC_AFRH=0x%08lX\n",
+           (unsigned long)getreg32(STM32_RCC_APB1ENR),
+           (unsigned long)getreg32(STM32_SPI3_BASE + STM32_SPI_CR1_OFFSET),
+           (unsigned long)getreg32(STM32_GPIOA_MODER),
+           (unsigned long)getreg32(STM32_GPIOC_MODER),
+           (unsigned long)getreg32(STM32_GPIOC_AFRH));
+
+    for (int mode = 0; mode <= 1; mode++)
+      {
+        SPI_LOCK(spi3, true);
+        SPI_SETMODE(spi3, mode == 0 ? SPIDEV_MODE0 : SPIDEV_MODE3);
+        SPI_SETBITS(spi3, 8);
+        SPI_SETFREQUENCY(spi3, 1000000);
+
+        /* Wake from deep power-down (0xAB) if needed */
+        SPI_SELECT(spi3, SPIDEV_FLASH(0), true);
+        SPI_SEND(spi3, 0xab);
+        SPI_SELECT(spi3, SPIDEV_FLASH(0), false);
+        up_udelay(50);
+
+        SPI_SELECT(spi3, SPIDEV_FLASH(0), true);
+        SPI_SEND(spi3, 0x9f);
+        jid[0] = SPI_SEND(spi3, 0xff);
+        jid[1] = SPI_SEND(spi3, 0xff);
+        jid[2] = SPI_SEND(spi3, 0xff);
+        SPI_SELECT(spi3, SPIDEV_FLASH(0), false);
+        SPI_LOCK(spi3, false);
+
+        printf("[ADCS/MSN] SPI3 Mode%d -> JEDEC: %02X %02X %02X\n",
+               mode == 0 ? 0 : 3, jid[0], jid[1], jid[2]);
+        if (jid[0] != 0xff && jid[0] != 0x00)
+          {
+            break;
+          }
+      }
 
     printf("[ADCS/MSN] SPI3 Flash (CS=PA15) | JEDEC ID: Mfg=0x%02X Type=0x%02X Cap=0x%02X%s\n",
            jid[0], jid[1], jid[2],
@@ -253,6 +278,7 @@ int stm32_bringup(void)
 #endif
 #endif
 
+#if 0 /* SPI4 belongs to another MCU; ADCS only uses SPI3 for Flash */
 #ifdef CONFIG_STM32_SPI4
   /* Get the SPI port 4 */
 
@@ -427,6 +453,7 @@ int stm32_bringup(void)
 
 #endif /* CONFIG_MTD */
 #endif /* CONFIG_STM32_SPI4 */
+#endif /* 0 */
 
 #ifdef CONFIG_VIDEO_FB
   /* Initialize and register the framebuffer driver */
