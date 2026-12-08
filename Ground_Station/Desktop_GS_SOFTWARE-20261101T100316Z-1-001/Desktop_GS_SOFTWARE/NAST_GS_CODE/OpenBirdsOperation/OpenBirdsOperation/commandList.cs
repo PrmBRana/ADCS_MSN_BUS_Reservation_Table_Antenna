@@ -296,6 +296,9 @@ namespace OpenBirdsOperation
             AddCommandRow(dataGridView1, "53011DD1F8000007C000000005", "Download All Partition File Size (@ 0x07C00000 - 5 Pkts)", "OBC");
             AddCommandRow(dataGridView1, "53011DD1F8000007E000000005", "Download Seek_Pointer (@ 0x07E00000 - 5 Pkts)", "OBC");
             AddCommandRow(dataGridView1, "53011DD1F50000000000000001", "Ping Satellite Alive Check (PING -> ALIVE! PONG)", "OBC");
+            AddCommandRow(dataGridView1, "5304CC5EBD0000000000000000", "Run Camera Mission (Instant)", "Camera");
+            AddCommandRow(dataGridView1, "5303CC5EBD0000000000000000", "Run ADCS Mission (Instant)", "ADCS");
+            AddCommandRow(dataGridView1, "5305CC5EBD0000000000000000", "Run EPDM Mission (Instant)", "EPDM");
             AddCommandRow(dataGridView1, "5301DEEFAA0000000000000000", "Antenna Deployment (3x/24h -> 10s Burn PA8+PA15)", "OBC");
             AddCommandRow(dataGridView1, "5301DEEFAB0000000000000000", "Reset Antenna Deployment Flag (Both Flashes -> 0)", "OBC");
             AddCommandRow(dataGridView1, "5301DEEFAC0000000000000000", "Set Antenna Deployment Flag (Both Flashes -> 1)", "OBC");
@@ -320,12 +323,6 @@ namespace OpenBirdsOperation
 
             dataGridView2.Rows.Clear();
             // --- Page 2: Mission Bus Commands (FM-2) ---
-            AddCommandRow(dataGridView2, "5304CC5EBD0000000000000000", "Run Camera Mission (Instant)", "Camera");
-            AddCommandRow(dataGridView2, "5304CC5EBD000000000000003C", "Reserve Camera Mission (+60s / 1m -> RSV_Table)", "Camera");
-            AddCommandRow(dataGridView2, "5303CC5EBD0000000000000000", "Run ADCS Mission (Instant)", "ADCS");
-            AddCommandRow(dataGridView2, "5303CC5EBD000000000000003C", "Reserve ADCS Mission (+60s / 1m -> RSV_Table)", "ADCS");
-            AddCommandRow(dataGridView2, "5305CC5EBD0000000000000000", "Run EPDM Mission (Instant)", "EPDM");
-            AddCommandRow(dataGridView2, "5305CC5EBD000000000000003C", "Reserve EPDM Mission (+60s / 1m -> RSV_Table)", "EPDM");
             AddCommandRow(dataGridView2, "53011DD2F50000048000000045", "Download FM-1 CAM RGB (@ 0x04800000 - 69 Pkts)", "Camera");
             AddCommandRow(dataGridView2, "53011DD2F60000058000000045", "Download FM-1 CAM NIR (@ 0x05800000 - 69 Pkts)", "Camera");
             AddCommandRow(dataGridView2, "53011DD2F70000068000000005", "Download FM-1 EPDM (@ 0x06800000 - 5 Pkts)", "EPDM");
@@ -363,6 +360,9 @@ namespace OpenBirdsOperation
             AddCommandRow(dataGridView1, "53011DD2F50000048000000045", "Camera RGB Data Downlink from Flash (0x04800000, 69 Pkts)", "Camera");
             AddCommandRow(dataGridView1, "53011DD2F60000058000000045", "Camera NIR Data Downlink from Flash (0x05800000, 69 Pkts)", "Camera");
             AddCommandRow(dataGridView1, "53011DD1F50000000000000001", "Ping Satellite Alive Check (PING -> ALIVE! PONG)", "OBC");
+            AddCommandRow(dataGridView1, "5304CC5EBD0000000000000000", "Run Camera Mission (Instant)", "Camera");
+            AddCommandRow(dataGridView1, "5303CC5EBD0000000000000000", "Run ADCS Mission (Instant)", "ADCS");
+            AddCommandRow(dataGridView1, "5305CC5EBD0000000000000000", "Run EPDM Mission (Instant)", "EPDM");
             AddCommandRow(dataGridView1, "5301DEEFAA0000000000000000", "Antenna Deployment (Stop All 30m -> 10s Burn PA8+PA15 & Flag=1)", "OBC");
             AddCommandRow(dataGridView1, "5301DEEFAB0000000000000000", "Reset Antenna Deployment Flag (Both Flashes -> 0)", "OBC");
             AddCommandRow(dataGridView1, "5301DEEFAC0000000000000000", "Set Antenna Deployment Flag (Both Flashes -> 1)", "OBC");

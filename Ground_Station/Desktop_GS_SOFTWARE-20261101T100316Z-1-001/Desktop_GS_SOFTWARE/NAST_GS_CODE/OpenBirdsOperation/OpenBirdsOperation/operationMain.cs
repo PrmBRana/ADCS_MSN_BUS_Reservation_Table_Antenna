@@ -78,9 +78,11 @@ namespace OpenBirdsOperation
         private CheckBox chkRsvAfterTime;
         private TextBox txtRsvTime;
         private Label lblRsvHexPreview;
-        private Button btnRsvLastTime;
+        private ComboBox cmbRsvPreset;
         private uint lastRsvTimeSec = 60u;
         private System.Windows.Forms.Timer rsvClockTimer;
+        private bool rsvScheduledActive = false;
+        private DateTime rsvScheduledRunAt = DateTime.MinValue;
 
         private const uint PacketByteStride = 128u; // 0x80 bytes per flash/camera packet
 
@@ -911,6 +913,16 @@ namespace OpenBirdsOperation
                 txRsvSec > 0u)
             {
                 lastRsvTimeSec = txRsvSec;
+                if (TncPortConnected)
+                {
+                    rsvScheduledActive = true;
+                    rsvScheduledRunAt = DateTime.Now.AddSeconds(txRsvSec);
+                    UpdateRsvRealTimeDisplay(ParseCommandHexBytes(), true, txRsvSec);
+                    if (this.RxDataTextBox != null)
+                    {
+                        this.RxDataTextBox.AppendText($"[RSV TX] Scheduled after {FormatRunAfterDuration(txRsvSec)} (+{txRsvSec}s) -> actual run at {rsvScheduledRunAt:HH:mm:ss}\n");
+                    }
+                }
             }
 
             // Require explicit non-zero packet count on flash/partition download commands
@@ -1043,7 +1055,7 @@ namespace OpenBirdsOperation
                         {
                             uplinkCommand = "DC";
                         }
-                        else if (cleanHex.StartsWith("53 04 CC 5E BC "))
+                        else if (cleanHex == "53 04 CC 5E BC 00 00 00 00 00 00 00 00")
                         {
                             uplinkCommand = "CAMON";
                         }
@@ -3519,9 +3531,9 @@ namespace OpenBirdsOperation
                         txtRsvTime.BackColor = SystemColors.Window;
                     }
                 }
-                if (btnRsvLastTime != null)
+                if (cmbRsvPreset != null)
                 {
-                    btnRsvLastTime.Enabled = rsvCapable;
+                    cmbRsvPreset.Enabled = rsvCapable;
                 }
                 if (lblRsvHexPreview != null)
                 {
@@ -3549,6 +3561,8 @@ namespace OpenBirdsOperation
             uint h = rsvSec / 3600u;
             uint m = (rsvSec % 3600u) / 60u;
             uint s = rsvSec % 60u;
+            if (h > 0u && m == 0u && s == 0u) return $"{h} hr";
+            if (h == 0u && s == 0u) return $"{m} min";
             var parts = new List<string>(3);
             if (h > 0u) parts.Add($"{h}h");
             if (m > 0u) parts.Add($"{m}m");
@@ -3559,27 +3573,46 @@ namespace OpenBirdsOperation
         private void UpdateRsvRealTimeDisplay(byte[] b, bool rsvCapable, uint rsvSec)
         {
             if (lblRsvHexPreview == null) return;
+            if (rsvScheduledActive)
+            {
+                double remSec = (rsvScheduledRunAt - DateTime.Now).TotalSeconds;
+                if (remSec > 0.0)
+                {
+                    uint rem = (uint)Math.Ceiling(remSec);
+                    lblRsvHexPreview.Text = $"After {FormatRunAfterDuration(rem)} ({rsvScheduledRunAt:HH:mm:ss})";
+                    lblRsvHexPreview.ForeColor = Color.FromArgb(29, 78, 216);
+                }
+                else
+                {
+                    lblRsvHexPreview.Text = $"Started @ {rsvScheduledRunAt:HH:mm:ss}";
+                    lblRsvHexPreview.ForeColor = Color.FromArgb(22, 101, 52);
+                }
+                return;
+            }
             if (!rsvCapable || b == null || b.Length < 13)
             {
-                lblRsvHexPreview.Text = "EPDM/ADCS/CAM only";
+                lblRsvHexPreview.Text = "Run CMD only";
+                lblRsvHexPreview.ForeColor = Color.FromArgb(100, 116, 139);
                 return;
             }
             if (rsvSec == 0u)
             {
-                lblRsvHexPreview.Text = "[00 00 00 00] Instant";
+                lblRsvHexPreview.Text = "Instant (Now)";
+                lblRsvHexPreview.ForeColor = Color.FromArgb(22, 101, 52);
                 return;
             }
-            lblRsvHexPreview.Text = $"[{b[9]:X2} {b[10]:X2} {b[11]:X2} {b[12]:X2}] Run after {FormatRunAfterDuration(rsvSec)}";
+            lblRsvHexPreview.Text = $"After {FormatRunAfterDuration(rsvSec)}";
+            lblRsvHexPreview.ForeColor = Color.FromArgb(29, 78, 216);
         }
 
         private void InitReservationTimeControls()
         {
             if (tabPage1 == null || Comments == null || TransmitButton == null || txtRsvTime != null) return;
 
-            int rsvPanelW = 325;
+            int rsvPanelW = 372;
             int rightEdge = TransmitButton.Left - 8;
             int rsvLeft = rightEdge - rsvPanelW;
-            if (rsvLeft > Comments.Left + 120)
+            if (rsvLeft > Comments.Left + 55)
             {
                 Comments.Anchor = AnchorStyles.Top | AnchorStyles.Left;
                 Comments.Width = rsvLeft - Comments.Left - 8;
@@ -3602,7 +3635,7 @@ namespace OpenBirdsOperation
                 Font = new Font("Microsoft Sans Serif", 8F, FontStyle.Bold),
                 Location = new Point(2, midY + 3),
                 Name = "chkRsvAfterTime",
-                Text = "After(s):"
+                Text = "After:"
             };
             chkRsvAfterTime.CheckedChanged += (s, e) =>
             {
@@ -3633,47 +3666,73 @@ namespace OpenBirdsOperation
             txtRsvTime = new TextBox
             {
                 Font = new Font("Consolas", 9.5F, FontStyle.Bold),
-                Location = new Point(78, midY),
+                Location = new Point(58, midY),
                 Name = "txtRsvTime",
-                Size = new Size(52, 22),
+                Size = new Size(46, 22),
                 Text = "0"
             };
             txtRsvTime.TextChanged += (s, e) => ApplyReservationTimeToCommand();
 
-            btnRsvLastTime = new Button
+            cmbRsvPreset = new ComboBox
             {
-                BackColor = Color.FromArgb(241, 245, 249),
-                FlatStyle = FlatStyle.Flat,
-                Font = new Font("Microsoft Sans Serif", 8F, FontStyle.Bold),
-                Location = new Point(134, midY - 1),
-                Name = "btnRsvLastTime",
-                Size = new Size(44, 24),
-                Text = "Last"
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Font = new Font("Microsoft Sans Serif", 7.8F, FontStyle.Regular),
+                Location = new Point(107, midY),
+                Name = "cmbRsvPreset",
+                Size = new Size(58, 22)
             };
-            btnRsvLastTime.Click += (s, e) =>
+            cmbRsvPreset.Items.AddRange(new object[]
             {
+                "Preset",
+                "1 min",
+                "5 min",
+                "10 min",
+                "15 min",
+                "30 min",
+                "1 hr",
+                "Last"
+            });
+            cmbRsvPreset.SelectedIndex = 0;
+            cmbRsvPreset.SelectedIndexChanged += (s, e) =>
+            {
+                if (syncingCmdFields || cmbRsvPreset.SelectedIndex <= 0) return;
+                uint presetSec = 0u;
+                switch (cmbRsvPreset.SelectedIndex)
+                {
+                    case 1: presetSec = 60u; break;
+                    case 2: presetSec = 300u; break;
+                    case 3: presetSec = 600u; break;
+                    case 4: presetSec = 900u; break;
+                    case 5: presetSec = 1800u; break;
+                    case 6: presetSec = 3600u; break;
+                    case 7: presetSec = lastRsvTimeSec; break;
+                }
                 if (chkRsvAfterTime != null && chkRsvAfterTime.Enabled)
                 {
                     chkRsvAfterTime.Checked = true;
                 }
-                txtRsvTime.Text = lastRsvTimeSec.ToString(CultureInfo.InvariantCulture);
-                txtRsvTime.Focus();
-                txtRsvTime.SelectAll();
+                if (txtRsvTime != null)
+                {
+                    txtRsvTime.Text = presetSec.ToString(CultureInfo.InvariantCulture);
+                }
+                cmbRsvPreset.SelectedIndex = 0;
             };
 
             lblRsvHexPreview = new Label
             {
-                AutoSize = true,
-                Font = new Font("Consolas", 8.0F, FontStyle.Bold),
+                AutoSize = false,
+                Font = new Font("Consolas", 10.5F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(29, 78, 216),
-                Location = new Point(182, midY + 4),
+                Location = new Point(168, midY + 1),
+                Size = new Size(202, 24),
+                TextAlign = ContentAlignment.MiddleLeft,
                 Name = "lblRsvHexPreview",
-                Text = "[00 00 00 00]"
+                Text = "Instant (Now)"
             };
 
             pnlRsv.Controls.Add(chkRsvAfterTime);
             pnlRsv.Controls.Add(txtRsvTime);
-            pnlRsv.Controls.Add(btnRsvLastTime);
+            pnlRsv.Controls.Add(cmbRsvPreset);
             pnlRsv.Controls.Add(lblRsvHexPreview);
 
             tabPage1.Controls.Add(pnlRsv);
@@ -3693,9 +3752,39 @@ namespace OpenBirdsOperation
             rsvClockTimer.Start();
         }
 
+        private static bool TryParseRsvDurationSeconds(string raw, out uint rsvSec)
+        {
+            rsvSec = 0u;
+            string s = (raw ?? "").Trim();
+            if (string.IsNullOrEmpty(s))
+            {
+                return true;
+            }
+            if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                return uint.TryParse(s.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out rsvSec);
+            }
+            char last = char.ToLowerInvariant(s[s.Length - 1]);
+            if (last == 'm' || last == 'h' || last == 's')
+            {
+                string numPart = s.Substring(0, s.Length - 1).Trim();
+                if (!uint.TryParse(numPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint n))
+                {
+                    return false;
+                }
+                ulong mult = (last == 'h') ? 3600UL : (last == 'm' ? 60UL : 1UL);
+                ulong total = (ulong)n * mult;
+                if (total > uint.MaxValue) return false;
+                rsvSec = (uint)total;
+                return true;
+            }
+            return uint.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out rsvSec);
+        }
+
         private void ApplyReservationTimeToCommand()
         {
             if (syncingCmdFields || txtRsvTime == null) return;
+            rsvScheduledActive = false;
 
             byte[] bytes = ParseCommandHexBytes();
             if (!IsReservationCapableCommand(bytes)) return;
@@ -3709,20 +3798,7 @@ namespace OpenBirdsOperation
             }
             else
             {
-                string s = (txtRsvTime.Text ?? "").Trim();
-                if (string.IsNullOrEmpty(s))
-                {
-                    rsvSec = 0u;
-                    valid = true;
-                }
-                else if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-                {
-                    valid = uint.TryParse(s.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out rsvSec);
-                }
-                else
-                {
-                    valid = uint.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out rsvSec);
-                }
+                valid = TryParseRsvDurationSeconds(txtRsvTime.Text, out rsvSec);
             }
 
             if (!valid)

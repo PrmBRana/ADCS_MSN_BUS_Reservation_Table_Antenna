@@ -3793,6 +3793,59 @@ static struct seek_ptr_s g_seek_ptr =
 };
 static bool g_seek_ptr_loaded = false;
 
+#define RSV_RAM_FALLBACK_CAP 8U
+static struct rsv_entry_s g_rsv_head_ent;
+static bool     g_rsv_head_valid  = false;
+static uint32_t g_rsv_head_idx    = 0U;
+static uint32_t g_rsv_last_log_up = 0U;
+static struct rsv_entry_s g_rsv_ram_q[RSV_RAM_FALLBACK_CAP];
+static uint8_t  g_rsv_ram_head    = 0U;
+static uint8_t  g_rsv_ram_tail    = 0U;
+static uint8_t  g_rsv_ram_count   = 0U;
+
+static const char *rsv_cmd_name(const uint8_t *cmd13)
+{
+  if (cmd13 == NULL)
+    {
+      return "MISSION";
+    }
+  if (cmd13[1] == CMD_TYPE_CAMERA)
+    {
+      return "CAMERA";
+    }
+  if (cmd13[1] == CMD_TYPE_ADCS)
+    {
+      return "ADCS";
+    }
+  if (cmd13[1] == CMD_TYPE_EPDM)
+    {
+      return "EPDM";
+    }
+  return "MISSION";
+}
+
+static void rsv_format_duration(uint32_t sec, char *buf, size_t len)
+{
+  uint32_t h = sec / 3600U;
+  uint32_t m = (sec % 3600U) / 60U;
+  uint32_t s = sec % 60U;
+
+  if (h > 0U)
+    {
+      snprintf(buf, len, "%luh %lum %lus",
+               (unsigned long)h, (unsigned long)m, (unsigned long)s);
+    }
+  else if (m > 0U)
+    {
+      snprintf(buf, len, "%lum %lus",
+               (unsigned long)m, (unsigned long)s);
+    }
+  else
+    {
+      snprintf(buf, len, "%lus", (unsigned long)s);
+    }
+}
+
 static void seek_ptr_reset_ram(void)
 {
   g_seek_ptr.magic         = SEEK_PTR_MAGIC;
@@ -3800,6 +3853,7 @@ static void seek_ptr_reset_ram(void)
   g_seek_ptr.read_offset   = 0;
   g_seek_ptr.total_entries = 0;
   g_seek_ptr_loaded        = true;
+  g_rsv_head_valid         = false;
 }
 
 static void seek_ptr_save(void)
@@ -3879,52 +3933,89 @@ static bool rsv_enqueue_command(const uint8_t *cmd13, uint32_t delay_sec)
   seek_ptr_load_once();
   storage_rb_flush();
 
-  if (ensure_named_partition_mounted("/dev/rsv_table", "/mnt/rsv_table") < 0)
-    {
-      printf("[OBC_MAIN] [RSV] Failed to mount /dev/rsv_table\n");
-      return false;
-    }
-
-  int fd = open("/mnt/rsv_table/rsv.bin", O_RDWR | O_CREAT | O_APPEND, 0666);
-  if (fd < 0)
-    {
-      printf("[OBC_MAIN] [RSV] Failed to open /mnt/rsv_table/rsv.bin (errno=%d)\n", errno);
-      umount("/mnt/rsv_table");
-      return false;
-    }
-
-  off_t fsz = lseek(fd, 0, SEEK_END);
-  uint32_t seq_id = (fsz > 0) ? (uint32_t)(fsz / (off_t)sizeof(struct rsv_entry_s)) : 0U;
   uint32_t now_up = ant_uptime_sec();
+  char dur_buf[32];
+  rsv_format_duration(delay_sec, dur_buf, sizeof(dur_buf));
 
   struct rsv_entry_s ent;
   memset(&ent, 0, sizeof(ent));
   ent.magic         = RSV_ENTRY_MAGIC;
-  ent.seq_id        = seq_id;
+  ent.seq_id        = g_seek_ptr.total_entries;
   ent.delay_sec     = delay_sec;
   ent.target_uptime = now_up + delay_sec;
   memcpy(ent.cmd, cmd13, CMD_PAYLOAD_LEN);
   ent.state         = RSV_STATE_PENDING;
   ent.boot_id       = (uint16_t)(g_sat_flags.boot_count & 0xFFFFU);
 
-  ssize_t wr = write(fd, &ent, sizeof(ent));
-  fsync(fd);
-  close(fd);
-  umount("/mnt/rsv_table");
+  printf("[OBC_MAIN] [RSV] RECEIVED %s reservation: runs after %s (%lu s) | now T+%lu s -> target T+%lu s\n",
+         rsv_cmd_name(cmd13), dur_buf, (unsigned long)delay_sec,
+         (unsigned long)now_up, (unsigned long)ent.target_uptime);
 
-  if (wr != (ssize_t)sizeof(ent))
+  bool flash_ok = false;
+  if (ensure_named_partition_mounted("/dev/rsv_table", "/mnt/rsv_table") < 0)
     {
-      printf("[OBC_MAIN] [RSV] Write failed (wr=%zd)\n", wr);
+      printf("[OBC_MAIN] [RSV] WARNING: Failed to mount /dev/rsv_table -> using RAM fallback\n");
+    }
+  else
+    {
+      int fd = open("/mnt/rsv_table/rsv.bin", O_RDWR | O_CREAT | O_APPEND, 0666);
+      if (fd < 0)
+        {
+          printf("[OBC_MAIN] [RSV] WARNING: Failed to open /mnt/rsv_table/rsv.bin (errno=%d) -> using RAM fallback\n", errno);
+          umount("/mnt/rsv_table");
+        }
+      else
+        {
+          off_t fsz = lseek(fd, 0, SEEK_END);
+          uint32_t seq_id = (fsz > 0) ? (uint32_t)(fsz / (off_t)sizeof(struct rsv_entry_s)) : 0U;
+          ent.seq_id = seq_id;
+
+          ssize_t wr = write(fd, &ent, sizeof(ent));
+          fsync(fd);
+          close(fd);
+          umount("/mnt/rsv_table");
+
+          if (wr == (ssize_t)sizeof(ent))
+            {
+              g_seek_ptr.total_entries = seq_id + 1U;
+              seek_ptr_save();
+              if (g_seek_ptr.read_index == seq_id)
+                {
+                  g_rsv_head_ent   = ent;
+                  g_rsv_head_idx   = seq_id;
+                  g_rsv_head_valid = true;
+                }
+              g_rsv_last_log_up = now_up;
+              flash_ok = true;
+              printf("[OBC_MAIN] [RSV] Queued #%lu (priority=%lu) runs after %s (%lu s) -> target_up=%lu s | seek_read_idx=%lu/%lu\n",
+                     (unsigned long)seq_id, (unsigned long)(seq_id + 1U),
+                     dur_buf, (unsigned long)delay_sec, (unsigned long)ent.target_uptime,
+                     (unsigned long)g_seek_ptr.read_index, (unsigned long)g_seek_ptr.total_entries);
+            }
+          else
+            {
+              printf("[OBC_MAIN] [RSV] Write failed (wr=%zd) -> using RAM fallback\n", wr);
+            }
+        }
+    }
+
+  if (!flash_ok)
+    {
+      if (g_rsv_ram_count < RSV_RAM_FALLBACK_CAP)
+        {
+          g_rsv_ram_q[g_rsv_ram_tail] = ent;
+          g_rsv_ram_tail = (uint8_t)((g_rsv_ram_tail + 1U) % RSV_RAM_FALLBACK_CAP);
+          g_rsv_ram_count++;
+          g_rsv_last_log_up = now_up;
+          printf("[OBC_MAIN] [RSV] Queued in RAM (%u/%u) | runs after %s (%lu s)\n",
+                 (unsigned)g_rsv_ram_count, (unsigned)RSV_RAM_FALLBACK_CAP,
+                 dur_buf, (unsigned long)delay_sec);
+          return true;
+        }
+      printf("[OBC_MAIN] [RSV] ERROR: RAM fallback queue full\n");
       return false;
     }
 
-  g_seek_ptr.total_entries = seq_id + 1U;
-  seek_ptr_save();
-
-  printf("[OBC_MAIN] [RSV] Queued #%lu (priority=%lu) delay=%lu s -> target_up=%lu s | seek_read_idx=%lu/%lu\n",
-         (unsigned long)seq_id, (unsigned long)(seq_id + 1U),
-         (unsigned long)delay_sec, (unsigned long)ent.target_uptime,
-         (unsigned long)g_seek_ptr.read_index, (unsigned long)g_seek_ptr.total_entries);
   return true;
 }
 
@@ -3978,66 +4069,114 @@ static bool rsv_execute_mission_cmd(const uint8_t *cmd13, bool send_ipcc_ack)
 
 static void rsv_process_pending(void)
 {
+  /* 1. Service RAM fallback queue if flash mount failed on enqueue */
+  if (g_rsv_ram_count > 0U)
+    {
+      struct rsv_entry_s *rent = &g_rsv_ram_q[g_rsv_ram_head];
+      uint32_t now_up = ant_uptime_sec();
+      if (now_up >= rent->target_uptime)
+        {
+          struct rsv_entry_s exec_ent = *rent;
+          g_rsv_ram_head = (uint8_t)((g_rsv_ram_head + 1U) % RSV_RAM_FALLBACK_CAP);
+          g_rsv_ram_count--;
+          printf("\n[OBC_MAIN] [RSV] TIME REACHED! Executing RAM #%lu (%s, MCU=0x%02X OP=%02X %02X %02X)\n",
+                 (unsigned long)exec_ent.seq_id, rsv_cmd_name(exec_ent.cmd),
+                 exec_ent.cmd[1], exec_ent.cmd[2], exec_ent.cmd[3], exec_ent.cmd[4]);
+          rsv_execute_mission_cmd(exec_ent.cmd, false);
+          return;
+        }
+      else
+        {
+          uint32_t rem = rent->target_uptime - now_up;
+          if (now_up != g_rsv_last_log_up && (rem <= 5U || (now_up - g_rsv_last_log_up) >= 10U))
+            {
+              char rem_buf[32];
+              g_rsv_last_log_up = now_up;
+              rsv_format_duration(rem, rem_buf, sizeof(rem_buf));
+              printf("[OBC_MAIN] [RSV] Pending RAM #%lu (%s): runs after %s (%lu s left)\n",
+                     (unsigned long)rent->seq_id, rsv_cmd_name(rent->cmd),
+                     rem_buf, (unsigned long)rem);
+            }
+        }
+    }
+
+  /* 2. Service flash-backed RSV_Table via RAM cache (no 50 Hz LittleFS remount) */
   seek_ptr_load_once();
   if (g_seek_ptr.read_index >= g_seek_ptr.total_entries)
     {
+      g_rsv_head_valid = false;
       return;
     }
 
-  storage_rb_flush();
-  if (ensure_named_partition_mounted("/dev/rsv_table", "/mnt/rsv_table") < 0)
+  if (!g_rsv_head_valid || g_rsv_head_idx != g_seek_ptr.read_index)
     {
-      return;
-    }
+      storage_rb_flush();
+      if (ensure_named_partition_mounted("/dev/rsv_table", "/mnt/rsv_table") < 0)
+        {
+          return;
+        }
 
-  int fd = open("/mnt/rsv_table/rsv.bin", O_RDONLY);
-  if (fd < 0)
-    {
+      int fd = open("/mnt/rsv_table/rsv.bin", O_RDONLY);
+      if (fd < 0)
+        {
+          umount("/mnt/rsv_table");
+          return;
+        }
+
+      struct rsv_entry_s ent;
+      memset(&ent, 0, sizeof(ent));
+      lseek(fd, (off_t)g_seek_ptr.read_offset, SEEK_SET);
+      ssize_t rd = read(fd, &ent, sizeof(ent));
+      close(fd);
       umount("/mnt/rsv_table");
-      return;
-    }
 
-  struct rsv_entry_s ent;
-  memset(&ent, 0, sizeof(ent));
-  lseek(fd, (off_t)g_seek_ptr.read_offset, SEEK_SET);
-  ssize_t rd = read(fd, &ent, sizeof(ent));
-  close(fd);
-  umount("/mnt/rsv_table");
+      if (rd != (ssize_t)sizeof(ent) || ent.magic != RSV_ENTRY_MAGIC)
+        {
+          /* Skip corrupted/invalid slot so seek pointer never gets stuck */
+          g_seek_ptr.read_index++;
+          seek_ptr_save();
+          g_rsv_head_valid = false;
+          return;
+        }
 
-  if (rd != (ssize_t)sizeof(ent) || ent.magic != RSV_ENTRY_MAGIC)
-    {
-      /* Skip corrupted/invalid slot so seek pointer never gets stuck */
-      g_seek_ptr.read_index++;
-      seek_ptr_save();
-      return;
+      g_rsv_head_ent   = ent;
+      g_rsv_head_idx   = g_seek_ptr.read_index;
+      g_rsv_head_valid = true;
     }
 
   uint32_t now_up = ant_uptime_sec();
-  bool due = false;
-  if (ent.boot_id == (uint16_t)(g_sat_flags.boot_count & 0xFFFFU))
-    {
-      due = (now_up >= ent.target_uptime);
-    }
-  else
-    {
-      /* Across a reboot/24h reset, run after delay_sec from boot */
-      due = (now_up >= ent.delay_sec);
-    }
+  uint32_t target = (g_rsv_head_ent.boot_id == (uint16_t)(g_sat_flags.boot_count & 0xFFFFU))
+                    ? g_rsv_head_ent.target_uptime
+                    : g_rsv_head_ent.delay_sec;
 
-  if (!due)
+  if (now_up < target)
     {
+      uint32_t rem = target - now_up;
+      if (now_up != g_rsv_last_log_up && (rem <= 5U || (now_up - g_rsv_last_log_up) >= 10U))
+        {
+          char rem_buf[32];
+          g_rsv_last_log_up = now_up;
+          rsv_format_duration(rem, rem_buf, sizeof(rem_buf));
+          printf("[OBC_MAIN] [RSV] Pending #%lu (%s): runs after %s (%lu s left, target T+%lu s)\n",
+                 (unsigned long)g_seek_ptr.read_index,
+                 rsv_cmd_name(g_rsv_head_ent.cmd),
+                 rem_buf, (unsigned long)rem, (unsigned long)target);
+        }
       return;
     }
 
   /* Shift Seek Pointer BEFORE executing so OBC never re-runs an old command */
+  struct rsv_entry_s exec_ent = g_rsv_head_ent;
   uint32_t exec_idx = g_seek_ptr.read_index;
+  g_rsv_head_valid = false;
   g_seek_ptr.read_index++;
   seek_ptr_save();
 
-  printf("\n[OBC_MAIN] [RSV] Executing queued #%lu (MCU=0x%02X OP=%02X %02X %02X) | Seek_Ptr shifted -> %lu\n",
-         (unsigned long)exec_idx, ent.cmd[1], ent.cmd[2], ent.cmd[3], ent.cmd[4],
-         (unsigned long)g_seek_ptr.read_index);
-  rsv_execute_mission_cmd(ent.cmd, false);
+  printf("\n[OBC_MAIN] [RSV] TIME REACHED! Executing #%lu (%s, MCU=0x%02X OP=%02X %02X %02X) | Seek_Ptr -> %lu/%lu\n",
+         (unsigned long)exec_idx, rsv_cmd_name(exec_ent.cmd),
+         exec_ent.cmd[1], exec_ent.cmd[2], exec_ent.cmd[3], exec_ent.cmd[4],
+         (unsigned long)g_seek_ptr.read_index, (unsigned long)g_seek_ptr.total_entries);
+  rsv_execute_mission_cmd(exec_ent.cmd, false);
 }
 
 static const struct flash_part_desc_s *find_fm1_erase_partition(uint8_t d_byte, uint8_t f_byte)
