@@ -52,7 +52,7 @@ const RadioConfig_t SatelliteProfile = {
 /* Real/Dummy camera: M4 performs "MSN" handshake, sends 0xCA or "CAM", and waits up to 45s
  * per photo for FFD8..FFD9 to store in Flash CAM partition (paced at 3.2 KB/s + 2.5s RGB->NIR pause).
  * If nothing arrives -> NACK (0xEE 0x05) */
-#define SAT_CAM_CAPTURE_WAIT_MS     (115000UL)
+#define SAT_CAM_CAPTURE_WAIT_MS     (185000UL)
 
 /* Strict command validation:
  *   0 = accept ONLY a standard AX.25 FCS (CRC-16/X.25, residue 0xF0B8)
@@ -168,7 +168,7 @@ static void Sat_Classify_Telecommand(const uint8_t *p, uint16_t plen, SatTcClass
                       (op0 == 0xC5 && op1 == 0xE0);
     c->cam_on       = c->real_cam;
     c->ping         = (op0 == 0x1D && op1 == 0xD1 && op2 == 0xF5);
-    c->erase        = (op0 == 0xFF && op1 == 0xBE && (op2 == 0xCC || op2 == 0xDD || op2 == 0xAA)) ||
+    c->erase        = (op0 == 0xFF && op1 == 0xBE && (op2 == 0xCC || op2 == 0xDD || op2 == 0xAA || op2 == 0xBB)) ||
                       (op0 == 0x1E && (op1 == 0xD1 || op1 == 0xD2 || op1 == 0xD3 || op1 == 0xD4)) ||
                       ((op0 == 0x1C || op0 == 0xC9) && op1 == 0xD3);
     c->flash        = (op0 == 0x1D && op1 == 0xD1 && (op2 == 0xF4 || op2 == 0xF8)) ||
@@ -1264,7 +1264,7 @@ int main(void) {
                             {
                                 uint32_t wait_start = HAL_GetTick();
                                 bool m4_done = false;
-                                while ((HAL_GetTick() - wait_start) < 30000UL) {
+                                while ((HAL_GetTick() - wait_start) < 45000UL) {
                                     if (ipcc_m0_received(IPCC_CH_COMMAND)) {
                                         ipcc_m0_clear(IPCC_CH_COMMAND);
                                         m4_done = true;
@@ -1312,7 +1312,7 @@ int main(void) {
                             SHARED_FLASH_REQ->seq = 0;
                             Sat_Forward_Command_To_M4(payload_ptr, payload_len);
                             {
-                                uint32_t wait_ms = 95000UL; /* Both ADCS & EPDM run 1 min (60 s + handshake/flush margin) */
+                                uint32_t wait_ms = 125000UL; /* Both ADCS & EPDM run 1 min + FF D9 footer/flush margin */
                                 uint32_t wait_start = HAL_GetTick();
                                 bool m4_done = false;
                                 while ((HAL_GetTick() - wait_start) < wait_ms) {

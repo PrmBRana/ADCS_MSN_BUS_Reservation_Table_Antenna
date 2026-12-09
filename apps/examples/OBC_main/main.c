@@ -1528,7 +1528,7 @@ static bool check_camera_data_available(void)
 #define CAM_SOI_WAIT_MS           45000
 #define CAM_POST_EOI_SILENCE_MS   300
 #define CAM_IDLE_TIMEOUT_MS       45000
-#define CAM_TOTAL_TIMEOUT_MS      95000
+#define CAM_TOTAL_TIMEOUT_MS      180000 /* 3-min safety ceiling for large RGB + NIR images */
 
 static uint32_t g_cam_rb_drops = 0;
 
@@ -2134,10 +2134,11 @@ static size_t camera_capture_via_lpuart1(void)
               break;
             }
 
-          /* Post-EOI silence check: after seeing FFD9, if no new FFD8 or
-           * non-padding bytes arrive within CAM_POST_EOI_SILENCE_MS, finalize this photo. */
+          /* Post-EOI check: after seeing FFD9, finalize immediately when 5x FFD9
+           * is received, or after CAM_POST_EOI_SILENCE_MS with no non-padding bytes. */
           if (in_photo && seen_eoi && non_pad_after_eoi == 0 &&
-              cam_elapsed_ms(&t_last_eoi) >= CAM_POST_EOI_SILENCE_MS)
+              (eoi_count >= 5 ||
+               cam_elapsed_ms(&t_last_eoi) >= CAM_POST_EOI_SILENCE_MS))
             {
               write_buf_len = eoi_write_buf_len;
               current_captured_len = eoi_captured_len;
@@ -2285,6 +2286,11 @@ static size_t camera_capture_via_lpuart1(void)
                                   /* Repeated trailing 0xFFD9: collapse duplicate 0xFFD9 */
                                   write_buf_len = eoi_write_buf_len;
                                   current_captured_len = eoi_captured_len;
+                                  if (eoi_count >= 5)
+                                    {
+                                      prev_b = b;
+                                      break;
+                                    }
                                 }
                               else
                                 {
@@ -3211,27 +3217,55 @@ static void sat_check_24h_global_reset(struct timespec *reset_ref_ts)
   clock_gettime(CLOCK_MONOTONIC, reset_ref_ts);
 }
 
-static size_t epdm_capture_via_lpuart1(void)
+static int mission_push_rb_retry(storage_part_t part, uint8_t flags,
+                                 const uint8_t *buf, uint16_t len)
+{
+  int push_ret = -1;
+  for (int pr = 0; pr < 10; pr++)
+    {
+      push_ret = storage_rb_push(part, flags, buf, len);
+      if (push_ret == 0)
+        {
+          return 0;
+        }
+      sem_post(&g_telemetry_sem);
+      usleep(5000);
+    }
+  return push_ret;
+}
+
+static size_t mission_capture_via_lpuart1(storage_part_t part, bool use_5v_rail,
+                                          const char *cmd4, const char *tag,
+                                          const char *out_path)
 {
   g_camera_capture_active = true;
-  storage_reset_last_final_stats(STORAGE_PART_EPDM);
+  storage_reset_last_final_stats(part);
   storage_set_hold_mount(true);
-  int prep_ret = storage_prepare_partition(STORAGE_PART_EPDM, true, NULL);
+  int prep_ret = storage_prepare_partition(part, true, NULL);
   if (prep_ret < 0)
     {
-      printf("[OBC] WARNING: Pre-mount EPDM failed (ret=%d) -> will retry on first data chunk\n",
-             prep_ret);
+      printf("[OBC] WARNING: Pre-mount %s failed (ret=%d) -> will retry on first data chunk\n",
+             tag, prep_ret);
     }
-  printf("\n[OBC] EPDM Power ON: PA12(3V3) + PC13(MSN) ONLY (PA0 5V OFF)\n");
-  obc_msn_power_3v3_only(true);
 
-  int fd = open(CAM_UART_DEV, O_RDWR | O_NOCTTY);
+  if (use_5v_rail)
+    {
+      printf("\n[OBC] %s Power ON: PA0(5V) + PA12(3V3) + PC13(MSN)\n", tag);
+      obc_msn_power(true);
+    }
+  else
+    {
+      printf("\n[OBC] %s Power ON: PA12(3V3) + PC13(MSN) ONLY (PA0 5V OFF)\n", tag);
+      obc_msn_power_3v3_only(true);
+    }
+
+  int fd = open(CAM_UART_DEV, O_RDWR | O_NOCTTY | O_NONBLOCK);
   if (fd < 0)
     {
-      printf("[OBC] EPDM Error: UART %s open failed (errno=%d)\n", CAM_UART_DEV, errno);
+      printf("[OBC] %s Error: UART %s open failed (errno=%d)\n", tag, CAM_UART_DEV, errno);
       storage_set_hold_mount(false);
       storage_rb_flush();
-      obc_msn_power_3v3_only(false);
+      if (use_5v_rail) obc_msn_power(false); else obc_msn_power_3v3_only(false);
       g_camera_capture_active = false;
       return 0;
     }
@@ -3246,6 +3280,8 @@ static size_t epdm_capture_via_lpuart1(void)
       tio.c_cflag &= ~CSTOPB;
       tio.c_cflag &= ~CSIZE;
       tio.c_cflag |= CS8;
+      tio.c_cc[VMIN]  = 0;
+      tio.c_cc[VTIME] = 0;
       tcsetattr(fd, TCSANOW, &tio);
     }
 
@@ -3284,36 +3320,64 @@ static size_t epdm_capture_via_lpuart1(void)
 
   if (!hs_ok)
     {
-      printf("[OBC] EPDM Handshake 'MSN' FAILED\n");
+      printf("[OBC] %s Handshake 'MSN' FAILED\n", tag);
       close(fd);
       storage_set_hold_mount(false);
       storage_rb_flush();
-      obc_msn_power_3v3_only(false);
+      if (use_5v_rail) obc_msn_power(false); else obc_msn_power_3v3_only(false);
       g_camera_capture_active = false;
       return 0;
     }
 
-  printf("[OBC] EPDM Handshake 'MSN' OK -> Sending 'EPDM' command to MSN BUS\n");
+  printf("[OBC] %s Handshake 'MSN' OK -> Sending '%s' command to MSN BUS\n", tag, cmd4);
   usleep(50000);
   tcflush(fd, TCIOFLUSH);
-  write(fd, "EPDM", 4);
+  write(fd, cmd4, 4);
 
   size_t total_rx = 0;
   size_t total_queued = 0;
   size_t next_log_at = 2048;
   bool logged_first_chunk = false;
-  struct timespec t_start, t_last;
+  struct timespec t_start, t_last, t_last_eoi;
   clock_gettime(CLOCK_MONOTONIC, &t_start);
   t_last = t_start;
+  t_last_eoi = t_start;
+
   uint8_t rx_buf[STORAGE_CHUNK_SIZE];
+  uint8_t stage_buf[STORAGE_CHUNK_SIZE + 16];
+  size_t stage_len = 0;
+  uint8_t prev_b = 0;
+  bool has_prev = false;
+  bool seen_eoi = false;
+  unsigned int eoi_count = 0;
+  size_t eoi_stage_len = 0;
+  bool footer_done = false;
 
-  printf("[OBC] EPDM Capture started -> waiting for data from MSN BUS...\n");
+  printf("[OBC] %s Capture started (stop on FF D9 footer, ceiling 120s)...\n", tag);
 
-  while (cam_elapsed_ms(&t_start) < 80000)
+  while (!footer_done && cam_elapsed_ms(&t_start) < 120000)
     {
       if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
+
+      if (seen_eoi && cam_elapsed_ms(&t_last_eoi) >= 500)
+        {
+          stage_len = eoi_stage_len;
+          footer_done = true;
+          break;
+        }
+      if (total_rx > 0 && cam_elapsed_ms(&t_last) >= 10000)
+        {
+          printf("[OBC] %s Timeout: 10s silence after data -> stopping\n", tag);
+          break;
+        }
+      if (total_rx == 0 && cam_elapsed_ms(&t_start) >= 25000)
+        {
+          printf("[OBC] %s Timeout: no data received in 25s -> stopping\n", tag);
+          break;
+        }
+
       struct pollfd pfd = { .fd = fd, .events = POLLIN };
-      if (poll(&pfd, 1, 200) > 0 && (pfd.revents & POLLIN))
+      if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN))
         {
           ssize_t n = read(fd, rx_buf, sizeof(rx_buf));
           if (n > 0)
@@ -3322,7 +3386,7 @@ static size_t epdm_capture_via_lpuart1(void)
                 {
                   logged_first_chunk = true;
                   ssize_t show = (n < 16) ? n : 16;
-                  printf("[OBC] EPDM Captured data started (first %zd B):", show);
+                  printf("[OBC] %s Captured data started (first %zd B):", tag, show);
                   for (ssize_t bi = 0; bi < show; bi++)
                     {
                       printf(" %02X", rx_buf[bi]);
@@ -3330,230 +3394,158 @@ static size_t epdm_capture_via_lpuart1(void)
                   printf("\n");
                 }
 
-              int push_ret = -1;
-              for (int pr = 0; pr < 3; pr++)
-                {
-                  push_ret = storage_rb_push(STORAGE_PART_EPDM, STORAGE_FLAG_APPEND,
-                                             rx_buf, (uint16_t)n);
-                  if (push_ret == 0)
-                    {
-                      break;
-                    }
-                  sem_post(&g_telemetry_sem);
-                  usleep(10000);
-                }
-              if (push_ret == 0)
-                {
-                  total_queued += (size_t)n;
-                }
-              else
-                {
-                  printf("[OBC] EPDM WARNING: dropped %zd B (storage_rb_push ret=%d)\n",
-                         n, push_ret);
-                }
               total_rx += (size_t)n;
               if (total_rx >= next_log_at)
                 {
-                  printf("[OBC] EPDM Capturing data... %u B received\n",
-                         (unsigned)total_rx);
+                  printf("[OBC] %s Capturing data... %u B received\n",
+                         tag, (unsigned)total_rx);
                   next_log_at += 2048;
                 }
               clock_gettime(CLOCK_MONOTONIC, &t_last);
+
+              for (ssize_t i = 0; i < n; i++)
+                {
+                  uint8_t b = rx_buf[i];
+                  stage_buf[stage_len++] = b;
+
+                  if (!seen_eoi)
+                    {
+                      if (stage_len >= (STORAGE_CHUNK_SIZE + 2))
+                        {
+                          if (mission_push_rb_retry(part, STORAGE_FLAG_APPEND,
+                                                    stage_buf, STORAGE_CHUNK_SIZE) == 0)
+                            {
+                              total_queued += STORAGE_CHUNK_SIZE;
+                            }
+                          else
+                            {
+                              printf("[OBC] %s WARNING: dropped %u B\n",
+                                     tag, (unsigned)STORAGE_CHUNK_SIZE);
+                            }
+                          stage_len -= STORAGE_CHUNK_SIZE;
+                          memmove(stage_buf, &stage_buf[STORAGE_CHUNK_SIZE], stage_len);
+                        }
+
+                      if (has_prev && prev_b == 0xFFU && b == 0xD9U)
+                        {
+                          seen_eoi = true;
+                          eoi_count = 1;
+                          eoi_stage_len = stage_len;
+                          clock_gettime(CLOCK_MONOTONIC, &t_last_eoi);
+                        }
+                    }
+                  else
+                    {
+                      if (has_prev && prev_b == 0xFFU && b == 0xD9U)
+                        {
+                          eoi_count++;
+                          stage_len = eoi_stage_len; /* keep single trailing FF D9 */
+                          clock_gettime(CLOCK_MONOTONIC, &t_last_eoi);
+                          if (eoi_count >= 3U)
+                            {
+                              footer_done = true;
+                              break;
+                            }
+                        }
+                      else if (b == 0xFFU && stage_len == (eoi_stage_len + 1U))
+                        {
+                          /* Leading 0xFF of next FF D9 footer pair; wait for next byte */
+                        }
+                      else
+                        {
+                          /* Real payload byte after single FF D9: continue streaming */
+                          seen_eoi = false;
+                          eoi_count = 0;
+                          if (stage_len >= (STORAGE_CHUNK_SIZE + 2))
+                            {
+                              if (mission_push_rb_retry(part, STORAGE_FLAG_APPEND,
+                                                        stage_buf, STORAGE_CHUNK_SIZE) == 0)
+                                {
+                                  total_queued += STORAGE_CHUNK_SIZE;
+                                }
+                              else
+                                {
+                                  printf("[OBC] %s WARNING: dropped %u B\n",
+                                         tag, (unsigned)STORAGE_CHUNK_SIZE);
+                                }
+                              stage_len -= STORAGE_CHUNK_SIZE;
+                              memmove(stage_buf, &stage_buf[STORAGE_CHUNK_SIZE], stage_len);
+                            }
+                        }
+                    }
+
+                  prev_b = b;
+                  has_prev = true;
+                }
             }
-        }
-      if (total_rx > 0 && cam_elapsed_ms(&t_last) >= 6000)
-        {
-          break;
         }
     }
 
-  /* Append single 0xFF 0xD9 footer at end of 1-min EPDM stream and finalize */
   if (total_rx > 0)
     {
-      static const uint8_t epdm_footer[2] = { 0xFFU, 0xD9U };
-      if (storage_rb_push(STORAGE_PART_EPDM, STORAGE_FLAG_APPEND | STORAGE_FLAG_FINAL,
-                          epdm_footer, sizeof(epdm_footer)) == 0)
+      if (!footer_done)
         {
-          total_queued += sizeof(epdm_footer);
+          if ((stage_len + 2U) > sizeof(stage_buf))
+            {
+              if (mission_push_rb_retry(part, STORAGE_FLAG_APPEND,
+                                        stage_buf, STORAGE_CHUNK_SIZE) == 0)
+                {
+                  total_queued += STORAGE_CHUNK_SIZE;
+                }
+              stage_len -= STORAGE_CHUNK_SIZE;
+              memmove(stage_buf, &stage_buf[STORAGE_CHUNK_SIZE], stage_len);
+            }
+          stage_buf[stage_len++] = 0xFFU;
+          stage_buf[stage_len++] = 0xD9U;
+        }
+
+      size_t off = 0;
+      if (stage_len == 0)
+        {
+          mission_push_rb_retry(part, STORAGE_FLAG_FINAL, NULL, 0);
+        }
+      while (off < stage_len)
+        {
+          size_t rem = stage_len - off;
+          uint16_t clen = (rem > STORAGE_CHUNK_SIZE) ? STORAGE_CHUNK_SIZE : (uint16_t)rem;
+          uint8_t flags = STORAGE_FLAG_APPEND |
+                          ((off + clen == stage_len) ? STORAGE_FLAG_FINAL : 0U);
+          if (mission_push_rb_retry(part, flags, &stage_buf[off], clen) == 0)
+            {
+              total_queued += clen;
+            }
+          off += clen;
         }
     }
   else
     {
-      storage_rb_push(STORAGE_PART_EPDM, STORAGE_FLAG_FINAL, NULL, 0);
+      mission_push_rb_retry(part, STORAGE_FLAG_FINAL, NULL, 0);
     }
+
   storage_set_hold_mount(false);
   storage_rb_flush();
 
   close(fd);
-  printf("[OBC] EPDM Captured %u B -> flash +%u B (total file=%ld B in /mnt/epdm/epdm.bin). Power OFF.\n",
-         (unsigned)total_rx,
-         (unsigned)storage_get_last_final_written(STORAGE_PART_EPDM),
-         storage_get_last_final_filesize(STORAGE_PART_EPDM));
-  obc_msn_power_3v3_only(false);
+  printf("[OBC] %s Captured %u B (%s) -> flash +%u B (total file=%ld B in %s). Power OFF.\n",
+         tag, (unsigned)total_rx,
+         footer_done ? "FF D9 footer" : "timeout",
+         (unsigned)storage_get_last_final_written(part),
+         storage_get_last_final_filesize(part), out_path);
+  if (use_5v_rail) obc_msn_power(false); else obc_msn_power_3v3_only(false);
   g_camera_capture_active = false;
   return total_queued;
 }
 
+static size_t epdm_capture_via_lpuart1(void)
+{
+  return mission_capture_via_lpuart1(STORAGE_PART_EPDM, false, "EPDM",
+                                         "EPDM", "/mnt/epdm/epdm.bin");
+}
+
 static size_t adcs_capture_via_lpuart1(void)
 {
-  g_camera_capture_active = true;
-  storage_reset_last_final_stats(STORAGE_PART_ADCS);
-  storage_set_hold_mount(true);
-  int prep_ret = storage_prepare_partition(STORAGE_PART_ADCS, true, NULL);
-  if (prep_ret < 0)
-    {
-      printf("[OBC] WARNING: Pre-mount ADCS failed (ret=%d) -> will retry on first data chunk\n",
-             prep_ret);
-    }
-  printf("\n[OBC] ADCS Power ON: PA0(5V) + PA12(3V3) + PC13(MSN)\n");
-  obc_msn_power(true);
-
-  int fd = open(CAM_UART_DEV, O_RDWR | O_NOCTTY);
-  if (fd < 0)
-    {
-      printf("[OBC] ADCS Error: UART %s open failed (errno=%d)\n", CAM_UART_DEV, errno);
-      storage_set_hold_mount(false);
-      storage_rb_flush();
-      obc_msn_power(false);
-      g_camera_capture_active = false;
-      return 0;
-    }
-
-  struct termios tio;
-  if (tcgetattr(fd, &tio) == 0)
-    {
-      cfmakeraw(&tio);
-      cfsetspeed(&tio, B115200);
-      tio.c_cflag |= (CLOCAL | CREAD);
-      tio.c_cflag &= ~PARENB;
-      tio.c_cflag &= ~CSTOPB;
-      tio.c_cflag &= ~CSIZE;
-      tio.c_cflag |= CS8;
-      tcsetattr(fd, TCSANOW, &tio);
-    }
-
-  lpuart1_pc0_pc1_hw_setup();
-  usleep(200000);
-  lpuart1_pc0_pc1_hw_setup();
-  tcflush(fd, TCIOFLUSH);
-
-  /* Handshake "MSN" with MSN BUS */
-  bool hs_ok = false;
-  for (int attempt = 0; attempt < 16 && !hs_ok; attempt++)
-    {
-      if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
-      tcflush(fd, TCIOFLUSH);
-      write(fd, "MSN", 3);
-
-      struct timespec hs_t0;
-      clock_gettime(CLOCK_MONOTONIC, &hs_t0);
-      int midx = 0;
-      while (cam_elapsed_ms(&hs_t0) < 500)
-        {
-          if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
-          struct pollfd pfd = { .fd = fd, .events = POLLIN };
-          if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN))
-            {
-              uint8_t ch = 0;
-              if (read(fd, &ch, 1) == 1)
-                {
-                  if ((midx == 0 && ch == 'M') || (midx == 1 && ch == 'S')) midx++;
-                  else if (midx == 2 && ch == 'N') { hs_ok = true; break; }
-                  else midx = (ch == 'M') ? 1 : 0;
-                }
-            }
-        }
-    }
-
-  if (!hs_ok)
-    {
-      printf("[OBC] ADCS Handshake 'MSN' FAILED\n");
-      close(fd);
-      storage_set_hold_mount(false);
-      storage_rb_flush();
-      obc_msn_power(false);
-      g_camera_capture_active = false;
-      return 0;
-    }
-
-  printf("[OBC] ADCS Handshake 'MSN' OK -> Sending 'ADCS' command to MSN BUS\n");
-  usleep(50000);
-  tcflush(fd, TCIOFLUSH);
-  write(fd, "ADCS", 4);
-
-  size_t total_rx = 0;
-  size_t total_queued = 0;
-  bool logged_first = false;
-  struct timespec t_start, t_last;
-  clock_gettime(CLOCK_MONOTONIC, &t_start);
-  t_last = t_start;
-  uint8_t rx_buf[STORAGE_CHUNK_SIZE];
-
-  printf("[OBC] ADCS Capture started (1 min @ 1 Hz) -> waiting for data from MSN BUS...\n");
-
-  while (cam_elapsed_ms(&t_start) < 80000)
-    {
-      if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
-      struct pollfd pfd = { .fd = fd, .events = POLLIN };
-      if (poll(&pfd, 1, 200) > 0 && (pfd.revents & POLLIN))
-        {
-          ssize_t n = read(fd, rx_buf, sizeof(rx_buf));
-          if (n > 0)
-            {
-              if (!logged_first)
-                {
-                  logged_first = true;
-                  ssize_t show = (n < 16) ? n : 16;
-                  printf("[OBC] ADCS Captured data started (first %zd B):", show);
-                  for (ssize_t bi = 0; bi < show; bi++) printf(" %02X", rx_buf[bi]);
-                  printf("\n");
-                }
-
-              int push_ret = -1;
-              for (int pr = 0; pr < 3; pr++)
-                {
-                  push_ret = storage_rb_push(STORAGE_PART_ADCS, STORAGE_FLAG_APPEND,
-                                             rx_buf, (uint16_t)n);
-                  if (push_ret == 0)
-                    {
-                      break;
-                    }
-                  sem_post(&g_telemetry_sem);
-                  usleep(10000);
-                }
-              if (push_ret == 0)
-                {
-                  total_queued += (size_t)n;
-                }
-              else
-                {
-                  printf("[OBC] ADCS WARNING: dropped %zd B (storage_rb_push ret=%d)\n",
-                         n, push_ret);
-                }
-              total_rx += (size_t)n;
-              printf("[OBC] ADCS Received +%zd B (total=%u B -> queued to flash)\n",
-                     n, (unsigned)total_rx);
-              clock_gettime(CLOCK_MONOTONIC, &t_last);
-            }
-        }
-      if (total_rx > 0 && cam_elapsed_ms(&t_last) >= 6000)
-        {
-          break;
-        }
-    }
-
-  storage_rb_push(STORAGE_PART_ADCS, STORAGE_FLAG_FINAL, NULL, 0);
-  storage_set_hold_mount(false);
-  storage_rb_flush();
-
-  close(fd);
-  printf("[OBC] ADCS Captured %u B -> flash +%u B (total file=%ld B in /mnt/adcs/adcs.bin). Power OFF.\n",
-         (unsigned)total_rx,
-         (unsigned)storage_get_last_final_written(STORAGE_PART_ADCS),
-         storage_get_last_final_filesize(STORAGE_PART_ADCS));
-  obc_msn_power(false);
-  g_camera_capture_active = false;
-  return total_queued;
+  return mission_capture_via_lpuart1(STORAGE_PART_ADCS, true, "ADCS",
+                                         "ADCS", "/mnt/adcs/adcs.bin");
 }
 
 static const struct flash_part_desc_s *flash_part_find_by_addr(uint32_t addr, uint32_t *rel_offset)
@@ -3704,43 +3696,48 @@ static bool stream_raw_partition_from_flash(const struct flash_part_desc_s *part
   return (sent > 0);
 }
 
+static void seek_ptr_reset_ram(void);
+
+static bool forceformat_partition_with_retry(const char *dev, const char *mnt)
+{
+  mkdir(mnt, 0777);
+  umount(mnt);
+  int ret = mount(dev, mnt, "littlefs", 0, "forceformat");
+  if (ret < 0)
+    {
+      for (size_t j = 0; j < sizeof(g_flash_parts) / sizeof(g_flash_parts[0]); j++)
+        {
+          umount(g_flash_parts[j].mnt_path);
+        }
+      ret = mount(dev, mnt, "littlefs", 0, "forceformat");
+    }
+  if (ret == 0)
+    {
+      umount(mnt);
+      return true;
+    }
+  printf("[OBC_MAIN] [ERASE ALL] ERROR: forceformat %s failed (errno=%d)\n",
+         dev, errno);
+  return false;
+}
+
 static void erase_all_flash_partitions(uint8_t mode)
 {
-  printf("[OBC_MAIN] [ERASE ALL] Starting flash erase (mode=0x%02X)...\n", mode);
+  printf("[OBC_MAIN] [ERASE ALL] Starting FM-1 flash erase (mode=0x%02X)...\n", mode);
   storage_rb_flush();
   mkdir("/mnt", 0777);
 
   if (mode == 0xCC || mode == 0xAA)
     {
-      mkdir("/mnt/hk1", 0777);
-      umount("/mnt/hk1");
-      if (mount("/dev/hk1", "/mnt/hk1", "littlefs", 0, "forceformat") == 0)
-        {
-          umount("/mnt/hk1");
-        }
-      mkdir("/mnt/hk2", 0777);
-      umount("/mnt/hk2");
-      if (mount("/dev/hk2", "/mnt/hk2", "littlefs", 0, "forceformat") == 0)
-        {
-          umount("/mnt/hk2");
-        }
+      forceformat_partition_with_retry("/dev/hk1", "/mnt/hk1");
+      forceformat_partition_with_retry("/dev/hk2", "/mnt/hk2");
       printf("[OBC_MAIN] [ERASE ALL] Cleared HK_1 & HK_2 partitions\n");
     }
 
   if (mode == 0xDD || mode == 0xAA)
     {
-      mkdir("/mnt/cam_rgb", 0777);
-      umount("/mnt/cam_rgb");
-      if (mount("/dev/cam_rgb", "/mnt/cam_rgb", "littlefs", 0, "forceformat") == 0)
-        {
-          umount("/mnt/cam_rgb");
-        }
-      mkdir("/mnt/cam_nir", 0777);
-      umount("/mnt/cam_nir");
-      if (mount("/dev/cam_nir", "/mnt/cam_nir", "littlefs", 0, "forceformat") == 0)
-        {
-          umount("/mnt/cam_nir");
-        }
+      forceformat_partition_with_retry("/dev/cam_rgb", "/mnt/cam_rgb");
+      forceformat_partition_with_retry("/dev/cam_nir", "/mnt/cam_nir");
       printf("[OBC_MAIN] [ERASE ALL] Cleared CAM RGB & CAM NIR partitions\n");
     }
 
@@ -3752,20 +3749,16 @@ static void erase_all_flash_partitions(uint8_t mode)
               g_flash_parts[i].base_addr != FLASH_PART_CAM_RGB_ADDR &&
               g_flash_parts[i].base_addr != FLASH_PART_CAM_NIR_ADDR)
             {
-              mkdir(g_flash_parts[i].mnt_path, 0777);
-              umount(g_flash_parts[i].mnt_path);
-              if (mount(g_flash_parts[i].dev_path, g_flash_parts[i].mnt_path,
-                        "littlefs", 0, "forceformat") == 0)
-                {
-                  umount(g_flash_parts[i].mnt_path);
-                }
+              forceformat_partition_with_retry(g_flash_parts[i].dev_path,
+                                               g_flash_parts[i].mnt_path);
               printf("[OBC_MAIN] [ERASE ALL] Formatted %s (%s)\n",
                      g_flash_parts[i].name, g_flash_parts[i].dev_path);
             }
         }
+      seek_ptr_reset_ram();
     }
 
-  printf("[OBC_MAIN] [ERASE ALL] Flash erase complete!\n");
+  printf("[OBC_MAIN] [ERASE ALL] FM-1 flash erase complete!\n");
 }
 
 /****************************************************************************
@@ -4286,11 +4279,11 @@ static bool forward_fm2_erase_to_msn_bus(const uint8_t *cmd13)
       tcflush(fd, TCIFLUSH);
       if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
       write(fd, cmd13, CMD_PAYLOAD_LEN);
-      printf("[OBC_MAIN] [FM2 ERASE] Sent 13B command to MSN_BUS, waiting up to 20s for erase ACK...\n");
+      printf("[OBC_MAIN] [FM2 ERASE] Sent 13B command to MSN_BUS, waiting up to 38s for erase ACK...\n");
 
       struct timespec er_t0;
       clock_gettime(CLOCK_MONOTONIC, &er_t0);
-      while (cam_elapsed_ms(&er_t0) < 20000)
+      while (cam_elapsed_ms(&er_t0) < 38000)
         {
           if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
           struct pollfd pfd = { .fd = fd, .events = POLLIN };
@@ -5455,10 +5448,19 @@ static void process_ground_commands(void)
         else if (rx_cmd.cmd[1] == CMD_TYPE_HK &&
                  rx_cmd.cmd[2] == 0xFF &&
                  rx_cmd.cmd[3] == 0xBE &&
-                 (rx_cmd.cmd[4] == 0xCC || rx_cmd.cmd[4] == 0xDD || rx_cmd.cmd[4] == 0xAA))
+                 (rx_cmd.cmd[4] == 0xCC || rx_cmd.cmd[4] == 0xDD ||
+                  rx_cmd.cmd[4] == 0xAA || rx_cmd.cmd[4] == 0xBB))
           {
-            erase_all_flash_partitions(rx_cmd.cmd[4]);
-            SHARED_FLASH_REQ->seq = 1;
+            if (rx_cmd.cmd[4] == 0xBB)
+              {
+                bool fm2_erase_ok = forward_fm2_erase_to_msn_bus(rx_cmd.cmd);
+                SHARED_FLASH_REQ->seq = fm2_erase_ok ? 1 : 0;
+              }
+            else
+              {
+                erase_all_flash_partitions(rx_cmd.cmd[4]);
+                SHARED_FLASH_REQ->seq = 1;
+              }
             ipcc_m4_send(IPCC_CH_COMMAND);
           }
         else if (rx_cmd.cmd[1] == CMD_TYPE_HK &&

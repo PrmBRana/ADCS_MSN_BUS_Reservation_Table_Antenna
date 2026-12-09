@@ -317,8 +317,14 @@ static void epdm_service_uart4(int fd_uart4, int fd_uart7)
 
   if (uart4_stop_log_pending != 0u)
     {
+      static const uint8_t epdm_ftr5[10] =
+      {
+        0xFFu, 0xD9u, 0xFFu, 0xD9u, 0xFFu, 0xD9u, 0xFFu, 0xD9u, 0xFFu, 0xD9u
+      };
       uart4_stop_log_pending = 0u;
-      epdm_diag_log(fd_uart7, "[EPDM] UART4 RX STOP -> streaming paused\r\n");
+      epdm_uart_write_all(fd_uart4, epdm_ftr5, 10u, 100u);
+      epdm_diag_log(fd_uart7,
+                    "[EPDM] UART4 RX STOP -> sent 5x FF D9, streaming paused\r\n");
     }
 }
 

@@ -499,24 +499,36 @@ line_done:
             }
           UART2_Debug_Print("\r\n");
 
+          static const uint8_t k_eoi5[10] =
+          {
+            0xFFu, 0xD9u, 0xFFu, 0xD9u, 0xFFu, 0xD9u, 0xFFu, 0xD9u, 0xFFu, 0xD9u
+          };
+
           if (soi_offset >= 0)
             {
               uint8_t *jpeg_start = &uart_rx_image_buffer[soi_offset];
               uint32_t valid_len  = payload_size - (uint32_t)soi_offset;
+              bool has_tail_eoi = (valid_len >= 2u &&
+                                   jpeg_start[valid_len - 2u] == 0xFFu &&
+                                   jpeg_start[valid_len - 1u] == 0xD9u);
+              const uint8_t *ftr = has_tail_eoi ? &k_eoi5[2] : k_eoi5;
+              uint16_t ftr_len   = has_tail_eoi ? 8u : 10u;
 
               snprintf(debug_msg, sizeof(debug_msg),
                        "Valid JPEG Detected at offset %d! End bytes: %02X %02X. "
-                       "Forwarding via UART4 & UART6...\r\n",
+                       "Forwarding via UART4 & UART6 (+5x FF D9)...\r\n",
                        soi_offset,
                        (valid_len >= 2u) ? jpeg_start[valid_len - 2u] : 0u,
                        (valid_len >= 1u) ? jpeg_start[valid_len - 1u] : 0u);
               UART2_Debug_Print(debug_msg);
 
-              /* TRANSMIT OUT: Clean aligned JPEG payload to UART4 */
+              /* TRANSMIT OUT: Clean aligned JPEG payload + 5x FF D9 to UART4 */
               uart_write_all(fd_uart4, jpeg_start, valid_len, TX_OUT_TIMEOUT_MS);
+              uart_write_all(fd_uart4, ftr, ftr_len, TX_OUT_TIMEOUT_MS);
 
-              /* TRANSMIT OUT: Clean aligned JPEG payload to USART6 */
+              /* TRANSMIT OUT: Clean aligned JPEG payload + 5x FF D9 to USART6 */
               uart_write_all(fd_usart6, jpeg_start, valid_len, TX_OUT_TIMEOUT_MS);
+              uart_write_all(fd_usart6, ftr, ftr_len, TX_OUT_TIMEOUT_MS);
 
               UART2_Debug_Print("UART4 & UART6 Transfer Complete.\r\n");
             }
@@ -526,25 +538,33 @@ line_done:
                 "WARNING: FF D8 not found in UART payload! Forwarding raw buffer anyway...\r\n");
               uart_write_all(fd_uart4, uart_rx_image_buffer, payload_size,
                              TX_OUT_TIMEOUT_MS);
+              uart_write_all(fd_uart4, k_eoi5, 10u, TX_OUT_TIMEOUT_MS);
               uart_write_all(fd_usart6, uart_rx_image_buffer, payload_size,
                              TX_OUT_TIMEOUT_MS);
+              uart_write_all(fd_usart6, k_eoi5, 10u, TX_OUT_TIMEOUT_MS);
             }
           return;
         }
       else if (rx_count > 0u && soi_offset >= 0 && eoi_end > (uint32_t)soi_offset)
         {
+          static const uint8_t k_extra_eoi4[8] =
+          {
+            0xFFu, 0xD9u, 0xFFu, 0xD9u, 0xFFu, 0xD9u, 0xFFu, 0xD9u
+          };
           uint8_t *jpeg_start = &uart_rx_image_buffer[soi_offset];
           uint32_t valid_len  = eoi_end - (uint32_t)soi_offset;
 
           snprintf(debug_msg, sizeof(debug_msg),
                    "[%s] Recovered complete JPEG (%lu B) despite size mismatch (%lu / %lu bytes). "
-                   "Forwarding via UART4 & UART6...\r\n",
+                   "Forwarding via UART4 & UART6 (+5x FF D9)...\r\n",
                    cam_name, (unsigned long)valid_len,
                    (unsigned long)rx_count, (unsigned long)payload_size);
           UART2_Debug_Print(debug_msg);
 
           uart_write_all(fd_uart4, jpeg_start, valid_len, TX_OUT_TIMEOUT_MS);
+          uart_write_all(fd_uart4, k_extra_eoi4, 8u, TX_OUT_TIMEOUT_MS);
           uart_write_all(fd_usart6, jpeg_start, valid_len, TX_OUT_TIMEOUT_MS);
+          uart_write_all(fd_usart6, k_extra_eoi4, 8u, TX_OUT_TIMEOUT_MS);
           UART2_Debug_Print("UART4 & UART6 Transfer Complete.\r\n");
           return;
         }

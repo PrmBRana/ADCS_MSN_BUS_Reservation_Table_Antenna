@@ -312,9 +312,9 @@ namespace OpenBirdsOperation
             AddCommandRow(dataGridView1, "5301DEEFAA0000000000000000", "Antenna Deployment (3x/24h -> 10s Burn PA8+PA15)", "OBC");
             AddCommandRow(dataGridView1, "5301DEEFAB0000000000000000", "Reset Antenna Deployment Flag (Both Flashes -> 0)", "OBC");
             AddCommandRow(dataGridView1, "5301DEEFAC0000000000000000", "Set Antenna Deployment Flag (Both Flashes -> 1)", "OBC");
-            AddCommandRow(dataGridView1, "5301FFBECC0000000000000000", "Clear Flash 1 (HK_1 & HK_2)", "OBC");
-            AddCommandRow(dataGridView1, "5301FFBEDD0000000000000000", "Clear Flash 2 (CAM RGB & CAM NIR)", "OBC");
-            AddCommandRow(dataGridView1, "5301FFBEAA0000000000000000", "Erase All External Flash Partitions", "OBC");
+            AddCommandRow(dataGridView1, "5301FFBECC0000000000000000", "Clear FM-1 (HK_1 & HK_2)", "OBC");
+            AddCommandRow(dataGridView1, "5301FFBEDD0000000000000000", "Clear FM-1 (CAM RGB & CAM NIR)", "OBC");
+            AddCommandRow(dataGridView1, "5301FFBEAA0000000000000000", "Erase ALL Flash 1 (OBC FM-1 - All 11 Partitions)", "OBC");
             AddCommandRow(dataGridView1, "53011ED1F30000000000000000", "ERASE FM1 (OBC): HK-1", "OBC");
             AddCommandRow(dataGridView1, "53011ED1FA0000000000000000", "ERASE FM1 (OBC): HK-2", "OBC");
             AddCommandRow(dataGridView1, "53011ED1F10000000000000000", "ERASE FM1 (OBC): FLAG", "OBC");
@@ -356,6 +356,7 @@ namespace OpenBirdsOperation
             AddCommandRow(dataGridView2, "53011ED4F70000000000000000", "ERASE FM-2 (ADCS SPI3): EPDM", "FM-2");
             AddCommandRow(dataGridView2, "53011ED4F80000000000000000", "ERASE FM-2 (ADCS SPI3): ADCS", "FM-2");
             AddCommandRow(dataGridView2, "53011ED4FB0000000000000000", "ERASE FM-2 (ADCS SPI3): DP-M", "FM-2");
+            AddCommandRow(dataGridView2, "5301FFBEBB0000000000000000", "Erase ALL Flash 2 (Mission Bus FM-2 - All 11 Partitions)", "FM-2");
         }
 
         private void PopulateDefaultGsCommunicatorCommands()

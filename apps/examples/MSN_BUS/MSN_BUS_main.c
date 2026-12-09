@@ -127,16 +127,16 @@ typedef enum
 #define ADCS_MTQ_SETTLE_MS          120u    /* Coil magnetic decay before mag read */
 #define ADCS_SPI_FREQ               650000u /* Mode 0, 8-bit, <= 1 MHz */
 
-#define CAM_CAPTURE_TIME_MS         70000u
+#define CAM_CAPTURE_TIME_MS         180000u /* 3-min safety ceiling for large RGB + NIR images */
 #define CAM_BOOT_DELAY_MS           200u
 #define CAM_TRIGGER_RETRY_MS        1500u
-#define CAM_POST_IMAGES_IDLE_MS     1500u
+#define CAM_POST_IMAGES_IDLE_MS     500u
 #define CAM_EXPECTED_IMAGES         2u
 
 #define OBC_RX_BUFFER_SIZE          256u
 #define OBC_RX_BUFFER_MASK          (OBC_RX_BUFFER_SIZE - 1u)
 
-#define CAM_RX_BUFFER_SIZE          32768u
+#define CAM_RX_BUFFER_SIZE          65536u  /* 64 KB SRAM buffer for large JPEGs */
 #define CAM_RX_BUFFER_MASK          (CAM_RX_BUFFER_SIZE - 1u)
 
 #define CAM_TX_CHUNK_SIZE           128u
@@ -321,6 +321,56 @@ static void msn_unmount_all_parts(void)
   for (size_t i = 0; i < sizeof(g_msn_flash_parts) / sizeof(g_msn_flash_parts[0]); i++)
     {
       umount(g_msn_flash_parts[i].mnt_path);
+    }
+}
+
+static const uint8_t k_msn_eoi5[10] =
+{
+  0xFFu, 0xD9u, 0xFFu, 0xD9u, 0xFFu, 0xD9u, 0xFFu, 0xD9u, 0xFFu, 0xD9u
+};
+
+static void msn_handle_fm2_erase_all(void)
+{
+  size_t total_parts = sizeof(g_msn_flash_parts) / sizeof(g_msn_flash_parts[0]);
+  size_t ok_cnt = 0u;
+  uint8_t ack;
+
+  msn_backup_close();
+  msn_unmount_all_parts();
+  mkdir("/mnt", 0777);
+
+  for (size_t i = 0u; i < total_parts; i++)
+    {
+      const struct msn_flash_part_s *part = &g_msn_flash_parts[i];
+      mkdir(part->mnt_path, 0777);
+      umount(part->mnt_path);
+      int ret = mount(part->dev_path, part->mnt_path, "littlefs", 0, "forceformat");
+      if (ret < 0)
+        {
+          msn_unmount_all_parts();
+          ret = mount(part->dev_path, part->mnt_path, "littlefs", 0, "forceformat");
+        }
+      if (ret == 0)
+        {
+          umount(part->mnt_path);
+          ok_cnt++;
+          Debug_Printf("[MSN FM-2 ERASE ALL] Formatted %s (%s)\r\n",
+                       part->name, part->dev_path);
+        }
+      else
+        {
+          Debug_Printf("[MSN FM-2 ERASE ALL] Format FAILED %s (%s, errno=%d)\r\n",
+                       part->name, part->dev_path, errno);
+        }
+    }
+
+  ack = (ok_cnt == total_parts) ? 0xACu : 0xEEu;
+  Debug_Printf("[MSN FM-2 ERASE ALL] Done (%u/%u partitions formatted)\r\n",
+               (unsigned)ok_cnt, (unsigned)total_parts);
+  if (g_fd_uart7 >= 0)
+    {
+      uint8_t ack3[3] = { ack, ack, ack };
+      uart_write_all(g_fd_uart7, ack3, 3u, 200u);
     }
 }
 
@@ -1641,13 +1691,12 @@ static void ADCS_Service(void)
 
   if (adcs_sample_count >= ADCS_DURATION_SAMPLES)
     {
-      static const uint8_t adcs_ftr[2] = { 0xFFu, 0xD9u };
-      uart_write_all(g_fd_uart7, adcs_ftr, 2u, CAM_UART_TIMEOUT);
-      msn_backup_write(adcs_ftr, 2u);
+      uart_write_all(g_fd_uart7, k_msn_eoi5, sizeof(k_msn_eoi5), CAM_UART_TIMEOUT);
+      msn_backup_write(k_msn_eoi5, 2u);
       msn_backup_close();
-      adcs_sent_bytes += 2u;
+      adcs_sent_bytes += sizeof(k_msn_eoi5);
       adcs_msn_active = 0;
-      Debug_Printf("[ADCS] 1-min mission complete (%u samples, %lu B + FF D9, MTQ OFF)\r\n",
+      Debug_Printf("[ADCS] 1-min mission complete (%u samples, %lu B + 5x FF D9, MTQ OFF)\r\n",
                    (unsigned)adcs_sample_count, (unsigned long)adcs_sent_bytes);
       adcs_state = ADCS_STATE_WAIT_HANDSHAKE;
       handshake_match_idx = 0;
@@ -1722,9 +1771,16 @@ static void EPDM_StopMission(void)
         }
     }
 
+  if (epdm_forwarded_bytes > 0u)
+    {
+      uart_write_all(g_fd_uart7, k_msn_eoi5, sizeof(k_msn_eoi5), CAM_UART_TIMEOUT);
+      msn_backup_write(k_msn_eoi5, 2u);
+      epdm_forwarded_bytes += sizeof(k_msn_eoi5);
+    }
+
   uart_flush_rx(g_fd_uart4);
   msn_backup_close();
-  Debug_Printf("[EPDM] 1-min timeout -> PB13 EN_EPDM = LOW, PB14 OCP_EPDM = LOW | Forwarded %lu B\r\n",
+  Debug_Printf("[EPDM] 1-min timeout -> PB13 EN_EPDM = LOW, PB14 OCP_EPDM = LOW | Forwarded %lu B (5x FF D9)\r\n",
                (unsigned long)epdm_forwarded_bytes);
   adcs_state = ADCS_STATE_WAIT_HANDSHAKE;
   handshake_match_idx = 0;
@@ -1938,6 +1994,11 @@ static void Camera_ForwardOneChunk(void)
     {
       if (chunk_hit_eoi)
         {
+          if (sent == count && g_fd_uart7 >= 0)
+            {
+              /* Camera chunk ends with 1x FF D9; send 4 more (total 5x FF D9) to OBC */
+              uart_write_all(g_fd_uart7, &k_msn_eoi5[2], 8u, CAM_UART_TIMEOUT);
+            }
           g_cam_bkp_img++;
           if (g_cam_bkp_img == 1u)
             {
@@ -1948,7 +2009,7 @@ static void Camera_ForwardOneChunk(void)
               msn_backup_close();
             }
           cam_next_tx_tick = get_tick_ms() + CAM_INTER_IMAGE_PAUSE_MS;
-          Debug_Printf("[CAM] EOI forwarded -> pausing %u ms for OBC partition switch\r\n",
+          Debug_Printf("[CAM] EOI (5x FF D9) forwarded -> pausing %u ms for OBC partition switch\r\n",
                        (unsigned)CAM_INTER_IMAGE_PAUSE_MS);
         }
       else
@@ -2332,6 +2393,10 @@ int main(int argc, FAR char *argv[])
                           {
                             Debug_Printf("[MSN] ADCS mission command accepted\r\n");
                             ADCS_StartMission();
+                          }
+                        else if (op0 == 0xFFu && op1 == 0xBEu && op2 == 0xBBu)
+                          {
+                            msn_handle_fm2_erase_all();
                           }
                         else if (op0 == 0x1Eu && (op1 == 0xD3u || op1 == 0xD4u))
                           {
