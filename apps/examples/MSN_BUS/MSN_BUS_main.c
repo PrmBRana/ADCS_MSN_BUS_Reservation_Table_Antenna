@@ -122,6 +122,9 @@ typedef enum
 
 #define ADCS_DURATION_SAMPLES       60u     /* 1 min @ 1 sample / sec */
 #define ADCS_SAMPLE_INTERVAL_MS     1000u   /* 1 second interval      */
+#define ADCS_MTQ_ON_MS              800u    /* 80% cycle: MTQ actuation ON  */
+#define ADCS_MTQ_OFF_MS             200u    /* 20% cycle: MTQ OFF + sensor read */
+#define ADCS_MTQ_SETTLE_MS          120u    /* Coil magnetic decay before mag read */
 #define ADCS_SPI_FREQ               650000u /* Mode 0, 8-bit, <= 1 MHz */
 
 #define CAM_CAPTURE_TIME_MS         70000u
@@ -578,7 +581,8 @@ static uint8_t  epdm_first_byte          = 0;
 static volatile uint8_t adcs_msn_active   = 0;
 static volatile uint8_t adcs_debug_only   = 0;
 static uint16_t adcs_sample_count    = 0;
-static uint32_t adcs_last_sample_ms  = 0;
+static uint8_t  adcs_mtq_off_phase   = 1u;  /* 1 = 20% OFF/measure, 0 = 80% ON */
+static uint32_t adcs_phase_start_ms  = 0u;
 static uint32_t adcs_sent_bytes      = 0;
 static uint8_t  adcs_ascii_match_idx = 0;
 static uint8_t  adcs_spi_inited      = 0;
@@ -1267,7 +1271,6 @@ static uint8_t g_mtq2_duty = 0u;
 static int8_t  g_mtq1_sign = 0;
 static int8_t  g_mtq2_sign = 0;
 static bool    g_mtq_active = false;
-static uint8_t g_sunsensor[5];
 
 static void ADCS_MTQ_Init(void)
 {
@@ -1397,19 +1400,6 @@ static void ADCS_EKF_Predict_Bdot(int16_t gx100, int16_t gy100, int16_t gz100,
   ADCS_MTQ_Set(active, (uint8_t)dy, (uint8_t)dz, wy, wz);
 }
 
-static void ADCS_ReadSunSensor(void)
-{
-  memset(g_sunsensor, 0, sizeof(g_sunsensor));
-  if (g_fd_usart2 >= 0)
-    {
-      struct pollfd pfd = { .fd = g_fd_usart2, .events = POLLIN };
-      if (poll(&pfd, 1, 5) > 0 && (pfd.revents & POLLIN))
-        {
-          read(g_fd_usart2, g_sunsensor, sizeof(g_sunsensor));
-        }
-    }
-}
-
 static void ADCS_FormatC100_32(char *buf, size_t len, int32_t val100)
 {
   long v = (long)val100;
@@ -1424,6 +1414,32 @@ static void ADCS_FormatC100_32(char *buf, size_t len, int32_t val100)
 static void ADCS_FormatC100(char *buf, size_t len, int16_t val100)
 {
   ADCS_FormatC100_32(buf, len, (int32_t)val100);
+}
+
+static void ADCS_LogSample(uint16_t sample, int16_t gx, int16_t gy, int16_t gz,
+                           int16_t mx, int16_t my, int16_t mz)
+{
+  char s_gx[12], s_gy[12], s_gz[12];
+  char s_mx[12], s_my[12], s_mz[12];
+  char s_mtq1[16], s_mtq2[16];
+  int32_t mtq1_ut100 = (int32_t)((float)g_mtq1_sign * ((float)g_mtq1_duty / 100.0f) *
+                                 MTQ_MAX_FIELD_UT * 100.0f);
+  int32_t mtq2_ut100 = (int32_t)((float)g_mtq2_sign * ((float)g_mtq2_duty / 100.0f) *
+                                 MTQ_MAX_FIELD_UT * 100.0f);
+  ADCS_FormatC100(s_gx, sizeof(s_gx), gx);
+  ADCS_FormatC100(s_gy, sizeof(s_gy), gy);
+  ADCS_FormatC100(s_gz, sizeof(s_gz), gz);
+  ADCS_FormatC100(s_mx, sizeof(s_mx), mx);
+  ADCS_FormatC100(s_my, sizeof(s_my), my);
+  ADCS_FormatC100(s_mz, sizeof(s_mz), mz);
+  ADCS_FormatC100_32(s_mtq1, sizeof(s_mtq1), mtq1_ut100);
+  ADCS_FormatC100_32(s_mtq2, sizeof(s_mtq2), mtq2_ut100);
+
+  Debug_Printf("[ADCS] #%u/%u G=%s,%s,%s dps M=%s,%s,%s uT MTQ1=%u%%(%s uT) MTQ2=%u%%(%s uT)\r\n",
+               (unsigned)sample, (unsigned)ADCS_DURATION_SAMPLES,
+               s_gx, s_gy, s_gz, s_mx, s_my, s_mz,
+               (unsigned)g_mtq1_duty, s_mtq1,
+               (unsigned)g_mtq2_duty, s_mtq2);
 }
 
 static void ADCS_HwInit(uint8_t *gyro_id_out, uint8_t *mag_id_out)
@@ -1487,7 +1503,7 @@ static void ADCS_StartMission(void)
   uint8_t mag_id = 0;
   ADCS_HwInit(&gyro_id, &mag_id);
 
-  Debug_Printf("[ADCS] Mission started (1 min @ 1 Hz, PB3 5V MTQ=ON) | Gyro=0x%02X | Mag=0x%02X\r\n",
+  Debug_Printf("[ADCS] Mission started (1 min @ 1 Hz, 80%% MTQ ON / 20%% OFF) | Gyro=0x%02X | Mag=0x%02X\r\n",
                gyro_id, mag_id);
 
   static const uint8_t adcs_hdr[4] = { 'A', 'D', 'C', 'S' };
@@ -1495,11 +1511,13 @@ static void ADCS_StartMission(void)
   msn_backup_write(adcs_hdr, 4u);
   uart_write_all(g_fd_uart7, adcs_hdr, 4u, CAM_UART_TIMEOUT);
 
+  ADCS_MTQ_Set(false, 0u, 0u, 0.0f, 0.0f);
   adcs_debug_only     = 0;
   adcs_msn_active     = 1;
   adcs_sample_count   = 0;
   adcs_sent_bytes     = 4u;
-  adcs_last_sample_ms = get_tick_ms() - ADCS_SAMPLE_INTERVAL_MS;
+  adcs_mtq_off_phase  = 1u;
+  adcs_phase_start_ms = get_tick_ms();
 }
 
 /* NSH `start` entry: read and display 1 minute of ADCS data via debug only (no flash/UART7). */
@@ -1518,7 +1536,7 @@ int msn_bus_adcs_debug_run(void)
   uint8_t mag_id = 0;
   ADCS_HwInit(&gyro_id, &mag_id);
 
-  Debug_Printf("[ADCS] Debug read started (1 min @ 1 Hz, display only - not stored) | Gyro=0x%02X | Mag=0x%02X\r\n",
+  Debug_Printf("[ADCS] Debug read started (1 min @ 1 Hz, 80%% MTQ ON / 20%% OFF, display only - not stored) | Gyro=0x%02X | Mag=0x%02X\r\n",
                gyro_id, mag_id);
 
   for (uint16_t sample = 1; sample <= ADCS_DURATION_SAMPLES; sample++)
@@ -1526,38 +1544,25 @@ int msn_bus_adcs_debug_run(void)
       uint32_t t0 = get_tick_ms();
       int16_t gx, gy, gz, mx, my, mz;
 
+      /* 20% OFF window (200 ms): coils off, decay settle, clean sensor read */
+      ADCS_MTQ_Set(false, 0u, 0u, 0.0f, 0.0f);
+      usleep(ADCS_MTQ_SETTLE_MS * 1000u);
       ADCS_ReadSample(&gx, &gy, &gz, &mx, &my, &mz);
-      ADCS_EKF_Predict_Bdot(gx, gy, gz, mx, my, mz);
 
-      char s_gx[12], s_gy[12], s_gz[12];
-      char s_mx[12], s_my[12], s_mz[12];
-      char s_mtq1[16], s_mtq2[16];
-      int32_t mtq1_ut100 = (int32_t)((float)g_mtq1_sign * ((float)g_mtq1_duty / 100.0f) *
-                                     MTQ_MAX_FIELD_UT * 100.0f);
-      int32_t mtq2_ut100 = (int32_t)((float)g_mtq2_sign * ((float)g_mtq2_duty / 100.0f) *
-                                     MTQ_MAX_FIELD_UT * 100.0f);
-      ADCS_FormatC100(s_gx, sizeof(s_gx), gx);
-      ADCS_FormatC100(s_gy, sizeof(s_gy), gy);
-      ADCS_FormatC100(s_gz, sizeof(s_gz), gz);
-      ADCS_FormatC100(s_mx, sizeof(s_mx), mx);
-      ADCS_FormatC100(s_my, sizeof(s_my), my);
-      ADCS_FormatC100(s_mz, sizeof(s_mz), mz);
-      ADCS_FormatC100_32(s_mtq1, sizeof(s_mtq1), mtq1_ut100);
-      ADCS_FormatC100_32(s_mtq2, sizeof(s_mtq2), mtq2_ut100);
-
-      Debug_Printf("[ADCS] #%u/%u G=%s,%s,%s dps M=%s,%s,%s uT MTQ1=%u%%(%s uT) MTQ2=%u%%(%s uT)\r\n",
-                   (unsigned)sample, (unsigned)ADCS_DURATION_SAMPLES,
-                   s_gx, s_gy, s_gz, s_mx, s_my, s_mz,
-                   (unsigned)g_mtq1_duty, s_mtq1,
-                   (unsigned)g_mtq2_duty, s_mtq2);
-
-      if (sample < ADCS_DURATION_SAMPLES)
+      uint32_t elapsed_off = (uint32_t)(get_tick_ms() - t0);
+      if (elapsed_off < ADCS_MTQ_OFF_MS)
         {
-          uint32_t elapsed = (uint32_t)(get_tick_ms() - t0);
-          if (elapsed < ADCS_SAMPLE_INTERVAL_MS)
-            {
-              usleep((useconds_t)(ADCS_SAMPLE_INTERVAL_MS - elapsed) * 1000u);
-            }
+          usleep((useconds_t)(ADCS_MTQ_OFF_MS - elapsed_off) * 1000u);
+        }
+
+      /* 80% ON window (800 ms): energize MTQ via B-dot control */
+      ADCS_EKF_Predict_Bdot(gx, gy, gz, mx, my, mz);
+      ADCS_LogSample(sample, gx, gy, gz, mx, my, mz);
+
+      uint32_t elapsed_total = (uint32_t)(get_tick_ms() - t0);
+      if (elapsed_total < ADCS_SAMPLE_INTERVAL_MS)
+        {
+          usleep((useconds_t)(ADCS_SAMPLE_INTERVAL_MS - elapsed_total) * 1000u);
         }
     }
 
@@ -1577,49 +1582,66 @@ static void ADCS_Service(void)
     }
 
   uint32_t now = get_tick_ms();
-  if ((uint32_t)(now - adcs_last_sample_ms) < ADCS_SAMPLE_INTERVAL_MS)
+
+  if (adcs_mtq_off_phase == 1u)
+    {
+      /* 20% OFF window (200 ms): wait for coil settle, then read Gyro + Mag cleanly */
+      if ((uint32_t)(now - adcs_phase_start_ms) < ADCS_MTQ_SETTLE_MS)
+        {
+          return;
+        }
+
+      int16_t gx, gy, gz, mx, my, mz;
+      ADCS_ReadSample(&gx, &gy, &gz, &mx, &my, &mz);
+
+      uint32_t elapsed_off = (uint32_t)(get_tick_ms() - adcs_phase_start_ms);
+      if (elapsed_off < ADCS_MTQ_OFF_MS)
+        {
+          usleep((useconds_t)(ADCS_MTQ_OFF_MS - elapsed_off) * 1000u);
+        }
+
+      adcs_sample_count++;
+      ADCS_EKF_Predict_Bdot(gx, gy, gz, mx, my, mz);
+
+      uint8_t pkt[24];
+      pkt[0]  = (uint8_t)(adcs_sample_count >> 8);
+      pkt[1]  = (uint8_t)(adcs_sample_count & 0xFFu);
+      pkt[2]  = (uint8_t)((uint16_t)gx >> 8); pkt[3]  = (uint8_t)(gx & 0xFF);
+      pkt[4]  = (uint8_t)((uint16_t)gy >> 8); pkt[5]  = (uint8_t)(gy & 0xFF);
+      pkt[6]  = (uint8_t)((uint16_t)gz >> 8); pkt[7]  = (uint8_t)(gz & 0xFF);
+      pkt[8]  = 0u;                           pkt[9]  = 0u;
+      pkt[10] = (uint8_t)((uint16_t)mx >> 8); pkt[11] = (uint8_t)(mx & 0xFF);
+      pkt[12] = (uint8_t)((uint16_t)my >> 8); pkt[13] = (uint8_t)(my & 0xFF);
+      pkt[14] = (uint8_t)((uint16_t)mz >> 8); pkt[15] = (uint8_t)(mz & 0xFF);
+      memset(&pkt[16], 0, 5u);
+      pkt[21] = g_mtq1_duty;
+      pkt[22] = g_mtq2_duty;
+      pkt[23] = g_mtq_active ? 1u : 0u;
+
+      if (uart_write_all(g_fd_uart7, pkt, sizeof(pkt), CAM_UART_TIMEOUT) == 0)
+        {
+          adcs_sent_bytes += sizeof(pkt);
+        }
+      msn_backup_write(pkt, sizeof(pkt));
+
+      ADCS_LogSample(adcs_sample_count, gx, gy, gz, mx, my, mz);
+
+      adcs_mtq_off_phase  = 0u;
+      adcs_phase_start_ms = get_tick_ms();
+      return;
+    }
+
+  /* 80% ON window (800 ms): keep MTQ energized, then turn OFF */
+  if ((uint32_t)(now - adcs_phase_start_ms) < ADCS_MTQ_ON_MS)
     {
       return;
     }
-  adcs_last_sample_ms = now;
-  adcs_sample_count++;
 
-  int16_t gx, gy, gz, mx, my, mz;
-  ADCS_ReadSample(&gx, &gy, &gz, &mx, &my, &mz);
-  ADCS_ReadSunSensor();
-  ADCS_EKF_Predict_Bdot(gx, gy, gz, mx, my, mz);
-
-  uint8_t pkt[24];
-  pkt[0]  = (uint8_t)(adcs_sample_count >> 8);
-  pkt[1]  = (uint8_t)(adcs_sample_count & 0xFFu);
-  pkt[2]  = (uint8_t)((uint16_t)gx >> 8); pkt[3]  = (uint8_t)(gx & 0xFF);
-  pkt[4]  = (uint8_t)((uint16_t)gy >> 8); pkt[5]  = (uint8_t)(gy & 0xFF);
-  pkt[6]  = (uint8_t)((uint16_t)gz >> 8); pkt[7]  = (uint8_t)(gz & 0xFF);
-  pkt[8]  = 0u;                           pkt[9]  = 0u;
-  pkt[10] = (uint8_t)((uint16_t)mx >> 8); pkt[11] = (uint8_t)(mx & 0xFF);
-  pkt[12] = (uint8_t)((uint16_t)my >> 8); pkt[13] = (uint8_t)(my & 0xFF);
-  pkt[14] = (uint8_t)((uint16_t)mz >> 8); pkt[15] = (uint8_t)(mz & 0xFF);
-  memcpy(&pkt[16], g_sunsensor, 5u);
-  pkt[21] = g_mtq1_duty;
-  pkt[22] = g_mtq2_duty;
-  pkt[23] = g_mtq_active ? 1u : 0u;
-
-  if (uart_write_all(g_fd_uart7, pkt, sizeof(pkt), CAM_UART_TIMEOUT) == 0)
-    {
-      adcs_sent_bytes += sizeof(pkt);
-    }
-  msn_backup_write(pkt, sizeof(pkt));
-
-  Debug_Printf("[ADCS] #%u/%u G=%d,%d,%d M=%d,%d,%d Sun=%02X%02X%02X%02X%02X MTQ=%u%%/%u%%\r\n",
-               (unsigned)adcs_sample_count, (unsigned)ADCS_DURATION_SAMPLES,
-               (int)gx, (int)gy, (int)gz, (int)mx, (int)my, (int)mz,
-               g_sunsensor[0], g_sunsensor[1], g_sunsensor[2], g_sunsensor[3], g_sunsensor[4],
-               (unsigned)g_mtq1_duty, (unsigned)g_mtq2_duty);
+  ADCS_MTQ_Set(false, 0u, 0u, 0.0f, 0.0f);
 
   if (adcs_sample_count >= ADCS_DURATION_SAMPLES)
     {
       static const uint8_t adcs_ftr[2] = { 0xFFu, 0xD9u };
-      ADCS_MTQ_Set(false, 0u, 0u, 0.0f, 0.0f);
       uart_write_all(g_fd_uart7, adcs_ftr, 2u, CAM_UART_TIMEOUT);
       msn_backup_write(adcs_ftr, 2u);
       msn_backup_close();
@@ -1629,6 +1651,11 @@ static void ADCS_Service(void)
                    (unsigned)adcs_sample_count, (unsigned long)adcs_sent_bytes);
       adcs_state = ADCS_STATE_WAIT_HANDSHAKE;
       handshake_match_idx = 0;
+    }
+  else
+    {
+      adcs_mtq_off_phase  = 1u;
+      adcs_phase_start_ms = now;
     }
 }
 
