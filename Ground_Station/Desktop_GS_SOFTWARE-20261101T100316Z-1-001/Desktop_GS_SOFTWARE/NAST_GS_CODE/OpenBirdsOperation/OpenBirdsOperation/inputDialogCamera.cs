@@ -436,10 +436,69 @@ namespace OpenBirdsOperation
 
             var chunkDict = new Dictionary<int, byte[]>();
 
-            // 1. Check for gs_app.c JSON lines: {"type":"CAMERA","pkt":1,"total":69,"offset":0,"len":128,"hex":"FFD8..."}
+            // 1. Check for gs_app.c JSON lines:
+            //    - {"type":"CAMERA","pkt":1,"total":69,"offset":0,"len":128,"hex":"FFD8..."}
+            //    - {"type":"FLASH","pkt":1,"total":69,"addr":75497472,...} followed by [FLASH-HEX] ...
+            int pendingFlashIdx = -1;
             var lines = rawText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
             foreach (var line in lines)
             {
+                if (line.IndexOf("\"FLASH\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    Match mPkt = Regex.Match(line, "\"pkt\"\\s*:\\s*(\\d+)");
+                    Match mTot = Regex.Match(line, "\"total\"\\s*:\\s*(\\d+)");
+                    Match mAddr = Regex.Match(line, "\"addr\"\\s*:\\s*(\\d+)");
+                    if (mTot.Success)
+                    {
+                        int t = int.Parse(mTot.Groups[1].Value);
+                        if (t > 0 && t <= 65535) totalExpected = t;
+                    }
+                    int idx = chunkDict.Count;
+                    if (mAddr.Success)
+                    {
+                        ulong addr = ulong.Parse(mAddr.Groups[1].Value);
+                        ulong baseAddr = 0;
+                        if (addr >= 0x05800000UL && addr < 0x06800000UL) baseAddr = 0x05800000UL;
+                        else if (addr >= 0x04800000UL && addr < 0x05800000UL) baseAddr = 0x04800000UL;
+                        if (baseAddr > 0 && ((addr - baseAddr) % 128UL) == 0UL)
+                        {
+                            idx = (int)((addr - baseAddr) / 128UL);
+                        }
+                        else if (mPkt.Success)
+                        {
+                            int p = int.Parse(mPkt.Groups[1].Value);
+                            idx = p > 0 ? p - 1 : 0;
+                        }
+                    }
+                    else if (mPkt.Success)
+                    {
+                        int p = int.Parse(mPkt.Groups[1].Value);
+                        idx = p > 0 ? p - 1 : 0;
+                    }
+                    pendingFlashIdx = idx;
+                    continue;
+                }
+
+                if (line.IndexOf("[FLASH-HEX]", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    int tagIdx = line.IndexOf("[FLASH-HEX]", StringComparison.OrdinalIgnoreCase);
+                    string hexOnly = Regex.Replace(line.Substring(tagIdx + "[FLASH-HEX]".Length), @"[^0-9a-fA-F]", "");
+                    if (hexOnly.Length >= 4 && hexOnly.Length % 2 == 0)
+                    {
+                        byte[] cBytes = new byte[hexOnly.Length / 2];
+                        for (int b = 0; b < cBytes.Length; b++)
+                            cBytes[b] = Convert.ToByte(hexOnly.Substring(b * 2, 2), 16);
+
+                        int pIdx = pendingFlashIdx >= 0 ? pendingFlashIdx : chunkDict.Count;
+                        if (!IsAllZeroOrAllFf(cBytes))
+                        {
+                            chunkDict[pIdx] = cBytes;
+                        }
+                    }
+                    pendingFlashIdx = -1;
+                    continue;
+                }
+
                 if (line.IndexOf("\"CAMERA\"", StringComparison.OrdinalIgnoreCase) >= 0 &&
                     line.IndexOf("\"hex\"", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
@@ -485,7 +544,12 @@ namespace OpenBirdsOperation
             var byteList = new List<byte>();
             foreach (var line in lines)
             {
-                if (line.IndexOf("\"CAMERA\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (line.IndexOf("\"CAMERA\"", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    line.IndexOf("\"FLASH\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                    continue;
+
+                if (chunkDict.Count > 0 &&
+                    line.IndexOf("[FLASH-HEX]", StringComparison.OrdinalIgnoreCase) >= 0)
                     continue;
 
                 string workLine = line;
@@ -493,6 +557,14 @@ namespace OpenBirdsOperation
                 if (tagIdx >= 0)
                 {
                     workLine = workLine.Substring(tagIdx + "[CAMERA-HEX]".Length);
+                }
+                else
+                {
+                    int flashTagIdx = workLine.IndexOf("[FLASH-HEX]", StringComparison.OrdinalIgnoreCase);
+                    if (flashTagIdx >= 0)
+                    {
+                        workLine = workLine.Substring(flashTagIdx + "[FLASH-HEX]".Length);
+                    }
                 }
 
                 // First check for continuous hex runs (> 4 chars) or 2-char hex tokens

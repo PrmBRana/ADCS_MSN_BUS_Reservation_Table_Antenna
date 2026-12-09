@@ -4375,7 +4375,7 @@ static bool forward_fm2_erase_to_msn_bus(const uint8_t *cmd13)
 static bool msn_lpuart1_handshake_open(int *out_fd)
 {
   obc_msn_power(true);
-  int fd = open(CAM_UART_DEV, O_RDWR | O_NOCTTY);
+  int fd = open(CAM_UART_DEV, O_RDWR | O_NOCTTY | O_NONBLOCK);
   if (fd < 0)
     {
       obc_msn_power(false);
@@ -4392,6 +4392,8 @@ static bool msn_lpuart1_handshake_open(int *out_fd)
       tio.c_cflag &= ~CSTOPB;
       tio.c_cflag &= ~CSIZE;
       tio.c_cflag |= CS8;
+      tio.c_cc[VMIN]  = 0;
+      tio.c_cc[VTIME] = 0;
       tcsetattr(fd, TCSANOW, &tio);
     }
 
@@ -4528,6 +4530,31 @@ static bool copy_fm1_to_fm2_msn_bus(const uint8_t *cmd13)
   return ok;
 }
 
+static uint16_t fm2_crc16(const uint8_t *buf, size_t len)
+{
+  uint16_t crc = 0xFFFFU;
+  for (size_t i = 0; i < len; i++)
+    {
+      crc ^= (uint16_t)((uint16_t)buf[i] << 8);
+      for (int b = 0; b < 8; b++)
+        {
+          crc = (crc & 0x8000U) ? (uint16_t)((crc << 1) ^ 0x1021U) : (uint16_t)(crc << 1);
+        }
+    }
+  return crc;
+}
+
+static bool flash_data_has_space(void)
+{
+  volatile struct shared_flash_data_s *r = SHARED_FLASH_DATA;
+  if (r->magic != FLASH_DATA_MAGIC)
+    {
+      return false;
+    }
+  uint32_t next = (r->write_index + 1U) % FLASH_DATA_DEPTH;
+  return (next != (r->read_index % FLASH_DATA_DEPTH));
+}
+
 static bool download_fm2_from_msn_bus(const uint8_t *cmd13, uint32_t cmd_addr)
 {
   int ufd = -1;
@@ -4551,31 +4578,106 @@ static bool download_fm2_from_msn_bus(const uint8_t *cmd13, uint32_t cmd_addr)
   uint16_t actual_pkts = ((uint16_t)cnt_hdr[0] << 8) | (uint16_t)cnt_hdr[1];
   printf("[OBC_MAIN] [FM2 DL] Receiving %u pkts from ADCS/MSN SPI3 flash...\n",
          (unsigned)actual_pkts);
+  if (actual_pkts == 0U)
+    {
+      close(ufd);
+      obc_msn_power(false);
+      return false;
+    }
 
+  uint16_t sent_pkts = 0U;
   for (uint16_t p = 0; p < actual_pkts; p++)
     {
-      struct flash_chunk_s chunk;
-      memset(&chunk, 0, sizeof(chunk));
-      if (!lpuart1_read_exact(ufd, chunk.data, FLASH_DATA_LEN, 3000))
+      /* Wait for SRAM2 ring buffer free space BEFORE requesting next chunk from ADCS */
+      int space_wait = 3000; /* up to 15 s */
+      while (!flash_data_has_space() && space_wait-- > 0)
         {
+          usleep(5000);
+        }
+      if (!flash_data_has_space())
+        {
+          printf("[OBC_MAIN] [FM2 DL] Ring buffer full timeout at pkt %u/%u\n",
+                 (unsigned)(p + 1), (unsigned)actual_pkts);
           break;
         }
+
+      uint8_t frame[134];
+      bool frame_ok = false;
+      for (int attempt = 0; attempt < 4; attempt++)
+        {
+          uint8_t req = (attempt == 0) ? (uint8_t)'N' : (uint8_t)'R';
+          tcflush(ufd, TCIFLUSH);
+          if (WL55_LPUART1_ISR & 0x0FUL)
+            {
+              WL55_LPUART1_ICR = 0x0FUL;
+            }
+          write(ufd, &req, 1);
+
+          if (lpuart1_read_exact(ufd, frame, sizeof(frame), 2000) &&
+              frame[0] == 0xA5U && frame[1] == 0x5AU)
+            {
+              uint16_t rx_idx = ((uint16_t)frame[2] << 8) | (uint16_t)frame[3];
+              uint16_t rx_crc = ((uint16_t)frame[132] << 8) | (uint16_t)frame[133];
+              uint16_t calc_crc = fm2_crc16(&frame[2], 130);
+              if (rx_idx == p && rx_crc == calc_crc)
+                {
+                  frame_ok = true;
+                  break;
+                }
+            }
+          usleep(20000);
+        }
+
+      if (!frame_ok)
+        {
+          printf("[OBC_MAIN] [FM2 DL] Failed/corrupt pkt %u/%u after retries\n",
+                 (unsigned)(p + 1), (unsigned)actual_pkts);
+          break;
+        }
+
+      struct flash_chunk_s chunk;
+      memset(&chunk, 0, sizeof(chunk));
       chunk.flash_addr = cmd_addr + (uint32_t)p * FLASH_DATA_LEN;
       chunk.pkt_idx    = p;
       chunk.total_pkts = actual_pkts;
       chunk.data_len   = FLASH_DATA_LEN;
       chunk.status     = 0;
+      memcpy(chunk.data, &frame[4], FLASH_DATA_LEN);
 
       int retries = 3000;
       while (!flash_data_write(&chunk) && retries-- > 0)
         {
-          usleep(1000);
+          usleep(5000);
         }
+      if (retries < 0)
+        {
+          break;
+        }
+
+      ipcc_m4_send(IPCC_CH_FLASH);
+      sent_pkts++;
+      printf("[OBC_MAIN] [FM2 IPC TX] Chunk %u/%u (128B, addr 0x%08lX) -> IPCC_CH_FLASH signaled\n",
+             (unsigned)(p + 1), (unsigned)actual_pkts, (unsigned long)chunk.flash_addr);
     }
 
+  uint8_t done_byte = (uint8_t)'D';
+  write(ufd, &done_byte, 1);
+  usleep(10000);
   close(ufd);
-  obc_msn_power(false);
-  return (actual_pkts > 0U);
+
+  if (sent_pkts > 0U)
+    {
+      /* Turn OFF PC13 (MSN) and PA12 (3.3V) ONLY; keep PA0 (5V PA) ON so M0+
+       * finishes transmitting remaining queued chunks cleanly. */
+      WL55_GPIOC_BSRR = (1UL << (13 + 16));
+      WL55_GPIOA_BSRR = (1UL << (12 + 16));
+    }
+  else
+    {
+      obc_msn_power(false);
+    }
+
+  return (sent_pkts > 0U);
 }
 
 /****************************************************************************

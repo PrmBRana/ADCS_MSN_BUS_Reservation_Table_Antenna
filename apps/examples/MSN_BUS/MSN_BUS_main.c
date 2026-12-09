@@ -229,6 +229,17 @@ static bool msn_backup_open(const struct msn_flash_part_s *part, bool append)
       umount(part->mnt_path);
       return false;
     }
+  if (append)
+    {
+      off_t cur_sz = lseek(g_backup_fd, 0, SEEK_END);
+      if (cur_sz > 0 && (cur_sz % 128) != 0)
+        {
+          uint8_t pad[128];
+          uint32_t pad_len = 128u - (uint32_t)(cur_sz % 128);
+          memset(pad, 0x00, pad_len);
+          (void)write(g_backup_fd, pad, pad_len);
+        }
+    }
   g_backup_mnt = part->mnt_path;
   return true;
 }
@@ -370,6 +381,20 @@ static void msn_handle_fm2_copy(uint8_t d_byte, uint8_t f_byte)
                part ? part->name : "UNKNOWN", (unsigned long)total_len, ok ? "OK" : "FAIL");
 }
 
+static uint16_t msn_fm2_crc16(const uint8_t *buf, size_t len)
+{
+  uint16_t crc = 0xFFFFu;
+  for (size_t i = 0; i < len; i++)
+    {
+      crc ^= (uint16_t)((uint16_t)buf[i] << 8);
+      for (int b = 0; b < 8; b++)
+        {
+          crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+        }
+    }
+  return crc;
+}
+
 static void msn_handle_fm2_download(const uint8_t *cmd13)
 {
   const struct msn_flash_part_s *part = msn_find_fm2_part(cmd13[3], cmd13[4]);
@@ -421,18 +446,68 @@ static void msn_handle_fm2_download(const uint8_t *cmd13)
   uart_write_all(g_fd_uart7, cnt_hdr, 2u, 200u);
 
   lseek(fd, (off_t)rel, SEEK_SET);
-  uint8_t pkt[128];
-  for (uint16_t p = 0; p < actual; p++)
+  uint8_t frame[134];
+  bool has_last = false;
+  uint16_t p = 0u;
+  while (p < actual)
     {
-      memset(pkt, 0, sizeof(pkt));
-      read(fd, pkt, sizeof(pkt));
-      uart_write_all(g_fd_uart7, pkt, sizeof(pkt), 300u);
-      usleep(10000);
+      uint8_t req = 0u;
+      if (!msn_uart7_read_exact(&req, 1u, 15000u))
+        {
+          break;
+        }
+      if (req == 'D')
+        {
+          break;
+        }
+      if (req == 'R')
+        {
+          if (has_last)
+            {
+              uart_write_all(g_fd_uart7, frame, sizeof(frame), 500u);
+            }
+          continue;
+        }
+      if (req != 'N')
+        {
+          continue;
+        }
+
+      memset(frame, 0, sizeof(frame));
+      frame[0] = 0xA5u;
+      frame[1] = 0x5Au;
+      frame[2] = (uint8_t)(p >> 8);
+      frame[3] = (uint8_t)(p & 0xFFu);
+      (void)read(fd, &frame[4], 128u);
+      uint16_t crc = msn_fm2_crc16(&frame[2], 130u);
+      frame[132] = (uint8_t)(crc >> 8);
+      frame[133] = (uint8_t)(crc & 0xFFu);
+      uart_write_all(g_fd_uart7, frame, sizeof(frame), 500u);
+      has_last = true;
+      p++;
     }
+
+  /* Handle optional retry on the final chunk before OBC sends 'D' */
+  if (has_last && p == actual)
+    {
+      uint8_t tail_req = 0u;
+      while (msn_uart7_read_exact(&tail_req, 1u, 1000u))
+        {
+          if (tail_req == 'R')
+            {
+              uart_write_all(g_fd_uart7, frame, sizeof(frame), 500u);
+            }
+          else if (tail_req == 'D')
+            {
+              break;
+            }
+        }
+    }
+
   close(fd);
   umount(part->mnt_path);
-  Debug_Printf("[MSN FM-2 DL] %s: sent %u pkts from rel=0x%08lX\r\n",
-               part->name, (unsigned)actual, (unsigned long)rel);
+  Debug_Printf("[MSN FM-2 DL] %s: sent %u/%u pkts from rel=0x%08lX\r\n",
+               part->name, (unsigned)p, (unsigned)actual, (unsigned long)rel);
 }
 
 static struct spi_dev_s *g_spi1 = NULL; /* ADCS Mag (PA4 CS) */

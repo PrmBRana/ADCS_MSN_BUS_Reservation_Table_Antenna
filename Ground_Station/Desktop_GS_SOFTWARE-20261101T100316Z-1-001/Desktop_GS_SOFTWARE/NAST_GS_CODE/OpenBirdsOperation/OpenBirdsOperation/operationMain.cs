@@ -3195,6 +3195,15 @@ namespace OpenBirdsOperation
                             inputDialogADCS.AppendLiveAdcsLine(line);
                         }
                     }
+                    else if (lastFlashAddr >= 0x04800000UL && lastFlashAddr < 0x06800000UL)
+                    {
+                        camHistoryLines.Add(line);
+                        if (camHistoryLines.Count > 1000) camHistoryLines.RemoveAt(0);
+                        if (inputDialogCamera != null && !inputDialogCamera.IsDisposed)
+                        {
+                            inputDialogCamera.AppendLiveCameraLine(line);
+                        }
+                    }
                 }
             }
             else if (line.IndexOf("off=0x", StringComparison.OrdinalIgnoreCase) >= 0)
