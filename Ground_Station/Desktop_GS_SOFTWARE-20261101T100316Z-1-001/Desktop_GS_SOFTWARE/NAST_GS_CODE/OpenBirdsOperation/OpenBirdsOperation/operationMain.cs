@@ -1028,15 +1028,17 @@ namespace OpenBirdsOperation
                             {
                                 activeCamStartAddr = txStartAddr;
                             }
-                            else if (cleanHex.StartsWith("53 01 1D D2 F6"))
+                            else if (cleanHex.StartsWith("53 01 1D D2 F6") || cleanHex.StartsWith("53 01 1D D4 F6"))
                             {
                                 activeCamStartAddr = 0x05800000UL + (txStartAddr < 0x01000000u ? txStartAddr : 0u);
                             }
-                            else if (cleanHex.StartsWith("53 01 1D D2 F5") || cleanHex.StartsWith("53 04 CC 5E BD"))
+                            else if (cleanHex.StartsWith("53 01 1D D2 F5") || cleanHex.StartsWith("53 01 1D D4 F5") ||
+                                     cleanHex.StartsWith("53 04 CC 5E BD"))
                             {
                                 activeCamStartAddr = 0x04800000UL + (txStartAddr < 0x01000000u ? txStartAddr : 0u);
                             }
-                            sessionExcelLogger.NotifyDownloadCommand(txStartAddr, txPkts);
+                            bool isFm2 = (txToks[3] == "D3" || txToks[3] == "D4");
+                            sessionExcelLogger.NotifyDownloadCommand(txStartAddr, txPkts, isFm2);
                         }
                     }
                     catch { }
@@ -1044,7 +1046,9 @@ namespace OpenBirdsOperation
                     {
                         if (cleanHex.StartsWith("53 04 CC 5E BD") ||
                             cleanHex.StartsWith("53 01 1D D2 F5") ||
-                            cleanHex.StartsWith("53 01 1D D2 F6"))
+                            cleanHex.StartsWith("53 01 1D D2 F6") ||
+                            cleanHex.StartsWith("53 01 1D D4 F5") ||
+                            cleanHex.StartsWith("53 01 1D D4 F6"))
                         {
                             camHistoryLines.Clear();
                             if (inputDialogCamera != null && !inputDialogCamera.IsDisposed)
@@ -3888,7 +3892,10 @@ namespace OpenBirdsOperation
             bool alreadyFlashDl =
                 bytes[0] == 0x53 && bytes[1] == 0x01 && bytes[2] == 0x1D &&
                 ((bytes[3] == 0xD1 && (bytes[4] == 0xF2 || bytes[4] == 0xF3 || bytes[4] == 0xF4 || bytes[4] == 0xF8)) ||
-                 (bytes[3] == 0xD2 && (bytes[4] == 0xF5 || bytes[4] == 0xF6 || bytes[4] == 0xF7 || bytes[4] == 0xF8)));
+                 (bytes[3] == 0xD2 && (bytes[4] == 0xF5 || bytes[4] == 0xF6 || bytes[4] == 0xF7 || bytes[4] == 0xF8)) ||
+                 (bytes[3] == 0xD3 && (bytes[4] == 0xF0 || bytes[4] == 0xF1 || bytes[4] == 0xF3 || bytes[4] == 0xF4 || bytes[4] == 0xFA)) ||
+                 (bytes[3] == 0xD4 && (bytes[4] == 0xF5 || bytes[4] == 0xF6 || bytes[4] == 0xF7 || bytes[4] == 0xF8)));
+            if (!forcePartitionOpcode && !alreadyFlashDl) return;
             bool keepRawF8 = alreadyFlashDl && bytes[3] == 0xD1 && bytes[4] == 0xF8 && !forcePartitionOpcode;
 
             if (!alreadyFlashDl || (forcePartitionOpcode && !keepRawF8))
@@ -3940,7 +3947,16 @@ namespace OpenBirdsOperation
             if (Comments != null)
             {
                 uint skip = (addr >= baseAddr) ? ((addr - baseAddr) / PacketByteStride) : 0u;
-                Comments.Text = $"Download {AddressPresets[matchIdx].Item1} (@ 0x{addr:X8} - Skip {skip}, {curPkts} Pkts)";
+                string curComment = Comments.Text ?? "";
+                if (forcePartitionOpcode || curComment.StartsWith("Download ", StringComparison.Ordinal))
+                {
+                    Comments.Text = $"Download {AddressPresets[matchIdx].Item1} (@ 0x{addr:X8} - Skip {skip}, {curPkts} Pkts)";
+                }
+                else if (curComment.StartsWith("DOWNLOAD ", StringComparison.OrdinalIgnoreCase))
+                {
+                    string prefix = Regex.Replace(curComment, @"\s*\(@\s*0x[0-9A-Fa-f]+.*$", "");
+                    Comments.Text = $"{prefix.TrimEnd()} (@ 0x{addr:X8} - Skip {skip}, {curPkts} Pkts)";
+                }
             }
         }
 
@@ -4100,6 +4116,14 @@ namespace OpenBirdsOperation
                 chkRsvAfterTime != null && chkRsvAfterTime.Checked)
             {
                 ApplyReservationTimeToCommand();
+                return;
+            }
+
+            bool isFlashDl = curBytes != null && curBytes.Length >= 13 &&
+                curBytes[0] == 0x53 && curBytes[1] == 0x01 && curBytes[2] == 0x1D &&
+                (curBytes[3] == 0xD1 || curBytes[3] == 0xD2 || curBytes[3] == 0xD3 || curBytes[3] == 0xD4);
+            if (!isFlashDl)
+            {
                 return;
             }
 

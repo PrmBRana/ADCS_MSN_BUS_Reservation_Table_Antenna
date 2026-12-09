@@ -16,6 +16,11 @@ namespace OpenBirdsOperation
     {
         public byte[] RawBytes { get; set; }
         public string RawHex { get; set; }
+        public string HkType { get; set; } = "HK1";
+        public bool IsHk2ImuOnly { get; set; }
+        public string FlashSource { get; set; } = "FM-1";
+        public string CallSign { get; set; }
+        public string FullAx25Hex { get; set; }
 
         // ADC1 Voltages (V) & Temperatures (°C)
         public double BatV { get; set; }
@@ -48,13 +53,28 @@ namespace OpenBirdsOperation
         public short Flag1 { get; set; }
         public short Flag2 { get; set; }
 
-        // IMU (Gyro: c-dps, Mag: uT)
+        // IMU (raw packed: Gyro dps*100, Mag uT*10)
         public short GyroX { get; set; }
         public short GyroY { get; set; }
         public short GyroZ { get; set; }
         public short MagX { get; set; }
         public short MagY { get; set; }
         public short MagZ { get; set; }
+
+        public double GyroXDps { get { return GyroX / 100.0; } }
+        public double GyroYDps { get { return GyroY / 100.0; } }
+        public double GyroZDps { get { return GyroZ / 100.0; } }
+        public double MagXUt { get { return MagX / 10.0; } }
+        public double MagYUt { get { return MagY / 10.0; } }
+        public double MagZUt { get { return MagZ / 10.0; } }
+        public double MagBUt
+        {
+            get
+            {
+                double x = MagXUt, y = MagYUt, z = MagZUt;
+                return Math.Round(Math.Sqrt(x * x + y * y + z * z), 2);
+            }
+        }
 
         // Footer 2 (0x66BB or 0xBB66)
         public ushort Footer2 { get; set; }
@@ -72,7 +92,7 @@ namespace OpenBirdsOperation
 
         public bool IsAllValid
         {
-            get { return Footer1Ok && Footer2Ok && EndFooterOk; }
+            get { return IsHk2ImuOnly ? (Footer2Ok && EndFooterOk) : (Footer1Ok && Footer2Ok && EndFooterOk); }
         }
     }
 
@@ -128,7 +148,16 @@ namespace OpenBirdsOperation
                 if (pkts.Count > 0)
                 {
                     var latest = pkts[pkts.Count - 1];
-                    this.Text = $"House Keeping Data — {pkts.Count} Pkt(s) | Seq #{latest.Seq} | Bat={latest.BatV:F2}V Sol={latest.SolV:F2}V Bus={latest.BusV:F2}V Temp={latest.BatT:F1}°C";
+                    int hk1Cnt = pkts.Count(x => !x.IsHk2ImuOnly);
+                    int hk2Cnt = pkts.Count(x => x.IsHk2ImuOnly);
+                    if (latest.IsHk2ImuOnly)
+                    {
+                        this.Text = $"House Keeping Data — HK1:{hk1Cnt} HK2:{hk2Cnt} | Latest HK2 Seq #{latest.Seq} | G={latest.GyroXDps:F2},{latest.GyroYDps:F2},{latest.GyroZDps:F2} dps | M={latest.MagXUt:F1},{latest.MagYUt:F1},{latest.MagZUt:F1} uT";
+                    }
+                    else
+                    {
+                        this.Text = $"House Keeping Data — HK1:{hk1Cnt} HK2:{hk2Cnt} | Latest HK1 Seq #{latest.Seq} | Bat={latest.BatV:F2}V Sol={latest.SolV:F2}V Bus={latest.BusV:F2}V Temp={latest.BatT:F1}°C";
+                    }
                 }
             }
             catch { }
@@ -199,19 +228,27 @@ namespace OpenBirdsOperation
                 }
 
                 int validCount = _lastDecodedPackets.Count(p => p.IsAllValid);
+                int hk1Count = _lastDecodedPackets.Count(p => !p.IsHk2ImuOnly);
+                int hk2Count = _lastDecodedPackets.Count(p => p.IsHk2ImuOnly);
                 HKDecodedPacket first = _lastDecodedPackets[0];
 
-                string summary = $"Found {_lastDecodedPackets.Count} HK packet(s) ({validCount} with matching structural footers).\n\n" +
-                                 $"Sample Packet #1 (Seq #{first.Seq}):\n" +
-                                 $"  Bat Voltage: {first.BatV:F2} V | Sol Voltage: {first.SolV:F2} V | Bus: {first.BusV:F2} V\n" +
-                                 $"  Antenna Temp: {first.AntT:F1} °C | Bat Temp: {first.BatT:F1} °C | BPB: {first.BPBT:F1} °C\n" +
-                                 $"  Currents: 3V3={first.I3V3:F2} A, 5V={first.I5V:F2} A, Bat={first.BatI:F2} A\n" +
-                                 $"  IMU Gyro: [{first.GyroX}, {first.GyroY}, {first.GyroZ}] c-dps\n" +
-                                 $"  IMU Mag : [{first.MagX}, {first.MagY}, {first.MagZ}] uT\n" +
-                                 $"  Footers: F1={first.Footer1:X4} ({(first.Footer1Ok ? "OK" : "MISMATCH")}), " +
+                string sampleInfo = first.IsHk2ImuOnly
+                    ? $"Sample Packet #1 [HK2 IMU] (Seq #{first.Seq}):\n" +
+                      $"  IMU Gyro: [{first.GyroXDps:F2}, {first.GyroYDps:F2}, {first.GyroZDps:F2}] dps\n" +
+                      $"  IMU Mag : [{first.MagXUt:F1}, {first.MagYUt:F1}, {first.MagZUt:F1}] uT (|B|={first.MagBUt:F1} uT)\n"
+                    : $"Sample Packet #1 [HK1] (Seq #{first.Seq}):\n" +
+                      $"  Bat Voltage: {first.BatV:F2} V | Sol Voltage: {first.SolV:F2} V | Bus: {first.BusV:F2} V\n" +
+                      $"  Antenna Temp: {first.AntT:F1} °C | Bat Temp: {first.BatT:F1} °C | BPB: {first.BPBT:F1} °C\n" +
+                      $"  Currents: 3V3={first.I3V3:F2} A, 5V={first.I5V:F2} A, Bat={first.BatI:F2} A\n" +
+                      $"  IMU Gyro: [{first.GyroXDps:F2}, {first.GyroYDps:F2}, {first.GyroZDps:F2}] dps\n" +
+                      $"  IMU Mag : [{first.MagXUt:F1}, {first.MagYUt:F1}, {first.MagZUt:F1}] uT\n";
+
+                string summary = $"Found {_lastDecodedPackets.Count} packet(s): HK1={hk1Count}, HK2={hk2Count} ({validCount} valid).\n\n" +
+                                 sampleInfo +
+                                 $"  Footers: F1={first.Footer1:X4} ({(first.Footer1Ok ? "OK" : "N/A")}), " +
                                  $"F2={first.Footer2:X4} ({(first.Footer2Ok ? "OK" : "MISMATCH")}), " +
                                  $"End={first.EndFooter:X4} ({(first.EndFooterOk ? "OK" : "MISMATCH")})\n\n" +
-                                 "Click 'Save HK' to export full decoded telemetry table to Excel.";
+                                 "Click 'Save HK' to export HK1 & HK2 decoded telemetry tables to Excel.";
 
                 MessageBox.Show(
                     summary,
@@ -372,62 +409,80 @@ namespace OpenBirdsOperation
             pkt.RawBytes = raw;
             pkt.RawHex = BitConverter.ToString(raw).Replace("-", " ");
 
-            // ADC1 (16 x int16 little-endian, bytes 0..31)
-            short[] adc1 = new short[16];
-            for (int i = 0; i < 16; i++)
-            {
-                adc1[i] = BitConverter.ToInt16(raw, i * 2);
-            }
-            pkt.BatV = adc1[0] / 100.0;
-            pkt.SolV = adc1[1] / 100.0;
-            pkt.BusV = adc1[2] / 100.0;
-            pkt.SP5V = adc1[3] / 100.0;
-            pkt.SP4V = adc1[4] / 100.0;
-            pkt.SP3V = adc1[5] / 100.0;
-            pkt.SP1V = adc1[6] / 100.0;
-            pkt.SP2V = adc1[7] / 100.0;
-            pkt.AntT = adc1[8] / 10.0;
-            pkt.BatT = adc1[9] / 10.0;
-            pkt.BPBT = adc1[10] / 10.0;
-
             // Footer 1 at bytes 32..33 (0x55AA or 0xAA55)
             pkt.Footer1 = BitConverter.ToUInt16(raw, 32);
             pkt.Footer1Ok = (pkt.Footer1 == 0xAA55 || pkt.Footer1 == 0x55AA ||
                              (raw[32] == 0x55 && raw[33] == 0xAA) ||
                              (raw[32] == 0xAA && raw[33] == 0x55));
 
-            // ADC2 (12 x int16 little-endian, bytes 34..57)
-            short[] adc2 = new short[12];
-            for (int i = 0; i < 12; i++)
-            {
-                adc2[i] = BitConverter.ToInt16(raw, 34 + i * 2);
-            }
-            pkt.UnregI = adc2[0] / 100.0;
-            pkt.I3V3 = adc2[1] / 100.0;
-            pkt.I5V = adc2[2] / 100.0;
-            pkt.BatI = adc2[3] / 100.0;
-            pkt.SP1I = adc2[4] / 100.0;
-            pkt.SP2I = adc2[5] / 100.0;
-            pkt.SP3I = adc2[6] / 100.0;
-            pkt.SP4I = adc2[7] / 100.0;
-            pkt.SP5I = adc2[8] / 100.0;
-            pkt.BusI = adc2[9] / 100.0;
-            pkt.Flag1 = adc2[10];
-            pkt.Flag2 = adc2[11];
-
-            // IMU (6 x int16 little-endian, bytes 58..69)
-            pkt.GyroX = BitConverter.ToInt16(raw, 58);
-            pkt.GyroY = BitConverter.ToInt16(raw, 60);
-            pkt.GyroZ = BitConverter.ToInt16(raw, 62);
-            pkt.MagX = BitConverter.ToInt16(raw, 64);
-            pkt.MagY = BitConverter.ToInt16(raw, 66);
-            pkt.MagZ = BitConverter.ToInt16(raw, 68);
-
             // Footer 2 at bytes 70..71 (0x66BB or 0xBB66)
             pkt.Footer2 = BitConverter.ToUInt16(raw, 70);
             pkt.Footer2Ok = (pkt.Footer2 == 0xBB66 || pkt.Footer2 == 0x66BB ||
                              (raw[70] == 0x66 && raw[71] == 0xBB) ||
                              (raw[70] == 0xBB && raw[71] == 0x66));
+
+            if (!pkt.Footer1Ok && pkt.Footer2Ok)
+            {
+                // HK2 (/mnt/hk2/imu.bin): Gyro (dps*100) + Mag (uT*10) packed at bytes 0..11
+                pkt.IsHk2ImuOnly = true;
+                pkt.HkType = "HK2";
+                pkt.GyroX = BitConverter.ToInt16(raw, 0);
+                pkt.GyroY = BitConverter.ToInt16(raw, 2);
+                pkt.GyroZ = BitConverter.ToInt16(raw, 4);
+                pkt.MagX = BitConverter.ToInt16(raw, 6);
+                pkt.MagY = BitConverter.ToInt16(raw, 8);
+                pkt.MagZ = BitConverter.ToInt16(raw, 10);
+            }
+            else
+            {
+                pkt.IsHk2ImuOnly = false;
+                pkt.HkType = "HK1";
+
+                // ADC1 (16 x int16 little-endian, bytes 0..31)
+                short[] adc1 = new short[16];
+                for (int i = 0; i < 16; i++)
+                {
+                    adc1[i] = BitConverter.ToInt16(raw, i * 2);
+                }
+                pkt.BatV = adc1[0] / 100.0;
+                pkt.SolV = adc1[1] / 100.0;
+                pkt.BusV = adc1[2] / 100.0;
+                pkt.SP5V = adc1[3] / 100.0;
+                pkt.SP4V = adc1[4] / 100.0;
+                pkt.SP3V = adc1[5] / 100.0;
+                pkt.SP1V = adc1[6] / 100.0;
+                pkt.SP2V = adc1[7] / 100.0;
+                pkt.AntT = adc1[8] / 10.0;
+                pkt.BatT = adc1[9] / 10.0;
+                pkt.BPBT = adc1[10] / 10.0;
+
+                // ADC2 (12 x int16 little-endian, bytes 34..57)
+                short[] adc2 = new short[12];
+                for (int i = 0; i < 12; i++)
+                {
+                    adc2[i] = BitConverter.ToInt16(raw, 34 + i * 2);
+                }
+                pkt.UnregI = adc2[0] / 100.0;
+                pkt.I3V3 = adc2[1] / 100.0;
+                pkt.I5V = adc2[2] / 100.0;
+                pkt.BatI = adc2[3] / 100.0;
+                pkt.SP1I = adc2[4] / 100.0;
+                pkt.SP2I = adc2[5] / 100.0;
+                pkt.SP3I = adc2[6] / 100.0;
+                pkt.SP4I = adc2[7] / 100.0;
+                pkt.SP5I = adc2[8] / 100.0;
+                pkt.BusI = adc2[9] / 100.0;
+                pkt.Flag1 = adc2[10];
+                pkt.Flag2 = adc2[11];
+
+                // IMU (6 x int16 little-endian, bytes 58..69)
+                pkt.GyroX = BitConverter.ToInt16(raw, 58);
+                pkt.GyroY = BitConverter.ToInt16(raw, 60);
+                pkt.GyroZ = BitConverter.ToInt16(raw, 62);
+                pkt.MagX = BitConverter.ToInt16(raw, 64);
+                pkt.MagY = BitConverter.ToInt16(raw, 66);
+                pkt.MagZ = BitConverter.ToInt16(raw, 68);
+            }
 
             // Metadata at bytes 72..83
             pkt.Seq = BitConverter.ToUInt32(raw, 72);

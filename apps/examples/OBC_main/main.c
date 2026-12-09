@@ -1356,11 +1356,11 @@ static int send_telemetry_to_ringbuffer(
     pack_i16(bat_i * 100.0f);
 
   /* Beacon 2 last two fields:
-   *   flag1 = satellite lifetime days (from internal + Micron imp_flags)
+   *   flag1 = persistent power-ON / reset counter (from internal + Micron imp_flags)
    *   flag2 = antenna deployment flag (0 or 1, from internal + Micron imp_flags)
    */
-  int16_t flag1 = (g_sat_flags.lifetime_days <= 32767UL)
-                  ? (int16_t)g_sat_flags.lifetime_days
+  int16_t flag1 = (g_sat_flags.boot_count <= 32767UL)
+                  ? (int16_t)g_sat_flags.boot_count
                   : (int16_t)32767;
   int16_t flag2 = ((g_sat_flags.status_flags & SAT_STATUS_ANT_DEPLOYED) != 0UL)
                   ? (int16_t)1
@@ -1405,7 +1405,7 @@ static int send_telemetry_to_ringbuffer(
       (int16_t)bat_i_int,
       (int16_t)flag1,
       (int16_t)flag2);
-  printf("[OBC_MAIN] [TX -> M0+] Beacon 2 buffered (I_3v3=%d.%02dA, I_5v=%d.%02dA, I_bat=%s%d.%02dA, days=%d, f2=%d)\n",
+  printf("[OBC_MAIN] [TX -> M0+] Beacon 2 buffered (I_3v3=%d.%02dA, I_5v=%d.%02dA, I_bat=%s%d.%02dA, resets/boot=%d, f2=%d)\n",
          (int)abs(main3v3_i_int / 100), (int)abs(main3v3_i_int % 100),
          (int)abs(v_5v_i_int / 100), (int)abs(v_5v_i_int % 100),
          (bat_i_int < 0) ? "-" : "", (int)abs(bat_i_int / 100), (int)abs(bat_i_int % 100),
@@ -2959,8 +2959,8 @@ static void ant_wait_seconds(uint32_t total_sec, uint32_t log_every_sec,
 
 static void obc_ant_push_beacon2_flag(void)
 {
-  int16_t flag1 = (g_sat_flags.lifetime_days <= 32767UL)
-                  ? (int16_t)g_sat_flags.lifetime_days
+  int16_t flag1 = (g_sat_flags.boot_count <= 32767UL)
+                  ? (int16_t)g_sat_flags.boot_count
                   : (int16_t)32767;
   int16_t flag2 = ((g_sat_flags.status_flags & SAT_STATUS_ANT_DEPLOYED) != 0UL)
                   ? (int16_t)1
@@ -4426,6 +4426,8 @@ static bool lpuart1_read_exact(int fd, uint8_t *buf, size_t len, int timeout_ms)
   return (got == len);
 }
 
+static uint16_t fm2_crc16(const uint8_t *buf, size_t len);
+
 static bool copy_fm1_to_fm2_msn_bus(const uint8_t *cmd13)
 {
   const struct flash_part_desc_s *part = find_fm1_erase_partition(0xD1U, cmd13[4]);
@@ -4459,7 +4461,9 @@ static bool copy_fm1_to_fm2_msn_bus(const uint8_t *cmd13)
       return false;
     }
 
-  usleep(30000);
+  usleep(50000);
+  if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
+  tcflush(ufd, TCIOFLUSH);
   write(ufd, cmd13, CMD_PAYLOAD_LEN);
   uint8_t hdr[4] =
   {
@@ -4470,25 +4474,63 @@ static bool copy_fm1_to_fm2_msn_bus(const uint8_t *cmd13)
   };
   write(ufd, hdr, 4);
 
-  uint8_t buf[128];
+  /* Wait for MSN_BUS to mount/open SPI3 backup partition ('R') */
+  uint8_t rdy = 0;
+  bool ok = lpuart1_read_exact(ufd, &rdy, 1, 5000) && (rdy == 'R');
+
+  uint8_t frame[5U + 128U + 2U];
   uint32_t rem = total_len;
-  while (rem > 0U)
+  uint32_t copied = 0U;
+  uint16_t idx = 0U;
+  while (ok && rem > 0U)
     {
-      size_t want = (rem > sizeof(buf)) ? sizeof(buf) : (size_t)rem;
-      ssize_t rd = read(pfd, buf, want);
+      size_t want = (rem > 128U) ? 128U : (size_t)rem;
+      ssize_t rd = read(pfd, &frame[5], want);
       if (rd <= 0)
         {
+          ok = false;
           break;
         }
-      write(ufd, buf, (size_t)rd);
-      usleep(12000);
+      frame[0] = 0xA5U;
+      frame[1] = 0x5AU;
+      frame[2] = (uint8_t)(idx >> 8);
+      frame[3] = (uint8_t)(idx & 0xFFU);
+      frame[4] = (uint8_t)rd;
+      uint16_t crc = fm2_crc16(&frame[2], 3U + (size_t)rd);
+      frame[5U + (size_t)rd] = (uint8_t)(crc >> 8);
+      frame[6U + (size_t)rd] = (uint8_t)(crc & 0xFFU);
+
+      bool chunk_ok = false;
+      for (int tries = 0; tries < 5; tries++)
+        {
+          if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
+          tcflush(ufd, TCIFLUSH);
+          write(ufd, frame, 7U + (size_t)rd);
+
+          uint8_t rsp = 0;
+          if (lpuart1_read_exact(ufd, &rsp, 1, 3000) && rsp == 'K')
+            {
+              chunk_ok = true;
+              break;
+            }
+        }
+      if (!chunk_ok)
+        {
+          ok = false;
+          break;
+        }
       rem -= (uint32_t)rd;
+      copied += (uint32_t)rd;
+      idx++;
     }
 
-  uint8_t ack = 0;
-  bool ok = lpuart1_read_exact(ufd, &ack, 1, 3000) && (ack == 0xAAU);
-  printf("[OBC_MAIN] [FM2 COPY] %s (%lu B) -> ADCS/MSN (%s)\n",
-         part->name, (unsigned long)total_len, ok ? "OK" : "FAIL");
+  if (ok)
+    {
+      uint8_t ack = 0;
+      ok = lpuart1_read_exact(ufd, &ack, 1, 5000) && (ack == 0xAAU);
+    }
+  printf("[OBC_MAIN] [FM2 COPY] %s (%lu/%lu B) -> ADCS/MSN (%s)\n",
+         part->name, (unsigned long)copied, (unsigned long)total_len, ok ? "OK" : "FAIL");
 
   close(ufd);
   obc_msn_power(false);

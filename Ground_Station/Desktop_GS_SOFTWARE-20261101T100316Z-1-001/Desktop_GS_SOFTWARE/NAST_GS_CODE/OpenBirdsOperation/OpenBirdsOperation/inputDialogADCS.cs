@@ -75,6 +75,12 @@ namespace OpenBirdsOperation
             return unchecked((short)val);
         }
 
+        private static int ReadInt32BE(string hex, int charOffset)
+        {
+            uint val = Convert.ToUInt32(hex.Substring(charOffset, 8), 16);
+            return unchecked((int)val);
+        }
+
         private static string ExtractCleanHex(string line)
         {
             if (string.IsNullOrWhiteSpace(line)) return string.Empty;
@@ -137,7 +143,7 @@ namespace OpenBirdsOperation
 
         private void DecodeBufferedAdcsSamples()
         {
-            // Multi-capture stream: ("ADCS" 41444353 + N x 16-byte samples + "FFD9" + optional 128B zero-pad) x K
+            // Multi-capture stream: ("ADCS" 41444353 + N x 24-byte samples + 5x "FFD9" + optional 128B zero-pad) x K
             while (true)
             {
                 string buf = _liveHexStream.ToString();
@@ -160,7 +166,10 @@ namespace OpenBirdsOperation
 
                 if (buf.Length >= 4 && buf.StartsWith("FFD9", StringComparison.Ordinal))
                 {
-                    _liveHexStream.Remove(0, 4);
+                    while (_liveHexStream.Length >= 4 && _liveHexStream.ToString(0, 4) == "FFD9")
+                    {
+                        _liveHexStream.Remove(0, 4);
+                    }
                     _liveHeaderFound = false;
                     _liveCaptureCount++;
                     string ftrMsg = $"=== ADCS CAPTURE #{_liveCaptureCount} FOOTER: FF D9 | Cumulative Total: {_liveSampleCount} sample(s) ===\r\n";
@@ -172,23 +181,26 @@ namespace OpenBirdsOperation
                     continue;
                 }
 
-                if (buf.Length < 32) break;
+                if (buf.Length < 48) break;
 
-                string sHex = buf.Substring(0, 32);
-                _liveHexStream.Remove(0, 32);
+                string sHex = buf.Substring(0, 48);
+                _liveHexStream.Remove(0, 48);
                 _liveSampleCount++;
 
                 ushort seq = Convert.ToUInt16(sHex.Substring(0, 4), 16);
                 double gx = ReadInt16BE(sHex, 4) / 100.0;
                 double gy = ReadInt16BE(sHex, 8) / 100.0;
                 double gz = ReadInt16BE(sHex, 12) / 100.0;
-                double gt = ReadInt16BE(sHex, 16) / 100.0;
-                double mx = ReadInt16BE(sHex, 20) / 100.0;
-                double my = ReadInt16BE(sHex, 24) / 100.0;
-                double mz = ReadInt16BE(sHex, 28) / 100.0;
+                double mx = ReadInt16BE(sHex, 16) / 100.0;
+                double my = ReadInt16BE(sHex, 20) / 100.0;
+                double mz = ReadInt16BE(sHex, 24) / 100.0;
+                double mtq1Ut = ReadInt32BE(sHex, 28) / 100.0;
+                double mtq2Ut = ReadInt32BE(sHex, 36) / 100.0;
+                byte mtq1Pct = Convert.ToByte(sHex.Substring(44, 2), 16);
+                byte mtq2Pct = Convert.ToByte(sHex.Substring(46, 2), 16);
                 double mb = Math.Sqrt(mx * mx + my * my + mz * mz);
 
-                string lineOut = $"#{seq,2} | Gyro: X={gx,7:F2} Y={gy,7:F2} Z={gz,7:F2} dps (T={gt,5:F2} C) | Mag: X={mx,7:F2} Y={my,7:F2} Z={mz,7:F2} uT (|B|={mb,6:F2})\r\n";
+                string lineOut = $"#{seq,2} | G={gx,6:F2},{gy,6:F2},{gz,6:F2} dps | M={mx,6:F2},{my,6:F2},{mz,6:F2} uT (|B|={mb,5:F2}) | MTQ1={mtq1Pct}%({mtq1Ut:F2} uT) MTQ2={mtq2Pct}%({mtq2Ut:F2} uT)\r\n";
                 rTBox_adcs_live_decoded.AppendText(lineOut);
                 rTBox_adcs_live_decoded.SelectionStart = rTBox_adcs_live_decoded.TextLength;
                 rTBox_adcs_live_decoded.ScrollToCaret();
@@ -236,7 +248,7 @@ namespace OpenBirdsOperation
             {
                 string rawADCSRx = string.Join("", rTBox_adsc_raw_data.Lines.Select(l => ExtractCleanHex(l)));
 
-                // Multi-capture binary ADCS stream: (41444353 + N*32 hex chars + FFD9 + optional 128B zero-pad) x K
+                // Multi-capture binary ADCS stream: (41444353 + N*48 hex chars + 5x FFD9 + optional 128B zero-pad) x K
                 var samples = new System.Collections.Generic.List<string>();
                 int capturesDecoded = 0;
                 int scanPos = 0;
@@ -250,12 +262,15 @@ namespace OpenBirdsOperation
                     {
                         if (string.CompareOrdinal(rawADCSRx, pos, "FFD9", 0, 4) == 0)
                         {
-                            pos += 4;
+                            while (pos + 4 <= rawADCSRx.Length && string.CompareOrdinal(rawADCSRx, pos, "FFD9", 0, 4) == 0)
+                            {
+                                pos += 4;
+                            }
                             break;
                         }
-                        if (pos + 32 > rawADCSRx.Length) break;
-                        samples.Add(rawADCSRx.Substring(pos, 32));
-                        pos += 32;
+                        if (pos + 48 > rawADCSRx.Length) break;
+                        samples.Add(rawADCSRx.Substring(pos, 48));
+                        pos += 48;
                         gotSample = true;
                     }
                     if (gotSample) capturesDecoded++;
@@ -279,10 +294,13 @@ namespace OpenBirdsOperation
                             double gx = ReadInt16BE(sh, 4) / 100.0;
                             double gy = ReadInt16BE(sh, 8) / 100.0;
                             double gz = ReadInt16BE(sh, 12) / 100.0;
-                            double gt = ReadInt16BE(sh, 16) / 100.0;
-                            double mx = ReadInt16BE(sh, 20) / 100.0;
-                            double my = ReadInt16BE(sh, 24) / 100.0;
-                            double mz = ReadInt16BE(sh, 28) / 100.0;
+                            double mx = ReadInt16BE(sh, 16) / 100.0;
+                            double my = ReadInt16BE(sh, 20) / 100.0;
+                            double mz = ReadInt16BE(sh, 24) / 100.0;
+                            double mtq1Ut = ReadInt32BE(sh, 28) / 100.0;
+                            double mtq2Ut = ReadInt32BE(sh, 36) / 100.0;
+                            byte mtq1Pct = Convert.ToByte(sh.Substring(44, 2), 16);
+                            byte mtq2Pct = Convert.ToByte(sh.Substring(46, 2), 16);
                             sampleRecords.Add(new AdcsSampleRecord
                             {
                                 SampleIndex = si + 1,
@@ -293,11 +311,14 @@ namespace OpenBirdsOperation
                                 GyroX = gx,
                                 GyroY = gy,
                                 GyroZ = gz,
-                                GyroTemp = gt,
                                 MagX = mx,
                                 MagY = my,
                                 MagZ = mz,
                                 MagB = Math.Round(Math.Sqrt(mx * mx + my * my + mz * mz), 4),
+                                Mtq1Ut = mtq1Ut,
+                                Mtq1Duty = mtq1Pct,
+                                Mtq2Ut = mtq2Ut,
+                                Mtq2Duty = mtq2Pct,
                                 RawHex = InsertSpacesAfterEveryTwoBytes(sh)
                             });
                         }

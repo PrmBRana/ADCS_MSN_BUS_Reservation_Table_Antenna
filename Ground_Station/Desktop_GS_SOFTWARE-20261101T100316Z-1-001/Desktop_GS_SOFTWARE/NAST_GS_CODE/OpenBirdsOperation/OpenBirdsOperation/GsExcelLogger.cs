@@ -28,6 +28,7 @@ namespace OpenBirdsOperation
         public bool CrcOk { get; set; }
         public int? RssiDbm { get; set; }
         public int? SnrDb { get; set; }
+        public string FlashSource { get; set; } = "FM-1";
         public string Category { get; set; }
         public string StreamName { get; set; }
         public int? PktNum { get; set; }
@@ -71,6 +72,9 @@ namespace OpenBirdsOperation
         public DateTime TimestampUtc { get; set; }
         public double ElapsedSec { get; set; }
         public int? RssiDbm { get; set; }
+        public string FlashSource { get; set; } = "FM-1";
+        public string CallSign { get; set; }
+        public string FullAx25Hex { get; set; }
         public HKDecodedPacket Packet { get; set; }
         public uint? ExpectedSeq { get; set; }
         public int LostBefore { get; set; }
@@ -83,6 +87,9 @@ namespace OpenBirdsOperation
         public DateTime TimestampUtc { get; set; }
         public double ElapsedSec { get; set; }
         public int? RssiDbm { get; set; }
+        public string FlashSource { get; set; } = "FM-1";
+        public string CallSign { get; set; }
+        public string FullAx25Hex { get; set; }
         public int PktNum { get; set; }
         public int TotalPkts { get; set; }
         public uint Offset { get; set; }
@@ -103,6 +110,9 @@ namespace OpenBirdsOperation
         public DateTime TimestampUtc { get; set; }
         public double ElapsedSec { get; set; }
         public int? RssiDbm { get; set; }
+        public string FlashSource { get; set; } = "FM-1";
+        public string CallSign { get; set; }
+        public string FullAx25Hex { get; set; }
         public string Mission { get; set; }
         public int PktNum { get; set; }
         public int TotalPkts { get; set; }
@@ -120,16 +130,20 @@ namespace OpenBirdsOperation
         public int SampleIndex { get; set; }
         public DateTime TimestampUtc { get; set; }
         public double ElapsedSec { get; set; }
+        public string FlashSource { get; set; } = "FM-1";
         public ushort Seq { get; set; }
         public int SeqGapLost { get; set; }
         public double GyroX { get; set; }
         public double GyroY { get; set; }
         public double GyroZ { get; set; }
-        public double GyroTemp { get; set; }
         public double MagX { get; set; }
         public double MagY { get; set; }
         public double MagZ { get; set; }
         public double MagB { get; set; }
+        public double Mtq1Ut { get; set; }
+        public int Mtq1Duty { get; set; }
+        public double Mtq2Ut { get; set; }
+        public int Mtq2Duty { get; set; }
         public string RawHex { get; set; }
     }
 
@@ -138,6 +152,7 @@ namespace OpenBirdsOperation
         public int FrameNum { get; set; }
         public DateTime TimestampUtc { get; set; }
         public double ElapsedSec { get; set; }
+        public string FlashSource { get; set; } = "FM-1";
         public double S1X { get; set; }
         public double S1Y { get; set; }
         public double S1Z { get; set; }
@@ -233,13 +248,13 @@ namespace OpenBirdsOperation
         private readonly List<FlashChunkRecord> _otherFlashPackets = new List<FlashChunkRecord>();
         private readonly List<LinkEventRecord> _linkEvents = new List<LinkEventRecord>();
 
-        // Incremental binary stream decoders for ADCS & EPDM (independent of whether dialog is open)
-        private readonly StringBuilder _adcsHexStream = new StringBuilder();
-        private bool _adcsHdrFound = false;
-        private ushort? _lastAdcsSeq = null;
+        // Incremental binary stream decoders for ADCS & EPDM (separate FM-1 vs FM-2 buffers)
+        private readonly Dictionary<string, StringBuilder> _adcsHexStreams = new Dictionary<string, StringBuilder>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, bool> _adcsHdrFlags = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ushort?> _lastAdcsSeqs = new Dictionary<string, ushort?>(StringComparer.OrdinalIgnoreCase);
 
-        private readonly StringBuilder _epdmHexStream = new StringBuilder();
-        private bool _epdmHdrFound = false;
+        private readonly Dictionary<string, StringBuilder> _epdmHexStreams = new Dictionary<string, StringBuilder>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, bool> _epdmHdrFlags = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
         // Per-stream packet tracking
         private readonly Dictionary<string, int> _lastStreamPkt = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -259,8 +274,9 @@ namespace OpenBirdsOperation
         // Dedup window when PlutoSdrLink fires both structured OnAx25FrameDecoded and text log
         private bool _plutoDirectMode = false;
 
-        // Active camera flash partition base (0x04800000 = CAM_RGB default, 0x05800000 = CAM_NIR)
+        // Active flash partition & source ("FM-1" vs "FM-2")
         private ulong _activeCameraPartitionBase = 0x04800000UL;
+        private string _activeFlashSource = "FM-1";
 
         public void SetPlutoDirectMode(bool enabled)
         {
@@ -270,10 +286,11 @@ namespace OpenBirdsOperation
             }
         }
 
-        public void NotifyDownloadCommand(uint startAddr, ushort pktCount)
+        public void NotifyDownloadCommand(uint startAddr, ushort pktCount, bool isFm2 = false)
         {
             lock (_sync)
             {
+                _activeFlashSource = isFm2 ? "FM-2" : "FM-1";
                 if (startAddr >= 0x04800000u && startAddr < 0x05800000u)
                 {
                     _activeCameraPartitionBase = 0x04800000UL;
@@ -333,11 +350,11 @@ namespace OpenBirdsOperation
                 _epdmSamples.Clear();
                 _otherFlashPackets.Clear();
                 _linkEvents.Clear();
-                _adcsHexStream.Clear();
-                _adcsHdrFound = false;
-                _lastAdcsSeq = null;
-                _epdmHexStream.Clear();
-                _epdmHdrFound = false;
+                _adcsHexStreams.Clear();
+                _adcsHdrFlags.Clear();
+                _lastAdcsSeqs.Clear();
+                _epdmHexStreams.Clear();
+                _epdmHdrFlags.Clear();
                 _lastStreamPkt.Clear();
                 _lastHkSeq = null;
                 _lastCwUtc = null;
@@ -347,6 +364,7 @@ namespace OpenBirdsOperation
                 _lastCwRssi = null;
                 _lastCwText = "";
                 _lastCwTextUtc = DateTime.MinValue;
+                _activeFlashSource = "FM-1";
             }
         }
 
@@ -439,8 +457,13 @@ namespace OpenBirdsOperation
                 rec.PayloadHex = BytesToSpacedHex(pl, 0, plen);
             }
 
+            string callSign = string.IsNullOrWhiteSpace(rec.SrcCall)
+                ? "9NS2S2"
+                : $"{rec.SrcCall}-{rec.SrcSsid} -> {(string.IsNullOrWhiteSpace(rec.DestCall) ? "GROUND" : rec.DestCall)}-{rec.DestSsid}";
+
             if (plen >= 3 && pl[0] == 0xAC)
             {
+                rec.FlashSource = "LIVE";
                 string status = pl[1] == 0x01 ? "ACK COMPLETED (0xAC 0x01)" : "ACK ACCEPTED (0xAC 0x00)";
                 rec.Category = "ACK";
                 rec.StreamName = "ACK";
@@ -451,6 +474,7 @@ namespace OpenBirdsOperation
 
             if (plen >= 3 && pl[0] == 0xEE)
             {
+                rec.FlashSource = "LIVE";
                 if (pl[1] != 0x00 && pl[1] != 0x01)
                 {
                     rec.Category = "NACK";
@@ -470,6 +494,7 @@ namespace OpenBirdsOperation
 
             if (plen >= 3 && pl[0] == 0xFF)
             {
+                rec.FlashSource = "LIVE";
                 rec.Category = "NACK";
                 rec.StreamName = "NACK";
                 rec.PayloadText = $"NACK (0xFF) err=0x{pl[1]:X2}";
@@ -477,18 +502,26 @@ namespace OpenBirdsOperation
                 return;
             }
 
-            // 128-byte Housekeeping packet
-            if (plen == 128 && ((pl[32] == 0x55 && pl[33] == 0xAA) || (pl[32] == 0xAA && pl[33] == 0x55)))
+            // 128-byte Housekeeping packet (HK1: F1 55AA, HK2: F2 66BB)
+            bool hasF1 = plen == 128 && ((pl[32] == 0x55 && pl[33] == 0xAA) || (pl[32] == 0xAA && pl[33] == 0x55));
+            bool hasF2 = plen == 128 && ((pl[70] == 0x66 && pl[71] == 0xBB) || (pl[70] == 0xBB && pl[71] == 0x66));
+            if (plen == 128 && (hasF1 || hasF2))
             {
                 var hkPkt = inputDialogHK.DecodeSingleHKPayload(pl);
                 if (hkPkt != null)
                 {
-                    rec.Category = "HK";
-                    rec.StreamName = "HK";
+                    rec.FlashSource = "LIVE";
+                    hkPkt.FlashSource = "LIVE";
+                    hkPkt.CallSign = callSign;
+                    hkPkt.FullAx25Hex = rec.FullAx25Hex;
+                    rec.Category = hkPkt.HkType;
+                    rec.StreamName = hkPkt.HkType;
                     rec.PktNum = unchecked((int)hkPkt.Seq);
-                    int lost = RecordHkPacketLocked(hkPkt, rec.TimestampUtc, rec.RssiDbm);
+                    int lost = RecordHkPacketLocked(hkPkt, rec.TimestampUtc, rec.RssiDbm, "LIVE", callSign, rec.FullAx25Hex);
                     rec.SeqGapLost = lost;
-                    rec.PayloadText = $"HK Seq=#{hkPkt.Seq} Bat={hkPkt.BatV:F2}V Sol={hkPkt.SolV:F2}V Bus={hkPkt.BusV:F2}V BatT={hkPkt.BatT:F1}C";
+                    rec.PayloadText = hkPkt.IsHk2ImuOnly
+                        ? $"HK2 Seq=#{hkPkt.Seq} G={hkPkt.GyroXDps:F2},{hkPkt.GyroYDps:F2},{hkPkt.GyroZDps:F2} dps M={hkPkt.MagXUt:F1},{hkPkt.MagYUt:F1},{hkPkt.MagZUt:F1} uT"
+                        : $"HK1 Seq=#{hkPkt.Seq} Bat={hkPkt.BatV:F2}V Sol={hkPkt.SolV:F2}V Bus={hkPkt.BusV:F2}V BatT={hkPkt.BatT:F1}C";
                     return;
                 }
             }
@@ -508,6 +541,9 @@ namespace OpenBirdsOperation
                 byte[] chunkData = new byte[dataLen];
                 if (dataLen > 0) Buffer.BlockCopy(pl, hdrLen, chunkData, 0, dataLen);
 
+                string flashSrc = string.IsNullOrEmpty(_activeFlashSource) ? "FM-1" : _activeFlashSource;
+                rec.FlashSource = flashSrc;
+
                 int pktNum1 = pktIdx + 1;
                 rec.PktNum = pktNum1;
                 rec.TotalPkts = total;
@@ -519,23 +555,24 @@ namespace OpenBirdsOperation
                     rec.StreamName = "CAMERA";
                     ulong camFlashAddr = ResolveCameraFlashAddress(offset, _activeCameraPartitionBase);
                     rec.FlashAddr = camFlashAddr;
-                    int lost = RecordCameraChunkLocked(pktNum1, total, offset, camFlashAddr, dataLen, status, chunkData, rec.TimestampUtc, rec.RssiDbm);
+                    int lost = RecordCameraChunkLocked(pktNum1, total, offset, camFlashAddr, dataLen, status, chunkData, rec.TimestampUtc, rec.RssiDbm, flashSrc, callSign, rec.FullAx25Hex);
                     rec.SeqGapLost = lost;
-                    rec.PayloadText = $"CAMERA Pkt {pktNum1}/{total} off=0x{offset:X4} addr=0x{camFlashAddr:X8} len={dataLen} status={status}";
+                    rec.PayloadText = $"[{flashSrc}] CAMERA Pkt {pktNum1}/{total} off=0x{offset:X4} addr=0x{camFlashAddr:X8} len={dataLen} status={status}";
                 }
                 else
                 {
                     string mission = DetermineFlashMission(offset, chunkData);
                     rec.Category = mission;
                     rec.StreamName = mission;
-                    int lost = RecordFlashChunkLocked(mission, pktNum1, total, offset, dataLen, status, chunkData, rec.TimestampUtc, rec.RssiDbm);
+                    int lost = RecordFlashChunkLocked(mission, pktNum1, total, offset, dataLen, status, chunkData, rec.TimestampUtc, rec.RssiDbm, flashSrc, callSign, rec.FullAx25Hex);
                     rec.SeqGapLost = lost;
-                    rec.PayloadText = $"{mission} Pkt {pktNum1}/{total} addr=0x{offset:X8} len={dataLen} status={status}";
+                    rec.PayloadText = $"[{flashSrc}] {mission} Pkt {pktNum1}/{total} addr=0x{offset:X8} len={dataLen} status={status}";
                 }
                 return;
             }
 
             // ASCII / PONG / Beacon / Raw
+            rec.FlashSource = "LIVE";
             string ascii = BytesToPrintableAscii(pl, 0, plen);
             rec.PayloadText = ascii;
             if (ascii.IndexOf("ALIVE", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -1022,7 +1059,7 @@ namespace OpenBirdsOperation
             return rec;
         }
 
-        private int RecordHkPacketLocked(HKDecodedPacket pkt, DateTime now, int? rssi)
+        private int RecordHkPacketLocked(HKDecodedPacket pkt, DateTime now, int? rssi, string flashSource, string callSign, string fullAx25Hex)
         {
             uint? expected = null;
             int lostBefore = 0;
@@ -1053,6 +1090,9 @@ namespace OpenBirdsOperation
                 TimestampUtc = now,
                 ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
                 RssiDbm = rssi,
+                FlashSource = string.IsNullOrEmpty(flashSource) ? "FM-1" : flashSource,
+                CallSign = callSign ?? "",
+                FullAx25Hex = fullAx25Hex ?? "",
                 Packet = pkt,
                 ExpectedSeq = expected,
                 LostBefore = lostBefore,
@@ -1061,9 +1101,9 @@ namespace OpenBirdsOperation
             return lostBefore;
         }
 
-        private int RecordCameraChunkLocked(int pktNum, int total, uint offset, ulong flashAddr, int dataLen, byte status, byte[] data, DateTime now, int? rssi)
+        private int RecordCameraChunkLocked(int pktNum, int total, uint offset, ulong flashAddr, int dataLen, byte status, byte[] data, DateTime now, int? rssi, string flashSource, string callSign, string fullAx25Hex)
         {
-            int lostBefore = ComputeStreamGapLocked("CAMERA", pktNum, out string lossStatus);
+            int lostBefore = ComputeStreamGapLocked("CAMERA_" + flashSource, pktNum, out string lossStatus);
             bool hasSoi = false, hasEoi = false;
             for (int i = 0; i < data.Length - 1; i++)
             {
@@ -1077,6 +1117,9 @@ namespace OpenBirdsOperation
                 TimestampUtc = now,
                 ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
                 RssiDbm = rssi,
+                FlashSource = string.IsNullOrEmpty(flashSource) ? "FM-1" : flashSource,
+                CallSign = callSign ?? "",
+                FullAx25Hex = fullAx25Hex ?? "",
                 PktNum = pktNum,
                 TotalPkts = total,
                 Offset = offset,
@@ -1093,9 +1136,10 @@ namespace OpenBirdsOperation
             return lostBefore;
         }
 
-        private int RecordFlashChunkLocked(string mission, int pktNum, int total, ulong flashAddr, int dataLen, byte status, byte[] data, DateTime now, int? rssi)
+        private int RecordFlashChunkLocked(string mission, int pktNum, int total, ulong flashAddr, int dataLen, byte status, byte[] data, DateTime now, int? rssi, string flashSource, string callSign, string fullAx25Hex)
         {
-            int lostBefore = ComputeStreamGapLocked(mission, pktNum, out string lossStatus);
+            string fSrc = string.IsNullOrEmpty(flashSource) ? "FM-1" : flashSource;
+            int lostBefore = ComputeStreamGapLocked(mission + "_" + fSrc, pktNum, out string lossStatus);
             string hexCompact = BitConverter.ToString(data).Replace("-", "");
 
             var rec = new FlashChunkRecord
@@ -1104,6 +1148,9 @@ namespace OpenBirdsOperation
                 TimestampUtc = now,
                 ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
                 RssiDbm = rssi,
+                FlashSource = fSrc,
+                CallSign = callSign ?? "",
+                FullAx25Hex = fullAx25Hex ?? "",
                 Mission = mission,
                 PktNum = pktNum,
                 TotalPkts = total,
@@ -1119,24 +1166,34 @@ namespace OpenBirdsOperation
             if (mission == "ADCS")
             {
                 _adcsPackets.Add(rec);
+                if (!_adcsHexStreams.TryGetValue(fSrc, out StringBuilder sb))
+                {
+                    sb = new StringBuilder();
+                    _adcsHexStreams[fSrc] = sb;
+                }
                 if (pktNum == 1)
                 {
-                    _adcsHexStream.Clear();
-                    _adcsHdrFound = false;
+                    sb.Clear();
+                    _adcsHdrFlags[fSrc] = false;
                 }
-                _adcsHexStream.Append(hexCompact);
-                DecodeAdcsStreamLocked(now);
+                sb.Append(hexCompact);
+                DecodeAdcsStreamLocked(fSrc, now);
             }
             else if (mission == "EPDM")
             {
                 _epdmPackets.Add(rec);
+                if (!_epdmHexStreams.TryGetValue(fSrc, out StringBuilder sb))
+                {
+                    sb = new StringBuilder();
+                    _epdmHexStreams[fSrc] = sb;
+                }
                 if (pktNum == 1)
                 {
-                    _epdmHexStream.Clear();
-                    _epdmHdrFound = false;
+                    sb.Clear();
+                    _epdmHdrFlags[fSrc] = false;
                 }
-                _epdmHexStream.Append(hexCompact);
-                DecodeEpdmStreamLocked(now);
+                sb.Append(hexCompact);
+                DecodeEpdmStreamLocked(fSrc, now);
             }
             else if (mission == "HK_1" || mission == "HK_2")
             {
@@ -1144,7 +1201,18 @@ namespace OpenBirdsOperation
                 if (data.Length >= 128)
                 {
                     var hk = inputDialogHK.DecodeSingleHKPayload(data);
-                    if (hk != null) RecordHkPacketLocked(hk, now, rssi);
+                    if (hk != null)
+                    {
+                        hk.FlashSource = fSrc;
+                        hk.CallSign = callSign ?? "";
+                        hk.FullAx25Hex = fullAx25Hex ?? "";
+                        if (mission == "HK_2")
+                        {
+                            hk.HkType = "HK2";
+                            hk.IsHk2ImuOnly = true;
+                        }
+                        RecordHkPacketLocked(hk, now, rssi, fSrc, callSign, fullAx25Hex);
+                    }
                 }
             }
             else
@@ -1155,97 +1223,120 @@ namespace OpenBirdsOperation
             return lostBefore;
         }
 
-        private void DecodeAdcsStreamLocked(DateTime now)
+        private void DecodeAdcsStreamLocked(string flashSource, DateTime now)
         {
+            if (!_adcsHexStreams.TryGetValue(flashSource, out StringBuilder sb)) return;
+            _adcsHdrFlags.TryGetValue(flashSource, out bool hdrFound);
+            _lastAdcsSeqs.TryGetValue(flashSource, out ushort? lastSeq);
+
             while (true)
             {
-                string buf = _adcsHexStream.ToString();
-                if (!_adcsHdrFound)
+                string buf = sb.ToString();
+                if (!hdrFound)
                 {
                     int hdrIdx = buf.IndexOf("41444353", StringComparison.Ordinal);
                     if (hdrIdx < 0)
                     {
-                        if (_adcsHexStream.Length > 6) _adcsHexStream.Remove(0, _adcsHexStream.Length - 6);
+                        if (sb.Length > 6) sb.Remove(0, sb.Length - 6);
                         break;
                     }
-                    _adcsHexStream.Remove(0, hdrIdx + 8);
-                    _adcsHdrFound = true;
+                    sb.Remove(0, hdrIdx + 8);
+                    hdrFound = true;
                     continue;
                 }
                 if (buf.Length >= 4 && buf.StartsWith("FFD9", StringComparison.Ordinal))
                 {
-                    _adcsHexStream.Remove(0, 4);
-                    _adcsHdrFound = false;
+                    while (sb.Length >= 4 && sb.ToString(0, 4) == "FFD9")
+                    {
+                        sb.Remove(0, 4);
+                    }
+                    hdrFound = false;
                     continue;
                 }
-                if (buf.Length < 32) break;
+                if (buf.Length < 48) break;
 
-                string sh = buf.Substring(0, 32);
-                _adcsHexStream.Remove(0, 32);
+                string sh = buf.Substring(0, 48);
+                sb.Remove(0, 48);
 
                 ushort seq = Convert.ToUInt16(sh.Substring(0, 4), 16);
                 int gap = 0;
-                if (_lastAdcsSeq.HasValue && seq > _lastAdcsSeq.Value + 1 && (seq - _lastAdcsSeq.Value) < 10000)
+                if (lastSeq.HasValue && seq > lastSeq.Value + 1 && (seq - lastSeq.Value) < 10000)
                 {
-                    gap = seq - _lastAdcsSeq.Value - 1;
+                    gap = seq - lastSeq.Value - 1;
                 }
-                _lastAdcsSeq = seq;
+                lastSeq = seq;
 
                 double gx = ReadInt16BE(sh, 4) / 100.0;
                 double gy = ReadInt16BE(sh, 8) / 100.0;
                 double gz = ReadInt16BE(sh, 12) / 100.0;
-                double gt = ReadInt16BE(sh, 16) / 100.0;
-                double mx = ReadInt16BE(sh, 20) / 100.0;
-                double my = ReadInt16BE(sh, 24) / 100.0;
-                double mz = ReadInt16BE(sh, 28) / 100.0;
+                double mx = ReadInt16BE(sh, 16) / 100.0;
+                double my = ReadInt16BE(sh, 20) / 100.0;
+                double mz = ReadInt16BE(sh, 24) / 100.0;
+                double mtq1Ut = ReadInt32BE(sh, 28) / 100.0;
+                double mtq2Ut = ReadInt32BE(sh, 36) / 100.0;
+                byte mtq1Pct = Convert.ToByte(sh.Substring(44, 2), 16);
+                byte mtq2Pct = Convert.ToByte(sh.Substring(46, 2), 16);
 
                 _adcsSamples.Add(new AdcsSampleRecord
                 {
                     SampleIndex = _adcsSamples.Count + 1,
                     TimestampUtc = now,
                     ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
+                    FlashSource = flashSource,
                     Seq = seq,
                     SeqGapLost = gap,
                     GyroX = gx,
                     GyroY = gy,
                     GyroZ = gz,
-                    GyroTemp = gt,
                     MagX = mx,
                     MagY = my,
                     MagZ = mz,
                     MagB = Math.Round(Math.Sqrt(mx * mx + my * my + mz * mz), 4),
+                    Mtq1Ut = mtq1Ut,
+                    Mtq1Duty = mtq1Pct,
+                    Mtq2Ut = mtq2Ut,
+                    Mtq2Duty = mtq2Pct,
                     RawHex = FormatSpacedHex(sh)
                 });
             }
+
+            _adcsHdrFlags[flashSource] = hdrFound;
+            _lastAdcsSeqs[flashSource] = lastSeq;
         }
 
-        private void DecodeEpdmStreamLocked(DateTime now)
+        private void DecodeEpdmStreamLocked(string flashSource, DateTime now)
         {
+            if (!_epdmHexStreams.TryGetValue(flashSource, out StringBuilder sb)) return;
+            _epdmHdrFlags.TryGetValue(flashSource, out bool hdrFound);
+
             while (true)
             {
-                string buf = _epdmHexStream.ToString();
-                if (!_epdmHdrFound)
+                string buf = sb.ToString();
+                if (!hdrFound)
                 {
                     int hdrIdx = buf.IndexOf("4550444D", StringComparison.Ordinal);
                     if (hdrIdx < 0)
                     {
-                        if (_epdmHexStream.Length > 6) _epdmHexStream.Remove(0, _epdmHexStream.Length - 6);
+                        if (sb.Length > 6) sb.Remove(0, sb.Length - 6);
                         break;
                     }
-                    _epdmHexStream.Remove(0, hdrIdx + 8);
-                    _epdmHdrFound = true;
+                    sb.Remove(0, hdrIdx + 8);
+                    hdrFound = true;
                     continue;
                 }
                 if (buf.Length >= 4 && buf.StartsWith("FFD9", StringComparison.Ordinal))
                 {
-                    _epdmHexStream.Remove(0, 4);
-                    _epdmHdrFound = false;
+                    while (sb.Length >= 4 && sb.ToString(0, 4) == "FFD9")
+                    {
+                        sb.Remove(0, 4);
+                    }
+                    hdrFound = false;
                     continue;
                 }
                 if (buf.Length < 96) break;
 
                 string payload = buf.Substring(0, 96);
-                _epdmHexStream.Remove(0, 96);
+                sb.Remove(0, 96);
 
                 double s1x = ReadInt32BE(payload, 0) / 100.0, s1y = ReadInt32BE(payload, 8) / 100.0, s1z = ReadInt32BE(payload, 16) / 100.0;
                 double s2x = ReadInt32BE(payload, 24) / 100.0, s2y = ReadInt32BE(payload, 32) / 100.0, s2z = ReadInt32BE(payload, 40) / 100.0;
@@ -1257,6 +1348,7 @@ namespace OpenBirdsOperation
                     FrameNum = _epdmSamples.Count + 1,
                     TimestampUtc = now,
                     ElapsedSec = Math.Round((now - SessionStartUtc).TotalSeconds, 3),
+                    FlashSource = flashSource,
                     S1X = s1x, S1Y = s1y, S1Z = s1z, S1B = Math.Round(Math.Sqrt(s1x * s1x + s1y * s1y + s1z * s1z), 4),
                     S2X = s2x, S2Y = s2y, S2Z = s2z, S2B = Math.Round(Math.Sqrt(s2x * s2x + s2y * s2y + s2z * s2z), 4),
                     S3X = s3x, S3Y = s3y, S3Z = s3z, S3B = Math.Round(Math.Sqrt(s3x * s3x + s3y * s3y + s3z * s3z), 4),
@@ -1264,6 +1356,8 @@ namespace OpenBirdsOperation
                     RawHex = FormatSpacedHex(payload)
                 });
             }
+
+            _epdmHdrFlags[flashSource] = hdrFound;
         }
 
         private int ComputeStreamGapLocked(string streamKey, int pktNum, out string status)
@@ -1692,7 +1786,7 @@ namespace OpenBirdsOperation
             WriteSessionSummaryExcel(pSummary, sessionStart, rawAx25Snap, cwSnap, hkLoss, camLoss, adcsLoss, adcsSampleLoss, epdmLoss, epdmSampleSnap.Count, otherFlashLoss, linkSnap);
             result.CreatedFiles.Add(pSummary);
 
-            string pAx25 = Path.Combine(targetFolder, "02_Raw_AX25_G3RUH_Decoded.xlsx");
+            string pAx25 = Path.Combine(targetFolder, "02_Raw_AX25_All_Packets.xlsx");
             WriteRawAx25Excel(pAx25, rawAx25Snap, hkLoss, camLoss, adcsLoss, epdmLoss);
             result.CreatedFiles.Add(pAx25);
 
@@ -1700,37 +1794,29 @@ namespace OpenBirdsOperation
             WriteCwBeaconExcel(pCw, cwSnap, cwRawSnap);
             result.CreatedFiles.Add(pCw);
 
-            string pHk = Path.Combine(targetFolder, "04_HK_Telemetry_Data.xlsx");
-            WriteHkExcel(pHk, hkSnap, hkLoss);
-            result.CreatedFiles.Add(pHk);
+            ExportFlashSubset(
+                Path.Combine(targetFolder, "FM1_OBC"), "FM1",
+                rawAx25Snap.Where(r => !string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                hkSnap.Where(r => !string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                camSnap.Where(r => !string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                adcsSampleSnap.Where(r => !string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                adcsPktSnap.Where(r => !string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                epdmSampleSnap.Where(r => !string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                epdmPktSnap.Where(r => !string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                otherFlashSnap.Where(r => !string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                result.CreatedFiles);
 
-            string pCam = Path.Combine(targetFolder, "05_Camera_Data.xlsx");
-            byte[] camImgBytes = ReassembleCameraBytes(camSnap);
-            WriteCameraExcel(pCam, camSnap, camLoss, camImgBytes);
-            result.CreatedFiles.Add(pCam);
-
-            if (camImgBytes != null && camImgBytes.Length >= 4)
-            {
-                string ext = (camImgBytes[0] == 0xFF && camImgBytes[1] == 0xD8) ? ".jpg" : ".bin";
-                string pImg = Path.Combine(targetFolder, "05_Camera_Image" + ext);
-                File.WriteAllBytes(pImg, camImgBytes);
-                result.CreatedFiles.Add(pImg);
-            }
-
-            string pAdcs = Path.Combine(targetFolder, "06_ADCS_Data.xlsx");
-            WriteAdcsExcel(pAdcs, adcsSampleSnap, adcsPktSnap, adcsLoss, adcsSampleLoss);
-            result.CreatedFiles.Add(pAdcs);
-
-            string pEpdm = Path.Combine(targetFolder, "07_EPDM_Data.xlsx");
-            WriteEpdmExcel(pEpdm, epdmSampleSnap, epdmPktSnap, epdmLoss);
-            result.CreatedFiles.Add(pEpdm);
-
-            if (otherFlashSnap.Count > 0)
-            {
-                string pOther = Path.Combine(targetFolder, "08_Other_Flash_Data.xlsx");
-                WriteOtherFlashExcel(pOther, otherFlashSnap, otherFlashLoss);
-                result.CreatedFiles.Add(pOther);
-            }
+            ExportFlashSubset(
+                Path.Combine(targetFolder, "FM2_MissionBus"), "FM2",
+                rawAx25Snap.Where(r => string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                hkSnap.Where(r => string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                camSnap.Where(r => string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                adcsSampleSnap.Where(r => string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                adcsPktSnap.Where(r => string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                epdmSampleSnap.Where(r => string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                epdmPktSnap.Where(r => string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                otherFlashSnap.Where(r => string.Equals(r.FlashSource, "FM-2", StringComparison.OrdinalIgnoreCase)).ToList(),
+                result.CreatedFiles);
 
             if (!string.IsNullOrWhiteSpace(rawConsoleText))
             {
@@ -1740,6 +1826,67 @@ namespace OpenBirdsOperation
             }
 
             return result;
+        }
+
+        private static void ExportFlashSubset(
+            string subFolder, string prefix,
+            List<RawAx25FrameRecord> ax25,
+            List<HkTelemetryRecord> hk,
+            List<CameraChunkRecord> cam,
+            List<AdcsSampleRecord> adcsSamples,
+            List<FlashChunkRecord> adcsPkts,
+            List<EpdmSampleRecord> epdmSamples,
+            List<FlashChunkRecord> epdmPkts,
+            List<FlashChunkRecord> otherPkts,
+            List<string> createdFiles)
+        {
+            if (!Directory.Exists(subFolder))
+            {
+                Directory.CreateDirectory(subFolder);
+            }
+
+            var hkLoss = ComputeHkLossStats(hk);
+            var camLoss = ComputeIndexedLossWithAddresses("CAMERA_" + prefix, cam.Select(c => Tuple.Create(c.PktNum, c.TotalPkts, c.FlashAddr)));
+            var adcsLoss = ComputeIndexedLossWithAddresses("ADCS_" + prefix, adcsPkts.Select(p => Tuple.Create(p.PktNum, p.TotalPkts, p.FlashAddr)));
+            var adcsSampleLoss = ComputeAdcsSampleLossStats(adcsSamples);
+            var epdmLoss = ComputeIndexedLossWithAddresses("EPDM_" + prefix, epdmPkts.Select(p => Tuple.Create(p.PktNum, p.TotalPkts, p.FlashAddr)));
+            var otherLoss = ComputeIndexedLossWithAddresses("Other_" + prefix, otherPkts.Select(p => Tuple.Create(p.PktNum, p.TotalPkts, p.FlashAddr)));
+
+            string pAx = Path.Combine(subFolder, $"{prefix}_Raw_AX25_Packets.xlsx");
+            WriteRawAx25Excel(pAx, ax25, hkLoss, camLoss, adcsLoss, epdmLoss);
+            createdFiles.Add(pAx);
+
+            string pHk = Path.Combine(subFolder, $"{prefix}_HK1_HK2_Telemetry.xlsx");
+            WriteHkExcel(pHk, hk, hkLoss);
+            createdFiles.Add(pHk);
+
+            string pCam = Path.Combine(subFolder, $"{prefix}_Camera_Data.xlsx");
+            byte[] camImg = ReassembleCameraBytes(cam);
+            WriteCameraExcel(pCam, cam, camLoss, camImg);
+            createdFiles.Add(pCam);
+
+            if (camImg != null && camImg.Length >= 4)
+            {
+                string ext = (camImg[0] == 0xFF && camImg[1] == 0xD8) ? ".jpg" : ".bin";
+                string pImg = Path.Combine(subFolder, $"{prefix}_Camera_Image" + ext);
+                File.WriteAllBytes(pImg, camImg);
+                createdFiles.Add(pImg);
+            }
+
+            string pAdcs = Path.Combine(subFolder, $"{prefix}_ADCS_Data.xlsx");
+            WriteAdcsExcel(pAdcs, adcsSamples, adcsPkts, adcsLoss, adcsSampleLoss);
+            createdFiles.Add(pAdcs);
+
+            string pEpdm = Path.Combine(subFolder, $"{prefix}_EPDM_Data.xlsx");
+            WriteEpdmExcel(pEpdm, epdmSamples, epdmPkts, epdmLoss);
+            createdFiles.Add(pEpdm);
+
+            if (otherPkts.Count > 0)
+            {
+                string pOther = Path.Combine(subFolder, $"{prefix}_Other_Flash_Data.xlsx");
+                WriteOtherFlashExcel(pOther, otherPkts, otherLoss);
+                createdFiles.Add(pOther);
+            }
         }
 
         // ====================================================================
@@ -1973,7 +2120,7 @@ namespace OpenBirdsOperation
             {
                 var ws = pkg.Workbook.Worksheets.Add("AX25_Full_Decoded");
                 string[] hdrs = {
-                    "Frame #", "Timestamp (UTC)", "Elapsed (s)", "Source Link",
+                    "Frame #", "Timestamp (UTC)", "Elapsed (s)", "Source Link", "Flash Source",
                     "Dest Callsign", "Dest SSID", "Src Callsign", "Src SSID",
                     "Control", "PID", "FCS Rx", "FCS Calc", "CRC Status",
                     "RSSI (dBm)", "SNR (dB)", "Category", "Stream",
@@ -1992,40 +2139,41 @@ namespace OpenBirdsOperation
                     ws.Cells[r, 2].Value = f.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
                     ws.Cells[r, 3].Value = f.ElapsedSec;
                     ws.Cells[r, 4].Value = f.SourceLink ?? "";
-                    ws.Cells[r, 5].Value = f.DestCall ?? "";
-                    ws.Cells[r, 6].Value = f.DestSsid;
-                    ws.Cells[r, 7].Value = f.SrcCall ?? "";
-                    ws.Cells[r, 8].Value = f.SrcSsid;
-                    ws.Cells[r, 9].Value = $"0x{f.Control:X2}";
-                    ws.Cells[r, 10].Value = $"0x{f.Pid:X2}";
-                    ws.Cells[r, 11].Value = $"0x{f.FcsRx:X4}";
-                    ws.Cells[r, 12].Value = $"0x{f.FcsCalc:X4}";
-                    ws.Cells[r, 13].Value = f.CrcOk ? "OK" : "CRC_FAIL";
+                    ws.Cells[r, 5].Value = f.FlashSource ?? "";
+                    ws.Cells[r, 6].Value = f.DestCall ?? "";
+                    ws.Cells[r, 7].Value = f.DestSsid;
+                    ws.Cells[r, 8].Value = f.SrcCall ?? "";
+                    ws.Cells[r, 9].Value = f.SrcSsid;
+                    ws.Cells[r, 10].Value = $"0x{f.Control:X2}";
+                    ws.Cells[r, 11].Value = $"0x{f.Pid:X2}";
+                    ws.Cells[r, 12].Value = $"0x{f.FcsRx:X4}";
+                    ws.Cells[r, 13].Value = $"0x{f.FcsCalc:X4}";
+                    ws.Cells[r, 14].Value = f.CrcOk ? "OK" : "CRC_FAIL";
                     if (!f.CrcOk)
                     {
-                        ws.Cells[r, 13].Style.Fill.PatternType = ExcelFillStyle.Solid;
-                        ws.Cells[r, 13].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 202, 202));
-                        ws.Cells[r, 13].Style.Font.Bold = true;
+                        ws.Cells[r, 14].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                        ws.Cells[r, 14].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 202, 202));
+                        ws.Cells[r, 14].Style.Font.Bold = true;
                     }
-                    if (f.RssiDbm.HasValue) ws.Cells[r, 14].Value = f.RssiDbm.Value;
-                    if (f.SnrDb.HasValue) ws.Cells[r, 15].Value = f.SnrDb.Value;
-                    ws.Cells[r, 16].Value = f.Category ?? "";
-                    ws.Cells[r, 17].Value = f.StreamName ?? "";
-                    if (f.PktNum.HasValue) ws.Cells[r, 18].Value = f.PktNum.Value;
-                    if (f.TotalPkts.HasValue) ws.Cells[r, 19].Value = f.TotalPkts.Value;
-                    if (f.FlashAddr.HasValue) ws.Cells[r, 20].Value = $"0x{f.FlashAddr.Value:X8}";
-                    ws.Cells[r, 21].Value = f.SeqGapLost;
+                    if (f.RssiDbm.HasValue) ws.Cells[r, 15].Value = f.RssiDbm.Value;
+                    if (f.SnrDb.HasValue) ws.Cells[r, 16].Value = f.SnrDb.Value;
+                    ws.Cells[r, 17].Value = f.Category ?? "";
+                    ws.Cells[r, 18].Value = f.StreamName ?? "";
+                    if (f.PktNum.HasValue) ws.Cells[r, 19].Value = f.PktNum.Value;
+                    if (f.TotalPkts.HasValue) ws.Cells[r, 20].Value = f.TotalPkts.Value;
+                    if (f.FlashAddr.HasValue) ws.Cells[r, 21].Value = $"0x{f.FlashAddr.Value:X8}";
+                    ws.Cells[r, 22].Value = f.SeqGapLost;
                     if (f.SeqGapLost > 0)
                     {
-                        ws.Cells[r, 21].Style.Fill.PatternType = ExcelFillStyle.Solid;
-                        ws.Cells[r, 21].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 240, 138));
-                        ws.Cells[r, 21].Style.Font.Bold = true;
+                        ws.Cells[r, 22].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                        ws.Cells[r, 22].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 240, 138));
+                        ws.Cells[r, 22].Style.Font.Bold = true;
                     }
-                    ws.Cells[r, 22].Value = f.FullFrameLen;
-                    ws.Cells[r, 23].Value = f.PayloadLen;
-                    ws.Cells[r, 24].Value = f.FullAx25Hex ?? "";
-                    ws.Cells[r, 25].Value = f.PayloadHex ?? "";
-                    ws.Cells[r, 26].Value = f.PayloadText ?? "";
+                    ws.Cells[r, 23].Value = f.FullFrameLen;
+                    ws.Cells[r, 24].Value = f.PayloadLen;
+                    ws.Cells[r, 25].Value = f.FullAx25Hex ?? "";
+                    ws.Cells[r, 26].Value = f.PayloadHex ?? "";
+                    ws.Cells[r, 27].Value = f.PayloadText ?? "";
                     r++;
                 }
                 ApplyBordersAndAutoFit(ws, 85);
@@ -2118,9 +2266,10 @@ namespace OpenBirdsOperation
         {
             using (var pkg = new ExcelPackage())
             {
-                var ws = pkg.Workbook.Worksheets.Add("HK_Decoded_Data");
+                var ws = pkg.Workbook.Worksheets.Add("HK1_Telemetry");
                 string[] hdrs = {
-                    "SN", "Timestamp (UTC)", "Elapsed (s)", "Seq #", "Expected Seq", "Lost Before", "Packet Loss Status",
+                    "SN", "Timestamp (UTC)", "Elapsed (s)", "Flash Source", "Call Sign",
+                    "Seq #", "Expected Seq", "Lost Before", "Packet Loss Status",
                     "Pkt Time (ms)", "Total Sent", "RSSI (dBm)",
                     "Bat Voltage (V)", "Solar Voltage (V)", "Bus Voltage (V)",
                     "SP5 (V)", "SP4 (V)", "SP3 (V)", "SP1 (V)", "SP2 (V)",
@@ -2128,89 +2277,159 @@ namespace OpenBirdsOperation
                     "Unreg Current (A)", "3V3 Current (A)", "5V Current (A)", "Battery Current (A)",
                     "SP1 Current (A)", "SP2 Current (A)", "SP3 Current (A)", "SP4 Current (A)", "SP5 Current (A)", "Bus Current (A)",
                     "Flag1", "Flag2",
-                    "Gyro X (c-dps)", "Gyro Y (c-dps)", "Gyro Z (c-dps)",
-                    "Mag X (uT)", "Mag Y (uT)", "Mag Z (uT)",
-                    "Footer1 (AA55)", "Footer2 (BB66)", "EndFooter (AACC)", "All Footers OK", "CRC-16", "Raw Hex (128B)"
+                    "Gyro X (dps)", "Gyro Y (dps)", "Gyro Z (dps)",
+                    "Mag X (uT)", "Mag Y (uT)", "Mag Z (uT)", "Mag |B| (uT)",
+                    "Footer1 (AA55)", "Footer2 (BB66)", "EndFooter (AACC)", "All Footers OK", "CRC-16",
+                    "Raw Hex (128B)", "Full AX.25 Packet (7E..7E)"
                 };
                 for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
                 StyleHeaderRow(ws, hdrs.Length, Color.FromArgb(29, 78, 216));
 
+                var wsHk2 = pkg.Workbook.Worksheets.Add("HK2_IMU_Telemetry");
+                string[] hk2Hdrs = {
+                    "SN", "Timestamp (UTC)", "Elapsed (s)", "Flash Source", "Call Sign",
+                    "Seq #", "Expected Seq", "Lost Before", "Packet Loss Status",
+                    "Pkt Time (ms)", "Total Sent", "RSSI (dBm)",
+                    "Gyro X (dps)", "Gyro Y (dps)", "Gyro Z (dps)",
+                    "Mag X (uT)", "Mag Y (uT)", "Mag Z (uT)", "Mag |B| (uT)",
+                    "Footer2 (BB66)", "EndFooter (AACC)", "CRC-16",
+                    "Raw Hex (128B)", "Full AX.25 Packet (7E..7E)"
+                };
+                for (int c = 0; c < hk2Hdrs.Length; c++) wsHk2.Cells[1, c + 1].Value = hk2Hdrs[c];
+                StyleHeaderRow(wsHk2, hk2Hdrs.Length, Color.FromArgb(14, 116, 144));
+
                 var wsRaw = pkg.Workbook.Worksheets.Add("HK_Raw_128B");
                 wsRaw.Cells[1, 1].Value = "SN";
                 wsRaw.Cells[1, 2].Value = "Timestamp (UTC)";
-                wsRaw.Cells[1, 3].Value = "Seq #";
-                wsRaw.Cells[1, 4].Value = "Raw Data (128 Bytes Hex)";
-                StyleHeaderRow(wsRaw, 4, Color.FromArgb(51, 65, 85));
+                wsRaw.Cells[1, 3].Value = "Flash Source";
+                wsRaw.Cells[1, 4].Value = "Call Sign";
+                wsRaw.Cells[1, 5].Value = "HK Type";
+                wsRaw.Cells[1, 6].Value = "Seq #";
+                wsRaw.Cells[1, 7].Value = "Raw Data (128 Bytes Hex)";
+                wsRaw.Cells[1, 8].Value = "Full Decoded AX.25 Frame (Hex: 7E..7E)";
+                StyleHeaderRow(wsRaw, 8, Color.FromArgb(51, 65, 85));
 
-                int r = 2;
+                int r1 = 2;
+                int r2 = 2;
+                int rRaw = 2;
                 foreach (var rec in records)
                 {
                     var p = rec.Packet;
                     if (p == null) continue;
-                    ws.Cells[r, 1].Value = r - 1;
-                    ws.Cells[r, 2].Value = rec.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
-                    ws.Cells[r, 3].Value = rec.ElapsedSec;
-                    ws.Cells[r, 4].Value = p.Seq;
-                    if (rec.ExpectedSeq.HasValue) ws.Cells[r, 5].Value = rec.ExpectedSeq.Value;
-                    ws.Cells[r, 6].Value = rec.LostBefore;
-                    ws.Cells[r, 7].Value = rec.LossStatus ?? "OK";
-                    if (rec.LostBefore > 0)
+                    string flashSrc = !string.IsNullOrEmpty(rec.FlashSource) ? rec.FlashSource : (p.FlashSource ?? "FM-1");
+                    string callSign = !string.IsNullOrEmpty(rec.CallSign) ? rec.CallSign : (p.CallSign ?? "");
+                    string fullAx25 = !string.IsNullOrEmpty(rec.FullAx25Hex) ? rec.FullAx25Hex : (p.FullAx25Hex ?? "");
+
+                    if (p.IsHk2ImuOnly)
                     {
-                        ws.Cells[r, 6, r, 7].Style.Fill.PatternType = ExcelFillStyle.Solid;
-                        ws.Cells[r, 6, r, 7].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
+                        wsHk2.Cells[r2, 1].Value = r2 - 1;
+                        wsHk2.Cells[r2, 2].Value = rec.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                        wsHk2.Cells[r2, 3].Value = rec.ElapsedSec;
+                        wsHk2.Cells[r2, 4].Value = flashSrc;
+                        wsHk2.Cells[r2, 5].Value = callSign;
+                        wsHk2.Cells[r2, 6].Value = p.Seq;
+                        if (rec.ExpectedSeq.HasValue) wsHk2.Cells[r2, 7].Value = rec.ExpectedSeq.Value;
+                        wsHk2.Cells[r2, 8].Value = rec.LostBefore;
+                        wsHk2.Cells[r2, 9].Value = rec.LossStatus ?? "OK";
+                        if (rec.LostBefore > 0)
+                        {
+                            wsHk2.Cells[r2, 8, r2, 9].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                            wsHk2.Cells[r2, 8, r2, 9].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
+                        }
+                        wsHk2.Cells[r2, 10].Value = p.TimestampMs;
+                        wsHk2.Cells[r2, 11].Value = p.TotalSent;
+                        if (rec.RssiDbm.HasValue) wsHk2.Cells[r2, 12].Value = rec.RssiDbm.Value;
+                        wsHk2.Cells[r2, 13].Value = p.GyroXDps;
+                        wsHk2.Cells[r2, 14].Value = p.GyroYDps;
+                        wsHk2.Cells[r2, 15].Value = p.GyroZDps;
+                        wsHk2.Cells[r2, 16].Value = p.MagXUt;
+                        wsHk2.Cells[r2, 17].Value = p.MagYUt;
+                        wsHk2.Cells[r2, 18].Value = p.MagZUt;
+                        wsHk2.Cells[r2, 19].Value = p.MagBUt;
+                        wsHk2.Cells[r2, 20].Value = p.Footer2Ok ? "OK (0xBB66)" : $"BAD (0x{p.Footer2:X4})";
+                        wsHk2.Cells[r2, 21].Value = p.EndFooterOk ? "OK (0xAACC)" : $"BAD (0x{p.EndFooter:X4})";
+                        wsHk2.Cells[r2, 22].Value = $"0x{p.CRC16:X4}";
+                        wsHk2.Cells[r2, 23].Value = p.RawHex;
+                        wsHk2.Cells[r2, 24].Value = fullAx25;
+                        r2++;
                     }
-                    ws.Cells[r, 8].Value = p.TimestampMs;
-                    ws.Cells[r, 9].Value = p.TotalSent;
-                    if (rec.RssiDbm.HasValue) ws.Cells[r, 10].Value = rec.RssiDbm.Value;
+                    else
+                    {
+                        ws.Cells[r1, 1].Value = r1 - 1;
+                        ws.Cells[r1, 2].Value = rec.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                        ws.Cells[r1, 3].Value = rec.ElapsedSec;
+                        ws.Cells[r1, 4].Value = flashSrc;
+                        ws.Cells[r1, 5].Value = callSign;
+                        ws.Cells[r1, 6].Value = p.Seq;
+                        if (rec.ExpectedSeq.HasValue) ws.Cells[r1, 7].Value = rec.ExpectedSeq.Value;
+                        ws.Cells[r1, 8].Value = rec.LostBefore;
+                        ws.Cells[r1, 9].Value = rec.LossStatus ?? "OK";
+                        if (rec.LostBefore > 0)
+                        {
+                            ws.Cells[r1, 8, r1, 9].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                            ws.Cells[r1, 8, r1, 9].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
+                        }
+                        ws.Cells[r1, 10].Value = p.TimestampMs;
+                        ws.Cells[r1, 11].Value = p.TotalSent;
+                        if (rec.RssiDbm.HasValue) ws.Cells[r1, 12].Value = rec.RssiDbm.Value;
 
-                    ws.Cells[r, 11].Value = p.BatV;
-                    ws.Cells[r, 12].Value = p.SolV;
-                    ws.Cells[r, 13].Value = p.BusV;
-                    ws.Cells[r, 14].Value = p.SP5V;
-                    ws.Cells[r, 15].Value = p.SP4V;
-                    ws.Cells[r, 16].Value = p.SP3V;
-                    ws.Cells[r, 17].Value = p.SP1V;
-                    ws.Cells[r, 18].Value = p.SP2V;
-                    ws.Cells[r, 19].Value = p.AntT;
-                    ws.Cells[r, 20].Value = p.BatT;
-                    ws.Cells[r, 21].Value = p.BPBT;
+                        ws.Cells[r1, 13].Value = p.BatV;
+                        ws.Cells[r1, 14].Value = p.SolV;
+                        ws.Cells[r1, 15].Value = p.BusV;
+                        ws.Cells[r1, 16].Value = p.SP5V;
+                        ws.Cells[r1, 17].Value = p.SP4V;
+                        ws.Cells[r1, 18].Value = p.SP3V;
+                        ws.Cells[r1, 19].Value = p.SP1V;
+                        ws.Cells[r1, 20].Value = p.SP2V;
+                        ws.Cells[r1, 21].Value = p.AntT;
+                        ws.Cells[r1, 22].Value = p.BatT;
+                        ws.Cells[r1, 23].Value = p.BPBT;
 
-                    ws.Cells[r, 22].Value = p.UnregI;
-                    ws.Cells[r, 23].Value = p.I3V3;
-                    ws.Cells[r, 24].Value = p.I5V;
-                    ws.Cells[r, 25].Value = p.BatI;
-                    ws.Cells[r, 26].Value = p.SP1I;
-                    ws.Cells[r, 27].Value = p.SP2I;
-                    ws.Cells[r, 28].Value = p.SP3I;
-                    ws.Cells[r, 29].Value = p.SP4I;
-                    ws.Cells[r, 30].Value = p.SP5I;
-                    ws.Cells[r, 31].Value = p.BusI;
+                        ws.Cells[r1, 24].Value = p.UnregI;
+                        ws.Cells[r1, 25].Value = p.I3V3;
+                        ws.Cells[r1, 26].Value = p.I5V;
+                        ws.Cells[r1, 27].Value = p.BatI;
+                        ws.Cells[r1, 28].Value = p.SP1I;
+                        ws.Cells[r1, 29].Value = p.SP2I;
+                        ws.Cells[r1, 30].Value = p.SP3I;
+                        ws.Cells[r1, 31].Value = p.SP4I;
+                        ws.Cells[r1, 32].Value = p.SP5I;
+                        ws.Cells[r1, 33].Value = p.BusI;
 
-                    ws.Cells[r, 32].Value = p.Flag1;
-                    ws.Cells[r, 33].Value = p.Flag2;
+                        ws.Cells[r1, 34].Value = p.Flag1;
+                        ws.Cells[r1, 35].Value = p.Flag2;
 
-                    ws.Cells[r, 34].Value = p.GyroX;
-                    ws.Cells[r, 35].Value = p.GyroY;
-                    ws.Cells[r, 36].Value = p.GyroZ;
-                    ws.Cells[r, 37].Value = p.MagX;
-                    ws.Cells[r, 38].Value = p.MagY;
-                    ws.Cells[r, 39].Value = p.MagZ;
+                        ws.Cells[r1, 36].Value = p.GyroXDps;
+                        ws.Cells[r1, 37].Value = p.GyroYDps;
+                        ws.Cells[r1, 38].Value = p.GyroZDps;
+                        ws.Cells[r1, 39].Value = p.MagXUt;
+                        ws.Cells[r1, 40].Value = p.MagYUt;
+                        ws.Cells[r1, 41].Value = p.MagZUt;
+                        ws.Cells[r1, 42].Value = p.MagBUt;
 
-                    ws.Cells[r, 40].Value = p.Footer1Ok ? "OK (0xAA55)" : $"BAD (0x{p.Footer1:X4})";
-                    ws.Cells[r, 41].Value = p.Footer2Ok ? "OK (0xBB66)" : $"BAD (0x{p.Footer2:X4})";
-                    ws.Cells[r, 42].Value = p.EndFooterOk ? "OK (0xAACC)" : $"BAD (0x{p.EndFooter:X4})";
-                    ws.Cells[r, 43].Value = p.IsAllValid ? "YES" : "NO";
-                    ws.Cells[r, 44].Value = $"0x{p.CRC16:X4}";
-                    ws.Cells[r, 45].Value = p.RawHex;
+                        ws.Cells[r1, 43].Value = p.Footer1Ok ? "OK (0xAA55)" : $"BAD (0x{p.Footer1:X4})";
+                        ws.Cells[r1, 44].Value = p.Footer2Ok ? "OK (0xBB66)" : $"BAD (0x{p.Footer2:X4})";
+                        ws.Cells[r1, 45].Value = p.EndFooterOk ? "OK (0xAACC)" : $"BAD (0x{p.EndFooter:X4})";
+                        ws.Cells[r1, 46].Value = p.IsAllValid ? "YES" : "NO";
+                        ws.Cells[r1, 47].Value = $"0x{p.CRC16:X4}";
+                        ws.Cells[r1, 48].Value = p.RawHex;
+                        ws.Cells[r1, 49].Value = fullAx25;
+                        r1++;
+                    }
 
-                    wsRaw.Cells[r, 1].Value = r - 1;
-                    wsRaw.Cells[r, 2].Value = rec.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
-                    wsRaw.Cells[r, 3].Value = p.Seq;
-                    wsRaw.Cells[r, 4].Value = p.RawHex;
-                    r++;
+                    wsRaw.Cells[rRaw, 1].Value = rRaw - 1;
+                    wsRaw.Cells[rRaw, 2].Value = rec.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
+                    wsRaw.Cells[rRaw, 3].Value = flashSrc;
+                    wsRaw.Cells[rRaw, 4].Value = callSign;
+                    wsRaw.Cells[rRaw, 5].Value = p.HkType ?? (p.IsHk2ImuOnly ? "HK2" : "HK1");
+                    wsRaw.Cells[rRaw, 6].Value = p.Seq;
+                    wsRaw.Cells[rRaw, 7].Value = p.RawHex;
+                    wsRaw.Cells[rRaw, 8].Value = fullAx25;
+                    rRaw++;
                 }
 
                 ApplyBordersAndAutoFit(ws);
+                ApplyBordersAndAutoFit(wsHk2);
                 ApplyBordersAndAutoFit(wsRaw, 90);
 
                 var wsLoss = pkg.Workbook.Worksheets.Add("Packet_Loss_Summary");
@@ -2227,9 +2446,11 @@ namespace OpenBirdsOperation
             {
                 var ws = pkg.Workbook.Worksheets.Add("Camera_Chunks");
                 string[] hdrs = {
-                    "SN", "Timestamp (UTC)", "Elapsed (s)", "Packet #", "Total Expected",
-                    "Lost Before", "Packet Loss Status", "Flash Addr (Hex)", "Offset (Hex)", "Offset (Dec)",
-                    "Data Len (B)", "Status Byte", "JPEG SOI", "JPEG EOI", "RSSI (dBm)", "Raw Chunk Data (Hex)"
+                    "SN", "Timestamp (UTC)", "Elapsed (s)", "Flash Source", "Call Sign",
+                    "Packet #", "Total Expected", "Lost Before", "Packet Loss Status",
+                    "Flash Addr (Hex)", "Offset (Hex)", "Offset (Dec)",
+                    "Data Len (B)", "Status Byte", "JPEG SOI", "JPEG EOI", "RSSI (dBm)",
+                    "Raw Chunk Data (Hex)", "Full AX.25 Packet (7E..7E)"
                 };
                 for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
                 StyleHeaderRow(ws, hdrs.Length, Color.FromArgb(13, 148, 136));
@@ -2241,24 +2462,27 @@ namespace OpenBirdsOperation
                     ws.Cells[r, 1].Value = r - 1;
                     ws.Cells[r, 2].Value = ch.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
                     ws.Cells[r, 3].Value = ch.ElapsedSec;
-                    ws.Cells[r, 4].Value = ch.PktNum;
-                    ws.Cells[r, 5].Value = ch.TotalPkts;
-                    ws.Cells[r, 6].Value = ch.LostBefore;
-                    ws.Cells[r, 7].Value = ch.LossStatus ?? "OK";
+                    ws.Cells[r, 4].Value = ch.FlashSource ?? "FM-1";
+                    ws.Cells[r, 5].Value = ch.CallSign ?? "";
+                    ws.Cells[r, 6].Value = ch.PktNum;
+                    ws.Cells[r, 7].Value = ch.TotalPkts;
+                    ws.Cells[r, 8].Value = ch.LostBefore;
+                    ws.Cells[r, 9].Value = ch.LossStatus ?? "OK";
                     if (ch.LostBefore > 0)
                     {
-                        ws.Cells[r, 6, r, 7].Style.Fill.PatternType = ExcelFillStyle.Solid;
-                        ws.Cells[r, 6, r, 7].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
+                        ws.Cells[r, 8, r, 9].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                        ws.Cells[r, 8, r, 9].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
                     }
-                    ws.Cells[r, 8].Value = $"0x{fAddr:X8}";
-                    ws.Cells[r, 9].Value = $"0x{ch.Offset:X4}";
-                    ws.Cells[r, 10].Value = ch.Offset;
-                    ws.Cells[r, 11].Value = ch.DataLen;
-                    ws.Cells[r, 12].Value = ch.Status;
-                    ws.Cells[r, 13].Value = ch.HasSoi ? "YES (FFD8)" : "";
-                    ws.Cells[r, 14].Value = ch.HasEoi ? "YES (FFD9)" : "";
-                    if (ch.RssiDbm.HasValue) ws.Cells[r, 15].Value = ch.RssiDbm.Value;
-                    ws.Cells[r, 16].Value = ch.RawHex ?? "";
+                    ws.Cells[r, 10].Value = $"0x{fAddr:X8}";
+                    ws.Cells[r, 11].Value = $"0x{ch.Offset:X4}";
+                    ws.Cells[r, 12].Value = ch.Offset;
+                    ws.Cells[r, 13].Value = ch.DataLen;
+                    ws.Cells[r, 14].Value = ch.Status;
+                    ws.Cells[r, 15].Value = ch.HasSoi ? "YES (FFD8)" : "";
+                    ws.Cells[r, 16].Value = ch.HasEoi ? "YES (FFD9)" : "";
+                    if (ch.RssiDbm.HasValue) ws.Cells[r, 17].Value = ch.RssiDbm.Value;
+                    ws.Cells[r, 18].Value = ch.RawHex ?? "";
+                    ws.Cells[r, 19].Value = ch.FullAx25Hex ?? "";
                     r++;
                 }
                 ApplyBordersAndAutoFit(ws, 85);
@@ -2294,9 +2518,11 @@ namespace OpenBirdsOperation
             {
                 var ws = pkg.Workbook.Worksheets.Add("ADCS_Gyro_Mag_Samples");
                 string[] hdrs = {
-                    "SN", "Timestamp (UTC)", "Elapsed (s)", "Sample Seq #", "Seq Gap Lost",
-                    "Gyro_X (dps)", "Gyro_Y (dps)", "Gyro_Z (dps)", "Gyro_Temp (C)",
-                    "Mag_X (uT)", "Mag_Y (uT)", "Mag_Z (uT)", "Mag_|B| (uT)", "Raw Sample Hex (16B)"
+                    "SN", "Timestamp (UTC)", "Elapsed (s)", "Flash Source", "Sample Seq #", "Seq Gap Lost",
+                    "Gyro_X (dps)", "Gyro_Y (dps)", "Gyro_Z (dps)",
+                    "Mag_X (uT)", "Mag_Y (uT)", "Mag_Z (uT)", "Mag_|B| (uT)",
+                    "MTQ1 (uT)", "MTQ1 (%)", "MTQ2 (uT)", "MTQ2 (%)",
+                    "Raw Sample Hex (24B)"
                 };
                 for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
                 StyleHeaderRow(ws, hdrs.Length, Color.FromArgb(37, 99, 235));
@@ -2307,22 +2533,26 @@ namespace OpenBirdsOperation
                     ws.Cells[r, 1].Value = r - 1;
                     ws.Cells[r, 2].Value = s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
                     ws.Cells[r, 3].Value = s.ElapsedSec;
-                    ws.Cells[r, 4].Value = s.Seq;
-                    ws.Cells[r, 5].Value = s.SeqGapLost;
+                    ws.Cells[r, 4].Value = s.FlashSource ?? "FM-1";
+                    ws.Cells[r, 5].Value = s.Seq;
+                    ws.Cells[r, 6].Value = s.SeqGapLost;
                     if (s.SeqGapLost > 0)
                     {
-                        ws.Cells[r, 5].Style.Fill.PatternType = ExcelFillStyle.Solid;
-                        ws.Cells[r, 5].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
+                        ws.Cells[r, 6].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                        ws.Cells[r, 6].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
                     }
-                    ws.Cells[r, 6].Value = s.GyroX;
-                    ws.Cells[r, 7].Value = s.GyroY;
-                    ws.Cells[r, 8].Value = s.GyroZ;
-                    ws.Cells[r, 9].Value = s.GyroTemp;
+                    ws.Cells[r, 7].Value = s.GyroX;
+                    ws.Cells[r, 8].Value = s.GyroY;
+                    ws.Cells[r, 9].Value = s.GyroZ;
                     ws.Cells[r, 10].Value = s.MagX;
                     ws.Cells[r, 11].Value = s.MagY;
                     ws.Cells[r, 12].Value = s.MagZ;
                     ws.Cells[r, 13].Value = s.MagB;
-                    ws.Cells[r, 14].Value = s.RawHex ?? "";
+                    ws.Cells[r, 14].Value = s.Mtq1Ut;
+                    ws.Cells[r, 15].Value = s.Mtq1Duty;
+                    ws.Cells[r, 16].Value = s.Mtq2Ut;
+                    ws.Cells[r, 17].Value = s.Mtq2Duty;
+                    ws.Cells[r, 18].Value = s.RawHex ?? "";
                     r++;
                 }
                 ApplyBordersAndAutoFit(ws);
@@ -2355,7 +2585,7 @@ namespace OpenBirdsOperation
             {
                 var ws = pkg.Workbook.Worksheets.Add("EPDM_Mag_Samples");
                 string[] hdrs = {
-                    "Frame #", "Timestamp (UTC)", "Elapsed (s)",
+                    "Frame #", "Timestamp (UTC)", "Elapsed (s)", "Flash Source",
                     "S1_X (uT)", "S1_Y (uT)", "S1_Z (uT)", "S1_|B| (uT)",
                     "S2_X (uT)", "S2_Y (uT)", "S2_Z (uT)", "S2_|B| (uT)",
                     "S3_X (uT)", "S3_Y (uT)", "S3_Z (uT)", "S3_|B| (uT)",
@@ -2371,11 +2601,12 @@ namespace OpenBirdsOperation
                     ws.Cells[r, 1].Value = r - 1;
                     ws.Cells[r, 2].Value = s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
                     ws.Cells[r, 3].Value = s.ElapsedSec;
-                    ws.Cells[r, 4].Value = s.S1X; ws.Cells[r, 5].Value = s.S1Y; ws.Cells[r, 6].Value = s.S1Z; ws.Cells[r, 7].Value = s.S1B;
-                    ws.Cells[r, 8].Value = s.S2X; ws.Cells[r, 9].Value = s.S2Y; ws.Cells[r, 10].Value = s.S2Z; ws.Cells[r, 11].Value = s.S2B;
-                    ws.Cells[r, 12].Value = s.S3X; ws.Cells[r, 13].Value = s.S3Y; ws.Cells[r, 14].Value = s.S3Z; ws.Cells[r, 15].Value = s.S3B;
-                    ws.Cells[r, 16].Value = s.S4X; ws.Cells[r, 17].Value = s.S4Y; ws.Cells[r, 18].Value = s.S4Z; ws.Cells[r, 19].Value = s.S4B;
-                    ws.Cells[r, 20].Value = s.RawHex ?? "";
+                    ws.Cells[r, 4].Value = s.FlashSource ?? "FM-1";
+                    ws.Cells[r, 5].Value = s.S1X; ws.Cells[r, 6].Value = s.S1Y; ws.Cells[r, 7].Value = s.S1Z; ws.Cells[r, 8].Value = s.S1B;
+                    ws.Cells[r, 9].Value = s.S2X; ws.Cells[r, 10].Value = s.S2Y; ws.Cells[r, 11].Value = s.S2Z; ws.Cells[r, 12].Value = s.S2B;
+                    ws.Cells[r, 13].Value = s.S3X; ws.Cells[r, 14].Value = s.S3Y; ws.Cells[r, 15].Value = s.S3Z; ws.Cells[r, 16].Value = s.S3B;
+                    ws.Cells[r, 17].Value = s.S4X; ws.Cells[r, 18].Value = s.S4Y; ws.Cells[r, 19].Value = s.S4Z; ws.Cells[r, 20].Value = s.S4B;
+                    ws.Cells[r, 21].Value = s.RawHex ?? "";
                     r++;
                 }
                 ApplyBordersAndAutoFit(ws);
@@ -2417,9 +2648,10 @@ namespace OpenBirdsOperation
         private static void WriteFlashPacketsSheet(ExcelWorksheet ws, List<FlashChunkRecord> packets)
         {
             string[] hdrs = {
-                "SN", "Timestamp (UTC)", "Elapsed (s)", "Mission",
+                "SN", "Timestamp (UTC)", "Elapsed (s)", "Flash Source", "Call Sign", "Mission",
                 "Packet #", "Total Expected", "Lost Before", "Packet Loss Status",
-                "Flash Addr (Hex)", "Data Len (B)", "Status Byte", "RSSI (dBm)", "Raw Packet Data (Hex)"
+                "Flash Addr (Hex)", "Data Len (B)", "Status Byte", "RSSI (dBm)",
+                "Raw Packet Data (Hex)", "Full AX.25 Packet (7E..7E)"
             };
             for (int c = 0; c < hdrs.Length; c++) ws.Cells[1, c + 1].Value = hdrs[c];
             StyleHeaderRow(ws, hdrs.Length, Color.FromArgb(51, 65, 85));
@@ -2430,21 +2662,24 @@ namespace OpenBirdsOperation
                 ws.Cells[r, 1].Value = r - 1;
                 ws.Cells[r, 2].Value = p.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss.fff");
                 ws.Cells[r, 3].Value = p.ElapsedSec;
-                ws.Cells[r, 4].Value = p.Mission ?? "";
-                ws.Cells[r, 5].Value = p.PktNum;
-                ws.Cells[r, 6].Value = p.TotalPkts;
-                ws.Cells[r, 7].Value = p.LostBefore;
-                ws.Cells[r, 8].Value = p.LossStatus ?? "OK";
+                ws.Cells[r, 4].Value = p.FlashSource ?? "FM-1";
+                ws.Cells[r, 5].Value = p.CallSign ?? "";
+                ws.Cells[r, 6].Value = p.Mission ?? "";
+                ws.Cells[r, 7].Value = p.PktNum;
+                ws.Cells[r, 8].Value = p.TotalPkts;
+                ws.Cells[r, 9].Value = p.LostBefore;
+                ws.Cells[r, 10].Value = p.LossStatus ?? "OK";
                 if (p.LostBefore > 0)
                 {
-                    ws.Cells[r, 7, r, 8].Style.Fill.PatternType = ExcelFillStyle.Solid;
-                    ws.Cells[r, 7, r, 8].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
+                    ws.Cells[r, 9, r, 10].Style.Fill.PatternType = ExcelFillStyle.Solid;
+                    ws.Cells[r, 9, r, 10].Style.Fill.BackgroundColor.SetColor(Color.FromArgb(254, 226, 226));
                 }
-                ws.Cells[r, 9].Value = $"0x{p.FlashAddr:X8}";
-                ws.Cells[r, 10].Value = p.DataLen;
-                ws.Cells[r, 11].Value = p.Status;
-                if (p.RssiDbm.HasValue) ws.Cells[r, 12].Value = p.RssiDbm.Value;
-                ws.Cells[r, 13].Value = p.RawHex ?? "";
+                ws.Cells[r, 11].Value = $"0x{p.FlashAddr:X8}";
+                ws.Cells[r, 12].Value = p.DataLen;
+                ws.Cells[r, 13].Value = p.Status;
+                if (p.RssiDbm.HasValue) ws.Cells[r, 14].Value = p.RssiDbm.Value;
+                ws.Cells[r, 15].Value = p.RawHex ?? "";
+                ws.Cells[r, 16].Value = p.FullAx25Hex ?? "";
                 r++;
             }
             ApplyBordersAndAutoFit(ws, 85);
@@ -2524,6 +2759,11 @@ namespace OpenBirdsOperation
                 ((data[32] == 0x55 && data[33] == 0xAA) || (data[32] == 0xAA && data[33] == 0x55)))
             {
                 return "HK_1";
+            }
+            if (addr == 0 && data != null && data.Length >= 128 &&
+                ((data[70] == 0x66 && data[71] == 0xBB) || (data[70] == 0xBB && data[71] == 0x66)))
+            {
+                return "HK_2";
             }
             return "FLASH";
         }

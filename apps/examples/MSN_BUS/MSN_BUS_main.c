@@ -423,6 +423,29 @@ static void msn_handle_fm2_erase(uint8_t d_byte, uint8_t f_byte, const uint8_t *
     }
 }
 
+static uint16_t msn_fm2_crc16(const uint8_t *buf, size_t len);
+static void uart_flush_rx(int fd);
+
+static bool msn_uart7_wait_copy_sync(uint32_t timeout_ms)
+{
+  uint8_t prev = 0u;
+  uint8_t cur  = 0u;
+  uint32_t t0  = get_tick_ms();
+  while ((uint32_t)(get_tick_ms() - t0) < timeout_ms)
+    {
+      if (!msn_uart7_read_exact(&cur, 1u, 100u))
+        {
+          continue;
+        }
+      if (prev == 0xA5u && cur == 0x5Au)
+        {
+          return true;
+        }
+      prev = cur;
+    }
+  return false;
+}
+
 static void msn_handle_fm2_copy(uint8_t d_byte, uint8_t f_byte)
 {
   const struct msn_flash_part_s *part = msn_find_fm2_part(d_byte, f_byte);
@@ -436,27 +459,95 @@ static void msn_handle_fm2_copy(uint8_t d_byte, uint8_t f_byte)
   uint32_t total_len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
                        ((uint32_t)hdr[2] << 8)  | (uint32_t)hdr[3];
   bool ok = msn_backup_open(part, false);
-  uint8_t buf[128];
+  if (!ok)
+    {
+      uint8_t nack = 0xEEu;
+      uart_write_all(g_fd_uart7, &nack, 1u, 100u);
+      Debug_Printf("[MSN FM-2 COPY] %s mount/open failed\r\n",
+                   part ? part->name : "UNKNOWN");
+      return;
+    }
+
+  uart_flush_rx(g_fd_uart7);
+  uint8_t rdy = 'R';
+  uart_write_all(g_fd_uart7, &rdy, 1u, 100u);
+
+  uint8_t pkt[3u + 128u + 2u];
   uint32_t rem = total_len;
+  uint32_t written = 0u;
+  uint16_t expected_idx = 0u;
+
   while (rem > 0u)
     {
-      size_t chunk = (rem > sizeof(buf)) ? sizeof(buf) : (size_t)rem;
-      if (!msn_uart7_read_exact(buf, chunk, 3000u))
+      bool chunk_ok = false;
+      for (int tries = 0; tries < 5; tries++)
+        {
+          if (!msn_uart7_wait_copy_sync(3000u))
+            {
+              break;
+            }
+          if (!msn_uart7_read_exact(pkt, 3u, 1000u))
+            {
+              uart_flush_rx(g_fd_uart7);
+              uint8_t errb = 'E';
+              uart_write_all(g_fd_uart7, &errb, 1u, 100u);
+              continue;
+            }
+          uint16_t rx_idx = ((uint16_t)pkt[0] << 8) | (uint16_t)pkt[1];
+          uint8_t clen = pkt[2];
+          if (clen == 0u || clen > 128u || (uint32_t)clen > rem)
+            {
+              uart_flush_rx(g_fd_uart7);
+              uint8_t errb = 'E';
+              uart_write_all(g_fd_uart7, &errb, 1u, 100u);
+              continue;
+            }
+          if (!msn_uart7_read_exact(&pkt[3], (size_t)clen + 2u, 1500u))
+            {
+              uart_flush_rx(g_fd_uart7);
+              uint8_t errb = 'E';
+              uart_write_all(g_fd_uart7, &errb, 1u, 100u);
+              continue;
+            }
+          uint16_t calc_crc = msn_fm2_crc16(pkt, (size_t)clen + 3u);
+          uint16_t rx_crc = ((uint16_t)pkt[3u + clen] << 8) | (uint16_t)pkt[4u + clen];
+          if (rx_idx == expected_idx && rx_crc == calc_crc)
+            {
+              msn_backup_write(&pkt[3], clen);
+              rem -= clen;
+              written += clen;
+              expected_idx++;
+              chunk_ok = true;
+              uint8_t okb = 'K';
+              uart_write_all(g_fd_uart7, &okb, 1u, 100u);
+              break;
+            }
+          else if (rx_crc == calc_crc && expected_idx > 0u && rx_idx == (uint16_t)(expected_idx - 1u))
+            {
+              uint8_t okb = 'K';
+              uart_write_all(g_fd_uart7, &okb, 1u, 100u);
+              if (tries > 0) tries--;
+              continue;
+            }
+          uart_flush_rx(g_fd_uart7);
+          uint8_t errb = 'E';
+          uart_write_all(g_fd_uart7, &errb, 1u, 100u);
+        }
+      if (!chunk_ok)
         {
           ok = false;
           break;
         }
-      if (ok)
-        {
-          msn_backup_write(buf, chunk);
-        }
-      rem -= (uint32_t)chunk;
     }
+
   msn_backup_close();
   uint8_t ack = ok ? 0xAAu : 0xEEu;
-  uart_write_all(g_fd_uart7, &ack, 1u, 100u);
-  Debug_Printf("[MSN FM-2 COPY] %s <- %lu B (%s)\r\n",
-               part ? part->name : "UNKNOWN", (unsigned long)total_len, ok ? "OK" : "FAIL");
+  uint8_t ack3[3] = { ack, ack, ack };
+  uart_write_all(g_fd_uart7, ack3, 3u, 200u);
+  Debug_Printf("[MSN FM-2 COPY] %s <- %lu/%lu B (%s)\r\n",
+               part ? part->name : "UNKNOWN",
+               (unsigned long)written, (unsigned long)total_len,
+               ok ? "OK" : "FAIL");
 }
 
 static uint16_t msn_fm2_crc16(const uint8_t *buf, size_t len)
@@ -1466,16 +1557,20 @@ static void ADCS_FormatC100(char *buf, size_t len, int16_t val100)
   ADCS_FormatC100_32(buf, len, (int32_t)val100);
 }
 
+static int32_t ADCS_CalcMtqUt100(int8_t sign, uint8_t duty)
+{
+  float val = (float)sign * ((float)duty / 100.0f) * MTQ_MAX_FIELD_UT * 100.0f;
+  return (int32_t)((val >= 0.0f) ? (val + 0.5f) : (val - 0.5f));
+}
+
 static void ADCS_LogSample(uint16_t sample, int16_t gx, int16_t gy, int16_t gz,
                            int16_t mx, int16_t my, int16_t mz)
 {
   char s_gx[12], s_gy[12], s_gz[12];
   char s_mx[12], s_my[12], s_mz[12];
   char s_mtq1[16], s_mtq2[16];
-  int32_t mtq1_ut100 = (int32_t)((float)g_mtq1_sign * ((float)g_mtq1_duty / 100.0f) *
-                                 MTQ_MAX_FIELD_UT * 100.0f);
-  int32_t mtq2_ut100 = (int32_t)((float)g_mtq2_sign * ((float)g_mtq2_duty / 100.0f) *
-                                 MTQ_MAX_FIELD_UT * 100.0f);
+  int32_t mtq1_ut100 = ADCS_CalcMtqUt100(g_mtq1_sign, g_mtq1_duty);
+  int32_t mtq2_ut100 = ADCS_CalcMtqUt100(g_mtq2_sign, g_mtq2_duty);
   ADCS_FormatC100(s_gx, sizeof(s_gx), gx);
   ADCS_FormatC100(s_gy, sizeof(s_gy), gy);
   ADCS_FormatC100(s_gz, sizeof(s_gz), gz);
@@ -1654,19 +1749,26 @@ static void ADCS_Service(void)
       ADCS_EKF_Predict_Bdot(gx, gy, gz, mx, my, mz);
 
       uint8_t pkt[24];
+      int32_t mtq1_ut100 = ADCS_CalcMtqUt100(g_mtq1_sign, g_mtq1_duty);
+      int32_t mtq2_ut100 = ADCS_CalcMtqUt100(g_mtq2_sign, g_mtq2_duty);
       pkt[0]  = (uint8_t)(adcs_sample_count >> 8);
       pkt[1]  = (uint8_t)(adcs_sample_count & 0xFFu);
       pkt[2]  = (uint8_t)((uint16_t)gx >> 8); pkt[3]  = (uint8_t)(gx & 0xFF);
       pkt[4]  = (uint8_t)((uint16_t)gy >> 8); pkt[5]  = (uint8_t)(gy & 0xFF);
       pkt[6]  = (uint8_t)((uint16_t)gz >> 8); pkt[7]  = (uint8_t)(gz & 0xFF);
-      pkt[8]  = 0u;                           pkt[9]  = 0u;
-      pkt[10] = (uint8_t)((uint16_t)mx >> 8); pkt[11] = (uint8_t)(mx & 0xFF);
-      pkt[12] = (uint8_t)((uint16_t)my >> 8); pkt[13] = (uint8_t)(my & 0xFF);
-      pkt[14] = (uint8_t)((uint16_t)mz >> 8); pkt[15] = (uint8_t)(mz & 0xFF);
-      memset(&pkt[16], 0, 5u);
-      pkt[21] = g_mtq1_duty;
-      pkt[22] = g_mtq2_duty;
-      pkt[23] = g_mtq_active ? 1u : 0u;
+      pkt[8]  = (uint8_t)((uint16_t)mx >> 8); pkt[9]  = (uint8_t)(mx & 0xFF);
+      pkt[10] = (uint8_t)((uint16_t)my >> 8); pkt[11] = (uint8_t)(my & 0xFF);
+      pkt[12] = (uint8_t)((uint16_t)mz >> 8); pkt[13] = (uint8_t)(mz & 0xFF);
+      pkt[14] = (uint8_t)(((uint32_t)mtq1_ut100 >> 24) & 0xFFu);
+      pkt[15] = (uint8_t)(((uint32_t)mtq1_ut100 >> 16) & 0xFFu);
+      pkt[16] = (uint8_t)(((uint32_t)mtq1_ut100 >> 8)  & 0xFFu);
+      pkt[17] = (uint8_t)((uint32_t)mtq1_ut100 & 0xFFu);
+      pkt[18] = (uint8_t)(((uint32_t)mtq2_ut100 >> 24) & 0xFFu);
+      pkt[19] = (uint8_t)(((uint32_t)mtq2_ut100 >> 16) & 0xFFu);
+      pkt[20] = (uint8_t)(((uint32_t)mtq2_ut100 >> 8)  & 0xFFu);
+      pkt[21] = (uint8_t)((uint32_t)mtq2_ut100 & 0xFFu);
+      pkt[22] = g_mtq1_duty;
+      pkt[23] = g_mtq2_duty;
 
       if (uart_write_all(g_fd_uart7, pkt, sizeof(pkt), CAM_UART_TIMEOUT) == 0)
         {
