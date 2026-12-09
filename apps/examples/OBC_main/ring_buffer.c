@@ -137,27 +137,28 @@ static int storage_mount_locked(uint8_t part)
       mkdir(p->mnt_path, 0777);
     }
 
-  int ret = mount(p->dev_path, p->mnt_path, "littlefs", 0, "autoformat");
-  if (ret < 0 && errno == ENOMEM)
+  int ret = -1;
+  int last_err = 0;
+  for (int attempt = 0; attempt < 3; attempt++)
     {
-      /* Sweep any stale LittleFS mounts left behind and retry once */
+      ret = mount(p->dev_path, p->mnt_path, "littlefs", 0, "autoformat");
+      if (ret == 0 || errno == EBUSY)
+        {
+          ret = 0;
+          break;
+        }
+      last_err = errno;
+      /* Sweep any stale LittleFS mounts left behind and wait briefly before retrying */
       for (uint8_t i = 0; i < STORAGE_PART_COUNT; i++)
         {
           umount(g_storage_parts[i].mnt_path);
         }
-      ret = mount(p->dev_path, p->mnt_path, "littlefs", 0, "autoformat");
+      usleep(20000);
     }
 
   if (ret < 0)
     {
-      int err = errno;
-      if (err == EBUSY)
-        {
-          g_active_part = part;
-          return 0;
-        }
-
-      if (err == ENOMEM)
+      if (last_err == ENOMEM)
         {
           struct mallinfo mi = mallinfo();
           printf("[STORAGE] ERROR: mount(%s) ENOMEM (heap free=%d B, largest=%d B)\n",
@@ -166,8 +167,8 @@ static int storage_mount_locked(uint8_t part)
         }
 
       printf("[STORAGE] ERROR: mount(%s) autoformat failed (errno=%d) - preserving flash data (no forceformat)\n",
-             p->dev_path, err);
-      return -err;
+             p->dev_path, last_err);
+      return -last_err;
     }
 
   g_active_part = part;
@@ -277,6 +278,15 @@ static void storage_write_item_locked(const struct storage_item_s *item)
       g_active_fd = open(p->file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
       if (g_active_fd < 0)
         {
+          storage_close_and_unmount_locked();
+          usleep(20000);
+          if (storage_mount_locked(item->part) == 0)
+            {
+              g_active_fd = open(p->file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+            }
+        }
+      if (g_active_fd < 0)
+        {
           printf("[STORAGE] ERROR: open(%s, APPEND) failed (errno=%d) - preserving existing data\n",
                  p->file_path, errno);
           storage_close_and_unmount_locked();
@@ -315,6 +325,7 @@ static void storage_write_item_locked(const struct storage_item_s *item)
         }
 
       size_t done = 0;
+      bool write_retried = false;
       while (done < item->len)
         {
           ssize_t w = write(g_active_fd, &item->data[done], item->len - done);
@@ -323,6 +334,20 @@ static void storage_write_item_locked(const struct storage_item_s *item)
               if (errno == EINTR)
                 {
                   continue;
+                }
+              printf("[STORAGE] WARN: write(%s) err=%d at %u/%u B\n",
+                     p->file_path, errno, (unsigned)done, (unsigned)item->len);
+              if (!write_retried)
+                {
+                  write_retried = true;
+                  close(g_active_fd);
+                  g_active_fd = -1;
+                  usleep(10000);
+                  g_active_fd = open(p->file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+                  if (g_active_fd >= 0)
+                    {
+                      continue;
+                    }
                 }
               break;
             }

@@ -107,7 +107,8 @@ FAR struct spi_dev_s *stm32wl5_spibus_initialize(int bus);
 #define ADC_MAX_COUNTS      4096.0f
 
 /* ADC1 voltage divider (Sheet 6): R_top = 1.1k, R_bot = 931R -> V_in = V_pin * (2031 / 931) */
-#define ADC1_VDIV_SLOPE     ((1100.0f + 931.0f) / 931.0f)
+#define ADC1_VDIV_SLOPE       ((1100.0f + 931.0f) / 931.0f)
+#define ADC_BAT_MON_OFFSET_V  0.05f /* +0.05 V multimeter calibration offset for CH00 */
 
 /* ADC2 shunt current amps (Sheets 1-3): LMP8640-T (Gain = 20 V/V) + 25mR shunt -> 0.500 V/A */
 #define LMP8640_CURR_SLOPE  (1.0f / (20.0f * 0.025f))
@@ -305,7 +306,7 @@ static volatile bool   g_camera_capture_active = false;
 static const struct adc_channel_cfg_s
 g_adc1_cfg[ADS7953_CHANNELS] =
 {
-  { "ADC_BAT_MON",    CHANNEL_TYPE_VOLT,       "V",  ADC1_VDIV_SLOPE, 0.0f, false },
+  { "ADC_BAT_MON",    CHANNEL_TYPE_VOLT,       "V",  ADC1_VDIV_SLOPE, ADC_BAT_MON_OFFSET_V, false },
   { "TOTAL_SOLAR_V",  CHANNEL_TYPE_SOLAR_V,    "V",  ADC1_VDIV_SLOPE, 0.0f, false },
   { "RAW_VOLT",       CHANNEL_TYPE_VOLT,       "V",  ADC1_VDIV_SLOPE, 0.0f, false },
   { "SP5_VOLT",       CHANNEL_TYPE_SOLAR_V,    "V",  ADC1_VDIV_SLOPE, 0.0f, false },
@@ -1923,9 +1924,9 @@ static size_t camera_capture_via_lpuart1(void)
   storage_reset_last_final_stats(STORAGE_PART_CAM_RGB);
   storage_reset_last_final_stats(STORAGE_PART_CAM_NIR);
 
-  /* Pre-mount, 128B-align, and open CAM RGB BEFORE powering MSN board so
-   * LittleFS mount latency never delays the MSN->0xCA handshake or drops
-   * live 115200 bps JPEG bytes on LPUART1. Hold mount across the ~8s camera boot. */
+  /* Flush any pending HK writes/mounts BEFORE pre-mounting CAM RGB so
+   * LittleFS mount latency never delays handshake or drops LPUART1 bytes. */
+  storage_rb_flush();
   storage_set_hold_mount(true);
   int rgb_prep_ret = storage_prepare_partition(STORAGE_PART_CAM_RGB, true, NULL);
   if (rgb_prep_ret < 0)
@@ -2428,6 +2429,13 @@ static size_t camera_capture_via_lpuart1(void)
       long flash_sz1 = (rgb_file_sz > 0) ? rgb_file_sz : 0;
       long flash_sz2 = (nir_file_sz > 0) ? nir_file_sz : 0;
 
+      if ((photo1_len >= 4 || photo2_len >= 4) &&
+          rgb_written == 0 && nir_written == 0)
+        {
+          printf("[OBC] ERROR: Camera bytes received over UART but 0 B written to flash!\n");
+          return 0;
+        }
+
       if ((photo1_len >= 4 || flash_sz1 >= 4) && (photo2_len >= 4 || flash_sz2 >= 4))
         {
           printf("[OBC] Received 2 images successfully (img1=%ld B, img2=%ld B) -> stored to flash\n",
@@ -2519,14 +2527,15 @@ static int ensure_named_partition_mounted(const char *dev, const char *mnt)
     }
 
   int ret = mount(dev, mnt, "littlefs", 0, "autoformat");
-  if (ret < 0 && errno == ENOMEM)
+  if (ret < 0 && errno != EBUSY && errno != EEXIST && errno != ENOTDIR)
     {
-      /* Flush storage daemon & sweep-unmount any active LittleFS mounts to free heap */
+      /* Flush storage daemon, sweep-unmount any active LittleFS mounts, and retry once */
       storage_rb_flush();
       for (size_t i = 0; i < sizeof(g_flash_parts) / sizeof(g_flash_parts[0]); i++)
         {
           umount(g_flash_parts[i].mnt_path);
         }
+      usleep(20000);
       ret = mount(dev, mnt, "littlefs", 0, "autoformat");
     }
 
@@ -3240,6 +3249,7 @@ static size_t mission_capture_via_lpuart1(storage_part_t part, bool use_5v_rail,
 {
   g_camera_capture_active = true;
   storage_reset_last_final_stats(part);
+  storage_rb_flush();
   storage_set_hold_mount(true);
   int prep_ret = storage_prepare_partition(part, true, NULL);
   if (prep_ret < 0)
@@ -3526,14 +3536,22 @@ static size_t mission_capture_via_lpuart1(storage_part_t part, bool use_5v_rail,
   storage_rb_flush();
 
   close(fd);
+  size_t flash_written = storage_get_last_final_written(part);
   printf("[OBC] %s Captured %u B (%s) -> flash +%u B (total file=%ld B in %s). Power OFF.\n",
          tag, (unsigned)total_rx,
          footer_done ? "FF D9 footer" : "timeout",
-         (unsigned)storage_get_last_final_written(part),
+         (unsigned)flash_written,
          storage_get_last_final_filesize(part), out_path);
   if (use_5v_rail) obc_msn_power(false); else obc_msn_power_3v3_only(false);
   g_camera_capture_active = false;
-  return total_queued;
+  if (total_rx > 0 && flash_written == 0)
+    {
+      printf("[OBC] %s ERROR: received %u B over UART but 0 B written to flash!\n",
+             tag, (unsigned)total_rx);
+      return 0;
+    }
+  (void)total_queued;
+  return flash_written;
 }
 
 static size_t epdm_capture_via_lpuart1(void)
@@ -5482,12 +5500,16 @@ static void process_ground_commands(void)
                 SHARED_DPM_MSG->len > 0U &&
                 SHARED_DPM_MSG->len <= DPM_MSG_MAX_LEN)
               {
-                uint8_t dpm_buf[DPM_MSG_MAX_LEN];
+                uint8_t dpm_buf[DPM_MSG_MAX_LEN + 1U];
+                char dpm_txt[DPM_MSG_MAX_LEN + 1U];
                 uint16_t dlen = SHARED_DPM_MSG->len;
                 for (uint16_t di = 0; di < dlen; di++)
                   {
-                    dpm_buf[di] = SHARED_DPM_MSG->data[di];
+                    uint8_t ch = SHARED_DPM_MSG->data[di];
+                    dpm_buf[di] = ch;
+                    dpm_txt[di] = (ch >= 0x20U && ch <= 0x7EU) ? (char)ch : '.';
                   }
+                dpm_txt[dlen] = '\0';
                 if (storage_rb_push(STORAGE_PART_DPM,
                                     STORAGE_FLAG_APPEND | STORAGE_FLAG_FINAL,
                                     dpm_buf, dlen) == 0)
@@ -5495,8 +5517,8 @@ static void process_ground_commands(void)
                     storage_rb_flush();
                     dpm_ok = true;
                   }
-                printf("[OBC_MAIN] [DIGIPEATER] Stored %u B in /dev/dpm (%s)\n",
-                       (unsigned)dlen, dpm_ok ? "OK" : "FAIL");
+                printf("[OBC_MAIN] [DIGIPEATER] RX (%u B): \"%s\" -> Stored in /dev/dpm (%s)\n",
+                       (unsigned)dlen, dpm_txt, dpm_ok ? "OK" : "FAIL");
               }
             SHARED_FLASH_REQ->seq = dpm_ok ? 1 : 0;
             ipcc_m4_send(IPCC_CH_COMMAND);

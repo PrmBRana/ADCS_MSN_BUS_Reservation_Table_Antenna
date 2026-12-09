@@ -921,6 +921,11 @@ int main(void) {
                     if (!is_telecommand && !is_burst_req) {
                         if (g_digipeater_mode && plen > 0) {
                             uint16_t dlen = (plen > DPM_MSG_MAX_LEN) ? DPM_MSG_MAX_LEN : plen;
+                            char dpm_rx[DPM_MSG_MAX_LEN + 1U];
+                            memcpy(dpm_rx, pl, dlen);
+                            dpm_rx[dlen] = '\0';
+                            uart1_printf("[M0+ DIGIPEATER] RX from %s (%u B): \"%s\"\r\n",
+                                         src_cs, dlen, dpm_rx);
                             memcpy((void *)SHARED_DPM_MSG->data, pl, dlen);
                             SHARED_DPM_MSG->len   = dlen;
                             SHARED_DPM_MSG->magic = DPM_MSG_MAGIC;
@@ -1219,7 +1224,7 @@ int main(void) {
                                 Satellite_Send_Ack_Completed(SAT_MISSION_CAM_RGB);
                             }
                         } else if (is_cam_on_cmd) {
-                            uart1_puts("\r\n>>> [M0+] REAL CAM CAPTURE ('MSN' + 0xCA -> ADCS -> FLASH CAM) <<<\r\n");
+                            uart1_puts("\r\n[M0+] CAM CAPTURE\r\n");
                             /* 1. Send ACK Accepted to Ground Station (twice in GMSK) */
                             Satellite_Send_Ack_Accepted(SAT_MISSION_CAM_RGB);
 
@@ -1246,17 +1251,17 @@ int main(void) {
                                     CPU2_Delay_Ms(20);
                                 }
                                 if (m4_captured && SHARED_FLASH_REQ->seq == 1) {
-                                    uart1_puts("[M0+] M4 IPCC ACK: Camera Photo Stored in Flash CAM Partition!\r\n");
+                                    uart1_puts("[M0+] CAM stored OK\r\n");
                                     /* 4. Send ACK Completed to GS */
                                     Satellite_Send_Ack_Completed(SAT_MISSION_CAM_RGB);
                                 } else {
-                                    uart1_puts("[M0+] Camera data NOT arrived (timeout) -> NACK (0xEE 0x05)\r\n");
+                                    uart1_puts("[M0+] CAM timeout -> NACK\r\n");
                                     Satellite_Send_Nack(SAT_ERR_DATA_MISSING, SAT_MISSION_CAM_RGB);
                                 }
                                 m4_ack_already_handled = true;
                             }
                         } else if (is_erase_cmd) {
-                            uart1_puts("\r\n>>> [M0+] ERASE FLASH COMMAND -> FORWARDING TO M4 <<<\r\n");
+                            uart1_puts("\r\n[M0+] ERASE -> M4\r\n");
                             Satellite_Send_Ack_Accepted(SAT_MISSION_HK);
                             Satellite_GMSK_Release();
                             SHARED_FLASH_REQ->seq = 0;
@@ -1281,6 +1286,8 @@ int main(void) {
                             }
                         } else if (dpm_cmd == 1 || dpm_cmd == 2) {
                             g_digipeater_mode = (dpm_cmd == 1);
+                            uart1_printf("[M0+ DIGIPEATER] Mode %s\r\n",
+                                         g_digipeater_mode ? "ON" : "OFF");
                             Satellite_Send_Ack_Accepted(SAT_MISSION_DIGIPEATER);
                             Satellite_Send_Ack_Completed(SAT_MISSION_DIGIPEATER);
                             m4_ack_already_handled = true;
@@ -1300,7 +1307,9 @@ int main(void) {
                                 uint16_t dlen = (SHARED_DPM_MSG->len > DPM_MSG_MAX_LEN) ? DPM_MSG_MAX_LEN : SHARED_DPM_MSG->len;
                                 memcpy(dpm_tx, (const void *)SHARED_DPM_MSG->data, dlen);
                                 dpm_tx[dlen] = '\0';
+                                uart1_printf("[M0+ DIGIPEATER] TX (%u B): \"%s\"\r\n", dlen, dpm_tx);
                                 Satellite_Send_AX25_String(dpm_tx);
+                                uart1_puts("[M0+ DIGIPEATER] TX complete\r\n");
                             }
                             m4_ack_already_handled = true;
                         } else if (is_adcs_cmd || is_epdm_cmd) {
@@ -1385,16 +1394,16 @@ int main(void) {
                         }
                         /* Wait for M4 to confirm all streaming/flash tasks are finished via IPCC */
                         if (!m4_ack_already_handled && payload_len >= 8 && payload_ptr[0] == 0x53) {
-                            uart1_puts("\r\n>>> [M0+] ALL PACKETS SENT. WAITING FOR M4 IPCC ACK TO COMPLETE MISSION... <<<\r\n");
+                            uart1_puts("\r\n[M0+] Wait M4 ACK...\r\n");
                             uint32_t ack_wait_start = HAL_GetTick();
                             while (!ipcc_m0_received(IPCC_CH_COMMAND) && (HAL_GetTick() - ack_wait_start) < 6000UL) {
                                 CPU2_Delay_Ms(10);
                             }
                             if (ipcc_m0_received(IPCC_CH_COMMAND)) {
                                 ipcc_m0_clear(IPCC_CH_COMMAND);
-                                uart1_puts(">>> [M0+] M4 IPCC ACK CONFIRMED: M4 completed all operations! <<<\r\n");
+                                uart1_puts("[M0+] M4 ACK OK\r\n");
                             } else {
-                                uart1_puts(">>> [M0+] M4 IPCC ACK wait finished (timeout reached). <<<\r\n");
+                                uart1_puts("[M0+] M4 ACK timeout\r\n");
                             }
                         }
                     }
