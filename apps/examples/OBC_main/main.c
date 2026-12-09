@@ -5358,10 +5358,8 @@ static void process_ground_commands(void)
                  rx_cmd.cmd[2] == 0x1D &&
                  (rx_cmd.cmd[3] == 0xD3 || rx_cmd.cmd[3] == 0xD4))
           {
-            printf("[OBC_MAIN] FM2 LittleFS read via command disabled; use ADCS NSH (flash_lfs read <part>)\n");
-            (void)download_fm2_from_msn_bus;
-            (void)cmd_addr;
-            SHARED_FLASH_REQ->seq = 0;
+            bool fm2_ok = download_fm2_from_msn_bus(rx_cmd.cmd, cmd_addr);
+            SHARED_FLASH_REQ->seq = fm2_ok ? 1 : 0;
             ipcc_m4_send(IPCC_CH_COMMAND);
           }
         else if (rx_cmd.cmd[1] == CMD_TYPE_HK &&
