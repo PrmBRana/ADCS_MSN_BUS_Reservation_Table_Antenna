@@ -38,7 +38,7 @@
  * External Function Prototypes
  ****************************************************************************/
 
-extern int littlefs_main(int argc, char *argv[]);
+extern int storage_daemon_main(int argc, char *argv[]);
 extern int obc_main_main(int argc, char *argv[]);
 extern void obc_ant_deploy_boot_check(void);
 
@@ -134,7 +134,7 @@ int launcher_main(int argc, char *argv[])
   /* 3. Launch LittleFS Storage Consumer Task (Stack: 2560 B, Priority: 90 < obc_main 110
    *    so obc_main immediately preempts after every single 256 B flash slot to drain LPUART1) */
   printf("[LAUNCHER] Spawning LittleFS storage daemon...\n");
-  littlefs_pid = task_create("littlefs", 90, 2560, littlefs_main, NULL);
+  littlefs_pid = task_create("littlefs", 90, 2560, storage_daemon_main, NULL);
   if (littlefs_pid < 0)
     {
       printf("[LAUNCHER] ERROR: Failed to start LittleFS daemon (ret: %d, errno: %d)\n", littlefs_pid, errno);

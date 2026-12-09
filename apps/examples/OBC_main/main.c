@@ -1543,20 +1543,30 @@ static uint32_t cam_elapsed_ms(const struct timespec *from)
 static void push_cam_chunk_to_rb(uint32_t frame_id, const uint8_t *data,
                                  uint16_t len, uint8_t is_last, uint8_t is_meta)
 {
-  struct image_chunk_s chunk;
-  memset(&chunk, 0, sizeof(chunk));
-  if (data != NULL && len > 0)
+  storage_part_t part = (frame_id == 2) ? STORAGE_PART_CAM_NIR
+                                        : STORAGE_PART_CAM_RGB;
+  uint8_t flags = STORAGE_FLAG_APPEND;
+  uint16_t clen = len;
+
+  if (data == NULL)
     {
-      if (len > CHUNK_SIZE)
-        {
-          len = CHUNK_SIZE;
-        }
-      memcpy(chunk.data, data, len);
+      clen = 0;
     }
-  chunk.len      = len;
-  chunk.frame_id = frame_id;
-  chunk.is_last  = is_last;
-  chunk.is_meta  = is_meta;
+  else if (clen > CHUNK_SIZE)
+    {
+      clen = CHUNK_SIZE;
+    }
+
+  if (is_meta)
+    {
+      flags |= STORAGE_FLAG_ALIGN128;
+      clen   = 0;
+    }
+
+  if (is_last)
+    {
+      flags |= STORAGE_FLAG_FINAL;
+    }
 
   /* Push burst chunk to ring buffer; let dedicated littlefs daemon (PID 4)
    * write to Flash on its own stack — NEVER mount/write on obc_main's stack! */
@@ -1564,7 +1574,7 @@ static void push_cam_chunk_to_rb(uint32_t frame_id, const uint8_t *data,
   int wret = -1;
   while (retries-- > 0)
     {
-      wret = rb_write(&chunk);
+      wret = storage_rb_push(part, flags, data, clen);
       if (wret == 0)
         {
           break;

@@ -443,11 +443,11 @@ int storage_rb_push(storage_part_t part, uint8_t flags,
     {
       if (sem_trywait(&g_storage_space_sem) < 0)
         {
-          struct storage_item_s tmp;
-          if (storage_rb_pop_nowait(&tmp) == 0)
+          static struct storage_item_s s_standalone_tmp;
+          if (storage_rb_pop_nowait(&s_standalone_tmp) == 0)
             {
               nxmutex_lock(&g_flash_io_lock);
-              storage_write_item_locked(&tmp);
+              storage_write_item_locked(&s_standalone_tmp);
               nxmutex_unlock(&g_flash_io_lock);
             }
           if (sem_trywait(&g_storage_space_sem) < 0)
@@ -696,6 +696,13 @@ int storage_consumer_run(void)
 
   g_consumer_running = false;
   return 0;
+}
+
+int storage_daemon_main(int argc, char *argv[])
+{
+  (void)argc;
+  (void)argv;
+  return storage_consumer_run();
 }
 
 /* ========================================================================= */

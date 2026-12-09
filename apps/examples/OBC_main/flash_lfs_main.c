@@ -23,6 +23,9 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef CONFIG_EXAMPLES_OBC_MAIN
+#  include "ring_buffer.h"
+#endif
 
 struct lfs_part_info_s
 {
@@ -240,6 +243,10 @@ int main(int argc, FAR char *argv[])
     {
       max_bytes = (size_t)strtoul(argv[3], NULL, 0);
     }
+
+#ifdef CONFIG_EXAMPLES_OBC_MAIN
+  storage_rb_flush();
+#endif
 
   if (strcmp(argv[2], "all") == 0)
     {

@@ -81,6 +81,7 @@ int  storage_prepare_partition(storage_part_t part, bool align128,
 void storage_set_hold_mount(bool hold); /* Keep pre-mounted partition active during capture wait */
 void storage_rb_flush(void);         /* Drain queue & unmount active part    */
 int  storage_consumer_run(void);     /* Dedicated storage daemon main loop   */
+int  storage_daemon_main(int argc, char *argv[]);
 storage_part_t storage_get_active_part(void);
 void   storage_reset_last_final_stats(storage_part_t part);
 size_t storage_get_last_final_written(storage_part_t part);
