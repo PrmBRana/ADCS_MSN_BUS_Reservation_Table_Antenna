@@ -41,6 +41,16 @@ namespace OpenBirdsOperation
             {
                 dgv.Columns.Add(pktCol);
             }
+            dgv.Dock = DockStyle.Fill;
+            dgv.ScrollBars = ScrollBars.Both;
+            dgv.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            if (dgv.Columns.Count >= 4)
+            {
+                dgv.Columns[0].FillWeight = 28f;
+                dgv.Columns[1].FillWeight = 44f;
+                dgv.Columns[2].FillWeight = 10f;
+                dgv.Columns[3].FillWeight = 18f;
+            }
             dgv.CellDoubleClick += DataGridView_AnyCellDoubleClick;
             dgv.CellValueChanged += DataGridView_AnyCellValueChanged;
         }

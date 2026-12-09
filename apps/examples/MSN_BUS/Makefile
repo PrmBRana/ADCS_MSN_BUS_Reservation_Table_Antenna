@@ -22,13 +22,13 @@ include $(APPDIR)/Make.defs
 
 # MSN_BUS built-in application info
 
-PROGNAME  = $(CONFIG_EXAMPLES_MSN_BUS_PROGNAME) littlefs
-PRIORITY  = $(CONFIG_EXAMPLES_MSN_BUS_PRIORITY) 100
-STACKSIZE = $(CONFIG_EXAMPLES_MSN_BUS_STACKSIZE) 3072
+PROGNAME  = $(CONFIG_EXAMPLES_MSN_BUS_PROGNAME) littlefs start
+PRIORITY  = $(CONFIG_EXAMPLES_MSN_BUS_PRIORITY) 100 100
+STACKSIZE = $(CONFIG_EXAMPLES_MSN_BUS_STACKSIZE) 3072 3072
 MODULE    = $(CONFIG_EXAMPLES_MSN_BUS)
 
 # MSN_BUS Mission Bus Controller Application
 
-MAINSRC = MSN_BUS_main.c flash_lfs_main.c
+MAINSRC = MSN_BUS_main.c flash_lfs_main.c adcs_start_main.c
 
 include $(APPDIR)/Application.mk

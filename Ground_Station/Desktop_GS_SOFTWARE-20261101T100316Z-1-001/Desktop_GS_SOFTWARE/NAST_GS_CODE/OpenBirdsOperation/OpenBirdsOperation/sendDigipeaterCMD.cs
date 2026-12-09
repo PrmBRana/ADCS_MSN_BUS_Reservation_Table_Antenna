@@ -322,7 +322,6 @@ namespace OpenBirdsOperation
                 DateTime dt = DateTime.Now;
                 string time = dt.ToString("yyyy/MM/dd HH:mm:ss");
 
-                this.rTBox_digipeater_raw_data.Focus();
                 this.rTBox_digipeater_raw_data.AppendText($"#({time}) DP-TX [{Encoding.UTF8.GetByteCount(message)}/128 B] {source_call_sign}>{destination_call_sign},{call_sign_path}: {message}\n\n");
             }
             else

@@ -4309,12 +4309,43 @@ static bool forward_fm2_erase_to_msn_bus(const uint8_t *cmd13)
         }
     }
 
+  bool erase_ok = false;
   if (hs_ok)
     {
       usleep(30000);
+      tcflush(fd, TCIFLUSH);
       write(fd, cmd13, CMD_PAYLOAD_LEN);
-      usleep(100000);
-      printf("[OBC_MAIN] [FM2 ERASE] Sent 13B command to MSN_BUS OK\n");
+      printf("[OBC_MAIN] [FM2 ERASE] Sent 13B command to MSN_BUS, waiting up to 15s for erase ACK...\n");
+
+      struct timespec er_t0;
+      clock_gettime(CLOCK_MONOTONIC, &er_t0);
+      while (cam_elapsed_ms(&er_t0) < 15000)
+        {
+          if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
+          struct pollfd pfd = { .fd = fd, .events = POLLIN };
+          if (poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN))
+            {
+              uint8_t resp = 0;
+              if (read(fd, &resp, 1) == 1)
+                {
+                  if (resp == 0xAC)
+                    {
+                      erase_ok = true;
+                      printf("[OBC_MAIN] [FM2 ERASE] MSN_BUS erase ACK (0xAC) received\n");
+                      break;
+                    }
+                  else if (resp == 0xEE)
+                    {
+                      printf("[OBC_MAIN] [FM2 ERASE] MSN_BUS erase NACK (0xEE)\n");
+                      break;
+                    }
+                }
+            }
+        }
+      if (!erase_ok)
+        {
+          printf("[OBC_MAIN] [FM2 ERASE] MSN_BUS erase ACK timeout/fail\n");
+        }
     }
   else
     {
@@ -4323,7 +4354,7 @@ static bool forward_fm2_erase_to_msn_bus(const uint8_t *cmd13)
 
   close(fd);
   obc_msn_power(false);
-  return hs_ok;
+  return hs_ok && erase_ok;
 }
 
 static bool msn_lpuart1_handshake_open(int *out_fd)

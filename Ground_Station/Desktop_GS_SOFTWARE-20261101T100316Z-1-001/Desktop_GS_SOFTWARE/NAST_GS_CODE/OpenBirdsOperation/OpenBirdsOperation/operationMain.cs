@@ -753,6 +753,34 @@ namespace OpenBirdsOperation
             InitReservationTimeControls();
             SyncQuickEditFieldsFromCommandHex(true);
 
+            // Replace ARDC logo with S2S-2 logo
+            try
+            {
+                if (pictureBox3 != null)
+                {
+                    string[] logoCandidates = new[]
+                    {
+                        Path.Combine(Application.StartupPath, "Images", "s2s_logo.png"),
+                        Path.Combine(Application.StartupPath, "OpenBirdsOperation", "Images", "s2s_logo.png"),
+                        Path.Combine(Application.StartupPath, "..", "..", "Images", "s2s_logo.png"),
+                        Path.Combine(Application.StartupPath, "..", "..", "..", "Images", "s2s_logo.png")
+                    };
+                    Image s2sImg = null;
+                    foreach (string p in logoCandidates)
+                    {
+                        if (File.Exists(p))
+                        {
+                            s2sImg = Image.FromFile(p);
+                            break;
+                        }
+                    }
+                    pictureBox3.Image = s2sImg;
+                    pictureBox3.InitialImage = s2sImg;
+                    pictureBox3.SizeMode = PictureBoxSizeMode.Zoom;
+                }
+            }
+            catch { }
+
             try
             {
                 string folderPathAddr = ResolveStorageDir("ADDRESS_DETAILS");
@@ -1102,7 +1130,6 @@ namespace OpenBirdsOperation
                 string time = dt.ToString("yyyy/MM/dd HH:mm:ss");
 
                 //            RxDataTextBox.Text += "#(" + time + ")" + " CMD: " + Sending_command + "\n";
-                this.RxDataTextBox.Focus();
                 this.RxDataTextBox.AppendText("#(" + time + ")" + " CMD: " + Sending_command + "\n\n\n\n");
 
                 await Task.Delay(500);
@@ -2147,8 +2174,6 @@ namespace OpenBirdsOperation
         private delegate void AddRxDataDelegate(string data);
         private void AddRxData(string data)
         {
-
-            this.RxDataTextBox.Focus();
             this.RxDataTextBox.AppendText(data);
             receivedPacketNumber += (data.Split('\n').Length - 1);
             RefreshRxCounterLabel();
@@ -3451,7 +3476,7 @@ namespace OpenBirdsOperation
                     cmbAddrPreset.SelectedIndex = matchIdx;
                 }
             }
-            if (numSkipPackets != null && (forceUpdateSkip || !numSkipPackets.Focused))
+            if (numSkipPackets != null && (forceUpdateSkip || (!numSkipPackets.Focused && !numSkipPackets.ContainsFocus)))
             {
                 uint skip = matchIdx > 0 ? ((addr - baseAddr) / PacketByteStride) : 0u;
                 decimal v = Math.Min(numSkipPackets.Maximum, Math.Max(numSkipPackets.Minimum, (decimal)skip));
@@ -3506,7 +3531,7 @@ namespace OpenBirdsOperation
                 }
                 SelectMatchingAddressPresetAndSkip(addr, forceOverwriteInputs);
 
-                if (numPacketCount != null && (forceOverwriteInputs || !numPacketCount.Focused))
+                if (numPacketCount != null && (forceOverwriteInputs || (!numPacketCount.Focused && !numPacketCount.ContainsFocus)))
                 {
                     decimal v = Math.Min(numPacketCount.Maximum, Math.Max(numPacketCount.Minimum, (decimal)pkts));
                     if (numPacketCount.Value != v) numPacketCount.Value = v;
@@ -4061,6 +4086,14 @@ namespace OpenBirdsOperation
 
         private void btnApplyCmdParams_Click(object sender, EventArgs e)
         {
+            byte[] curBytes = ParseCommandHexBytes();
+            if (curBytes != null && IsReservationCapableCommand(curBytes) &&
+                chkRsvAfterTime != null && chkRsvAfterTime.Checked)
+            {
+                ApplyReservationTimeToCommand();
+                return;
+            }
+
             if (txtStartAddr != null)
             {
                 if (!TryParseHexAddress(txtStartAddr.Text, out uint addr))
@@ -4078,7 +4111,10 @@ namespace OpenBirdsOperation
                 {
                     txtStartAddr.Text = addr.ToString("X8");
                     txtStartAddr.BackColor = SystemColors.Window;
-                    EnsurePartitionDownloadCommand(addr, false);
+                    if (addr != 0u)
+                    {
+                        EnsurePartitionDownloadCommand(addr, false);
+                    }
                     SelectMatchingAddressPresetAndSkip(addr, true);
                 }
                 finally
