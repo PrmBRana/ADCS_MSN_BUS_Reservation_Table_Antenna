@@ -1928,7 +1928,7 @@ static size_t camera_capture_via_lpuart1(void)
   printf("\n[OBC] Power ON: PA0(5V), PA12(3V3), PC13(MSN) (Camera)\n");
   obc_msn_power(true);
 
-  int fd = open(CAM_UART_DEV, O_RDWR | O_NOCTTY);
+  int fd = open(CAM_UART_DEV, O_RDWR | O_NOCTTY | O_NONBLOCK);
   if (fd < 0)
     {
       printf("[OBC] Error: UART %s open failed (errno=%d)\n", CAM_UART_DEV, errno);
@@ -1951,6 +1951,8 @@ static size_t camera_capture_via_lpuart1(void)
           tio.c_cflag &= ~CSTOPB;
           tio.c_cflag &= ~CSIZE;
           tio.c_cflag |= CS8;
+          tio.c_cc[VMIN]  = 0;
+          tio.c_cc[VTIME] = 0;
           tcsetattr(fd, TCSANOW, &tio);
         }
 
