@@ -3887,6 +3887,7 @@ static void seek_ptr_load_once(void)
   g_seek_ptr_loaded = true;
 
   storage_rb_flush();
+  bool seek_valid = false;
   if (ensure_named_partition_mounted("/dev/seek_ptr", "/mnt/seek_ptr") >= 0)
     {
       int fd = open("/mnt/seek_ptr/seek.bin", O_RDONLY);
@@ -3898,6 +3899,7 @@ static void seek_ptr_load_once(void)
             {
               g_seek_ptr = tmp;
               g_seek_ptr.read_offset = g_seek_ptr.read_index * (uint32_t)sizeof(struct rsv_entry_s);
+              seek_valid = true;
             }
           close(fd);
         }
@@ -3918,8 +3920,9 @@ static void seek_ptr_load_once(void)
                 {
                   g_seek_ptr.total_entries = actual;
                 }
-              if (g_seek_ptr.read_index > g_seek_ptr.total_entries)
+              if (!seek_valid || g_seek_ptr.read_index > g_seek_ptr.total_entries)
                 {
+                  /* Never replay old rsv_table entries if seek.bin was missing/erased */
                   g_seek_ptr.read_index  = g_seek_ptr.total_entries;
                   g_seek_ptr.read_offset = g_seek_ptr.read_index * (uint32_t)sizeof(struct rsv_entry_s);
                 }
@@ -3979,14 +3982,14 @@ static bool rsv_enqueue_command(const uint8_t *cmd13, uint32_t delay_sec)
 
           if (wr == (ssize_t)sizeof(ent))
             {
+              /* Always point seek_ptr to the latest queued command */
+              g_seek_ptr.read_index    = seq_id;
+              g_seek_ptr.read_offset   = seq_id * (uint32_t)sizeof(struct rsv_entry_s);
               g_seek_ptr.total_entries = seq_id + 1U;
               seek_ptr_save();
-              if (g_seek_ptr.read_index == seq_id)
-                {
-                  g_rsv_head_ent   = ent;
-                  g_rsv_head_idx   = seq_id;
-                  g_rsv_head_valid = true;
-                }
+              g_rsv_head_ent   = ent;
+              g_rsv_head_idx   = seq_id;
+              g_rsv_head_valid = true;
               g_rsv_last_log_up = now_up;
               flash_ok = true;
               printf("[OBC_MAIN] [RSV] Queued #%lu (priority=%lu) runs after %s (%lu s) -> target_up=%lu s | seek_read_idx=%lu/%lu\n",
