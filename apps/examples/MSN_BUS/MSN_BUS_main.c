@@ -2211,8 +2211,7 @@ int main(int argc, FAR char *argv[])
                           }
                         else if (op0 == 0x1Du && (op1 == 0xD3u || op1 == 0xD4u))
                           {
-                            Debug_Printf("[MSN/FM2] LittleFS read via command disabled; use NSH (flash_lfs read <part>)\r\n");
-                            (void)msn_handle_fm2_download;
+                            msn_handle_fm2_download(cmd_frame);
                           }
                         else
                           {
