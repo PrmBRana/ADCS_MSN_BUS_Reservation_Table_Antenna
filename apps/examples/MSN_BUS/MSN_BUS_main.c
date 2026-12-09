@@ -313,17 +313,41 @@ static bool msn_uart7_read_exact(uint8_t *buf, size_t len, uint32_t timeout_ms)
   return (got == len);
 }
 
+static void msn_unmount_all_parts(void)
+{
+  for (size_t i = 0; i < sizeof(g_msn_flash_parts) / sizeof(g_msn_flash_parts[0]); i++)
+    {
+      umount(g_msn_flash_parts[i].mnt_path);
+    }
+}
+
 static void msn_handle_fm2_erase(uint8_t d_byte, uint8_t f_byte, const uint8_t *cmd13)
 {
   uint8_t ack = 0xEEu;
-  const struct msn_flash_part_s *part = msn_find_fm2_part(d_byte, f_byte);
+  uint8_t lookup_f = f_byte;
+  if (d_byte == 0xD4u && f_byte == 0xF5u)
+    {
+      lookup_f = 0xF6u; /* 1E D4 F5 = ERASE CAM-NIR */
+    }
+  else if (d_byte == 0xD4u && f_byte == 0xF6u)
+    {
+      lookup_f = 0xF5u; /* 1E D4 F6 = ERASE CAM-RGB */
+    }
+
+  const struct msn_flash_part_s *part = msn_find_fm2_part(d_byte, lookup_f);
   if (part != NULL)
     {
       msn_backup_close();
       mkdir("/mnt", 0777);
       mkdir(part->mnt_path, 0777);
       umount(part->mnt_path);
-      if (mount(part->dev_path, part->mnt_path, "littlefs", 0, "forceformat") == 0)
+      int ret = mount(part->dev_path, part->mnt_path, "littlefs", 0, "forceformat");
+      if (ret < 0)
+        {
+          msn_unmount_all_parts();
+          ret = mount(part->dev_path, part->mnt_path, "littlefs", 0, "forceformat");
+        }
+      if (ret == 0)
         {
           umount(part->mnt_path);
           ack = 0xACu;
@@ -341,7 +365,8 @@ static void msn_handle_fm2_erase(uint8_t d_byte, uint8_t f_byte, const uint8_t *
     }
   if (g_fd_uart7 >= 0)
     {
-      uart_write_all(g_fd_uart7, &ack, 1u, 100u);
+      uint8_t ack3[3] = { ack, ack, ack };
+      uart_write_all(g_fd_uart7, ack3, 3u, 200u);
     }
 }
 
@@ -412,8 +437,13 @@ static void msn_handle_fm2_download(const uint8_t *cmd13)
   msn_backup_close();
   mkdir("/mnt", 0777);
   mkdir(part->mnt_path, 0777);
-  if (mount(part->dev_path, part->mnt_path, "littlefs", 0, "autoformat") < 0 &&
-      errno != EBUSY && errno != EEXIST)
+  int mret = mount(part->dev_path, part->mnt_path, "littlefs", 0, "autoformat");
+  if (mret < 0 && errno != EBUSY && errno != EEXIST)
+    {
+      msn_unmount_all_parts();
+      mret = mount(part->dev_path, part->mnt_path, "littlefs", 0, "autoformat");
+    }
+  if (mret < 0 && errno != EBUSY && errno != EEXIST)
     {
       uart_write_all(g_fd_uart7, cnt_hdr, 2u, 100u);
       return;

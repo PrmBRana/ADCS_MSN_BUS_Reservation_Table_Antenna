@@ -2515,8 +2515,12 @@ static int ensure_named_partition_mounted(const char *dev, const char *mnt)
   int ret = mount(dev, mnt, "littlefs", 0, "autoformat");
   if (ret < 0 && errno == ENOMEM)
     {
-      /* Free idle camera LittleFS mounts (~3-4 KB heap) and retry */
-      unmount_camera_partitions();
+      /* Flush storage daemon & sweep-unmount any active LittleFS mounts to free heap */
+      storage_rb_flush();
+      for (size_t i = 0; i < sizeof(g_flash_parts) / sizeof(g_flash_parts[0]); i++)
+        {
+          umount(g_flash_parts[i].mnt_path);
+        }
       ret = mount(dev, mnt, "littlefs", 0, "autoformat");
     }
 
@@ -4266,75 +4270,27 @@ static bool erase_single_flash_partition(const struct flash_part_desc_s *part)
   return false;
 }
 
+static bool msn_lpuart1_handshake_open(int *out_fd);
+
 static bool forward_fm2_erase_to_msn_bus(const uint8_t *cmd13)
 {
   printf("[OBC_MAIN] [FM2 ERASE] Forwarding %02X %02X %02X to MSN_BUS (ADCS/EPDM/CAM)...\n",
          cmd13[2], cmd13[3], cmd13[4]);
-  obc_msn_power(true);
-  int fd = open(CAM_UART_DEV, O_RDWR | O_NOCTTY);
-  if (fd < 0)
-    {
-      printf("[OBC_MAIN] [FM2 ERASE] UART %s open failed (errno=%d)\n", CAM_UART_DEV, errno);
-      obc_msn_power(false);
-      return false;
-    }
 
-  struct termios tio;
-  if (tcgetattr(fd, &tio) == 0)
-    {
-      cfmakeraw(&tio);
-      cfsetspeed(&tio, B115200);
-      tio.c_cflag |= (CLOCAL | CREAD);
-      tio.c_cflag &= ~PARENB;
-      tio.c_cflag &= ~CSTOPB;
-      tio.c_cflag &= ~CSIZE;
-      tio.c_cflag |= CS8;
-      tcsetattr(fd, TCSANOW, &tio);
-    }
-
-  lpuart1_pc0_pc1_hw_setup();
-  usleep(200000);
-  lpuart1_pc0_pc1_hw_setup();
-  tcflush(fd, TCIOFLUSH);
-
-  bool hs_ok = false;
-  for (int attempt = 0; attempt < 10 && !hs_ok; attempt++)
-    {
-      if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
-      tcflush(fd, TCIOFLUSH);
-      write(fd, "MSN", 3);
-
-      struct timespec hs_t0;
-      clock_gettime(CLOCK_MONOTONIC, &hs_t0);
-      int midx = 0;
-      while (cam_elapsed_ms(&hs_t0) < 400)
-        {
-          if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
-          struct pollfd pfd = { .fd = fd, .events = POLLIN };
-          if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN))
-            {
-              uint8_t ch = 0;
-              if (read(fd, &ch, 1) == 1)
-                {
-                  if ((midx == 0 && ch == 'M') || (midx == 1 && ch == 'S')) midx++;
-                  else if (midx == 2 && ch == 'N') { hs_ok = true; break; }
-                  else midx = (ch == 'M') ? 1 : 0;
-                }
-            }
-        }
-    }
-
+  int fd = -1;
+  bool hs_ok = msn_lpuart1_handshake_open(&fd);
   bool erase_ok = false;
   if (hs_ok)
     {
-      usleep(30000);
+      usleep(50000);
       tcflush(fd, TCIFLUSH);
+      if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
       write(fd, cmd13, CMD_PAYLOAD_LEN);
-      printf("[OBC_MAIN] [FM2 ERASE] Sent 13B command to MSN_BUS, waiting up to 15s for erase ACK...\n");
+      printf("[OBC_MAIN] [FM2 ERASE] Sent 13B command to MSN_BUS, waiting up to 20s for erase ACK...\n");
 
       struct timespec er_t0;
       clock_gettime(CLOCK_MONOTONIC, &er_t0);
-      while (cam_elapsed_ms(&er_t0) < 15000)
+      while (cam_elapsed_ms(&er_t0) < 20000)
         {
           if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
           struct pollfd pfd = { .fd = fd, .events = POLLIN };
@@ -4361,14 +4317,14 @@ static bool forward_fm2_erase_to_msn_bus(const uint8_t *cmd13)
         {
           printf("[OBC_MAIN] [FM2 ERASE] MSN_BUS erase ACK timeout/fail\n");
         }
+      close(fd);
+      obc_msn_power(false);
     }
   else
     {
       printf("[OBC_MAIN] [FM2 ERASE] MSN handshake failed\n");
     }
 
-  close(fd);
-  obc_msn_power(false);
   return hs_ok && erase_ok;
 }
 
@@ -4402,7 +4358,7 @@ static bool msn_lpuart1_handshake_open(int *out_fd)
   lpuart1_pc0_pc1_hw_setup();
   tcflush(fd, TCIOFLUSH);
 
-  for (int attempt = 0; attempt < 10; attempt++)
+  for (int attempt = 0; attempt < 16; attempt++)
     {
       if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
       tcflush(fd, TCIOFLUSH);
@@ -4411,7 +4367,7 @@ static bool msn_lpuart1_handshake_open(int *out_fd)
       struct timespec hs_t0;
       clock_gettime(CLOCK_MONOTONIC, &hs_t0);
       int midx = 0;
-      while (cam_elapsed_ms(&hs_t0) < 400)
+      while (cam_elapsed_ms(&hs_t0) < 500)
         {
           if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
           struct pollfd pfd = { .fd = fd, .events = POLLIN };
@@ -4564,11 +4520,13 @@ static bool download_fm2_from_msn_bus(const uint8_t *cmd13, uint32_t cmd_addr)
       return false;
     }
 
-  usleep(30000);
+  usleep(50000);
+  tcflush(ufd, TCIFLUSH);
+  if (WL55_LPUART1_ISR & 0x0FUL) WL55_LPUART1_ICR = 0x0FUL;
   write(ufd, cmd13, CMD_PAYLOAD_LEN);
 
   uint8_t cnt_hdr[2] = { 0, 0 };
-  if (!lpuart1_read_exact(ufd, cnt_hdr, 2, 3000))
+  if (!lpuart1_read_exact(ufd, cnt_hdr, 2, 8000))
     {
       close(ufd);
       obc_msn_power(false);

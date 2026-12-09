@@ -48,7 +48,7 @@ const RadioConfig_t SatelliteProfile = {
 #define SAT_LISTEN_DURATION_MS  (50UL * 1000UL)  /* 50 seconds per CW interval */
 #define SAT_CMD_HOLD_TIME_MS    (60UL * 1000UL)  /* 60 seconds minimum hold after command */
 /* Timeout for M4 to send first flash/camera chunk via ring buffer */
-#define SAT_M4_RESPONSE_TIMEOUT_MS  (8000UL)     /* 8 seconds max wait for M4 ack */
+#define SAT_M4_RESPONSE_TIMEOUT_MS  (20000UL)    /* 20 seconds max wait for M4/FM-2 response */
 /* Real/Dummy camera: M4 performs "MSN" handshake, sends 0xCA or "CAM", and waits up to 45s
  * per photo for FFD8..FFD9 to store in Flash CAM partition (paced at 3.2 KB/s + 2.5s RGB->NIR pause).
  * If nothing arrives -> NACK (0xEE 0x05) */
@@ -1151,6 +1151,9 @@ int main(void) {
                             uart1_printf("\r\n>>> [M0+ DOWNLINK] FLASH/HK DOWNLOAD: addr=0x%08lX pkts=%u <<<\r\n",
                                          (unsigned long)addr, num_pkts);
                             Satellite_Send_Ack_Accepted(SAT_MISSION_HK);
+                            if (op1 == 0xD3U || op1 == 0xD4U) {
+                                Satellite_GMSK_Release();
+                            }
                             /* Clear any stale IPCC_CH_COMMAND / leftover chunks before forwarding */
                             if (ipcc_m0_received(IPCC_CH_COMMAND)) {
                                 ipcc_m0_clear(IPCC_CH_COMMAND);
@@ -1261,7 +1264,7 @@ int main(void) {
                             {
                                 uint32_t wait_start = HAL_GetTick();
                                 bool m4_done = false;
-                                while ((HAL_GetTick() - wait_start) < 15000UL) {
+                                while ((HAL_GetTick() - wait_start) < 30000UL) {
                                     if (ipcc_m0_received(IPCC_CH_COMMAND)) {
                                         ipcc_m0_clear(IPCC_CH_COMMAND);
                                         m4_done = true;
